@@ -1279,3 +1279,102 @@ func TestOpenCodeGoRefreshInvalidationTransitionsPreservePiAstra(t *testing.T) {
 		t.Fatalf("engine quota lost pi/gpt-6.3-astra after stale refresh: %v", q)
 	}
 }
+
+func TestOpenCodeGoStructuredFieldsOverridePercentAndStatusFailsClosed(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	bin := filepath.Join(root, "bin")
+	for _, d := range []string{home, bin} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", bin)
+	b := openCollectorTestBook(t, root)
+	seats := []runtime.Seat{piFlashSeat, piProSeat}
+	feed := filepath.Join(root, "opencode-usage.json")
+	now := time.Now().UnixMilli()
+	cases := []struct {
+		name      string
+		body      string
+		wantKnown bool
+		wantPct   int
+	}{
+		{
+			name:      "status_error_with_percent_fails_closed",
+			body:      fmt.Sprintf(`{"at":%d,"status":"error","percent":90}`, now),
+			wantKnown: false,
+		},
+		{
+			name:      "percent_with_partial_usage_fails_closed",
+			body:      fmt.Sprintf(`{"at":%d,"percent":90,"usage":{"rolling":{"percent":12}}}`, now),
+			wantKnown: false,
+		},
+		{
+			name:      "percent_with_all_three_windows_uses_minimum_window",
+			body:      fmt.Sprintf(`{"at":%d,"percent":90,"usage":{"rolling":{"percent":10},"weekly":{"percent":20},"monthly":{"percent":98}}}`, now),
+			wantKnown: true,
+			wantPct:   2,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := b.Change(0, "seed_paid", func(x *book.Tx) error {
+				x.Put(book.Signal{ID: "subscription:" + key(piFlashSeat), Kind: "subscription", At: x.At, Ref: "60"})
+				x.Put(book.Signal{ID: "subscription:" + key(piProSeat), Kind: "subscription", At: x.At, Ref: "60"})
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(feed, []byte(tc.body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			probes := map[string]Probe{"opencode": {File: feed}}
+			c := Collector{Book: b, Seats: seats, Probes: probes}
+			if err := c.Refresh(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			st, err := b.View(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := (Collector{Seats: seats, Probes: probes}).collect(t.Context(), "pi")
+			if tc.wantKnown {
+				if st.Signals["subscription:"+key(piFlashSeat)].Ref != fmt.Sprint(tc.wantPct) || st.Signals["subscription:"+key(piProSeat)].Ref != fmt.Sprint(tc.wantPct) {
+					t.Fatalf("expected subscription %d%%, got flash=%q pro=%q", tc.wantPct,
+						st.Signals["subscription:"+key(piFlashSeat)].Ref, st.Signals["subscription:"+key(piProSeat)].Ref)
+				}
+				if got[key(piFlashSeat)] != tc.wantPct || got[key(piProSeat)] != tc.wantPct {
+					t.Fatalf("collect = %v, want both %d", got, tc.wantPct)
+				}
+			} else {
+				if st.Signals["subscription:"+key(piFlashSeat)].Ref != "0" || st.Signals["subscription:"+key(piProSeat)].Ref != "0" {
+					t.Fatalf("expected invalidation to 0, got flash=%q pro=%q",
+						st.Signals["subscription:"+key(piFlashSeat)].Ref, st.Signals["subscription:"+key(piProSeat)].Ref)
+				}
+				if len(got) != 0 {
+					t.Fatalf("expected unknown paid quota, got %v", got)
+				}
+			}
+		})
+	}
+
+	t.Run("home_empty_unset_avoids_cwd_relative_feed", func(t *testing.T) {
+		cwd := t.TempDir()
+		stateDir := filepath.Join(cwd, ".local", "state", "darkfactory")
+		if err := os.MkdirAll(stateDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stateDir, "opencode-usage.json"), []byte(openCodeFeedModernJSON(time.Now(), 10, 20, 30)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(cwd)
+		t.Setenv("HOME", "")
+		t.Setenv("PATH", bin)
+		got := (Collector{Seats: seats}).collect(t.Context(), "pi")
+		if len(got) != 0 {
+			t.Fatalf("empty HOME must fail closed instead of reading CWD-relative feed: %v", got)
+		}
+	})
+}

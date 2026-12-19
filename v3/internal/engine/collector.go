@@ -40,7 +40,11 @@ func (c Collector) opencodeGoFeed(ctx context.Context) (int, bool) {
 		if _, err := exec.LookPath("opencode-usage"); err == nil {
 			p = Probe{Command: "opencode-usage", Args: []string{"--json"}}
 		} else {
-			p = Probe{File: filepath.Join(os.Getenv("HOME"), ".local/state/darkfactory", "opencode-usage.json")}
+			home := os.Getenv("HOME")
+			if home == "" {
+				return 0, false
+			}
+			p = Probe{File: filepath.Join(home, ".local/state/darkfactory", "opencode-usage.json")}
 		}
 	}
 	raw, ok := readProbe(ctx, p)
@@ -54,17 +58,36 @@ func (c Collector) opencodeGoFeed(ctx context.Context) (int, bool) {
 		return n, true
 	}
 	var src struct {
-		At        int64
-		Percent   *int
-		Remaining map[string]int
-		Headers   map[string]map[string]string
+		At           int64
+		Status       string
+		Percent      *int
+		Usage        json.RawMessage
+		RollingUsage json.RawMessage
+		WeeklyUsage  json.RawMessage
+		MonthlyUsage json.RawMessage
+		QuotaPct     json.RawMessage
+		Windows      json.RawMessage
 	}
 	if strict.Decode(raw, &src) != nil {
+		return 0, false
+	}
+	if src.Status != "" && src.Status != "ok" {
 		return 0, false
 	}
 	now := time.Now()
 	if src.At != 0 && (src.At > now.UnixMilli() || src.At <= now.Add(-5*time.Minute).UnixMilli()) {
 		return 0, false
+	}
+	present := func(raw json.RawMessage) bool {
+		s := strings.TrimSpace(string(raw))
+		return s != "" && s != "null"
+	}
+	structured := present(src.Usage) || present(src.RollingUsage) || present(src.WeeklyUsage) ||
+		present(src.MonthlyUsage) || present(src.QuotaPct) || present(src.Windows)
+	if structured {
+		// Structured usage fields always govern: a top-level percent must never
+		// bypass partial or lower named windows.
+		return usagePercent(raw, "opencode-go", now)
 	}
 	if src.Percent != nil {
 		if *src.Percent < 0 || *src.Percent > 100 {
