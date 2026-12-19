@@ -73,7 +73,7 @@
     "ctrl-v": "draft-guard.paste",
     "ctrl-insert": "terminal.copy",
     "shift-insert": "draft-guard.paste",
-    "alt-q": "df-status:quote",
-    "alt-c": "df-status:quote"
+    "alt-q": "df-status.quote",
+    "alt-c": "df-status.quote"
   }
 }

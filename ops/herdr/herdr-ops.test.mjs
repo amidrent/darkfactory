@@ -860,8 +860,8 @@ test('Herdr app deploy plan carries df-menu instant-quote files and exact key/la
 
   const json = name => JSON.parse(plan.files.find(file => file.name === name).content.toString('utf8'));
   const keys = json('keys.json');
-  assert.equal(keys.terminal['alt-q'], 'df-status:quote');
-  assert.equal(keys.terminal['alt-c'], 'df-status:quote');
+  assert.equal(keys.terminal['alt-q'], 'df-status.quote');
+  assert.equal(keys.terminal['alt-c'], 'df-status.quote');
   assert.equal(Object.values(keys.terminal).includes('mod.open:quote-comment'), false);
   for (const name of ['layouts/darkfactory.json', 'layouts/darkfactory-wide.json']) {
     const layout = json(name);

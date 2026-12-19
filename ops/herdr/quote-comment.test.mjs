@@ -420,8 +420,8 @@ test('manifest and terminal keybindings are exact and the nested deploy renders,
   assert.deepEqual(manifest, { place: 'none', title: 'Quote & Comment', overlay: { kind: 'dialog', width: 620, height: 0.8 } });
 
   const keys = JSON.parse(await readFile(join(HERE, 'app/keys.json'), 'utf8'));
-  assert.equal(keys.terminal['alt-c'], 'df-status:quote');
-  assert.equal(keys.terminal['alt-q'], 'df-status:quote');
+  assert.equal(keys.terminal['alt-c'], 'df-status.quote');
+  assert.equal(keys.terminal['alt-q'], 'df-status.quote');
   assert.equal(keys.terminal['ctrl-shift-q'], undefined);
   assert.ok(!Object.values(keys.terminal).includes('mod.open:quote-comment'));
   assert.equal(keys.global['alt-c'], undefined);

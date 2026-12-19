@@ -1,9 +1,9 @@
 import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { checking, spaces, theme, run, exec, shared, setShared, focused, nextCommand, notify } from "herdr";
-import { quoteSelectionIntoTerminal } from "../df-menu/quote.js";
-import { ACTIVE_STATUSES, compareCursors, validCursor, validTask } from "../factory-map/df3-model.js";
-import { fetchFactoryEvents, fetchLiveDf3State } from "../factory-map/df3-view.js";
+import { quoteSelectionIntoTerminal } from "./quote.js";
+import { ACTIVE_STATUSES, compareCursors, validCursor, validTask } from "./df3-model.js";
+import { fetchFactoryEvents, fetchLiveDf3State } from "./df3-view.js";
 
 const DFC = { webUrl: "__DF_DF3_WEB_URL__", workerHost: "cloud-worker" };
 const POLL_MS = 15000;

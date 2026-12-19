@@ -329,7 +329,7 @@ test('df-menu inserts quote copy paste only for a selection and closes the overl
   host.terminalsValue = [{ address: 't1', selection: { start: { row: 0, col: 0 }, end: { row: 1, col: 3 } }, labels: {} }];
   host.panesValue = [{ pane: 'p1', tab: 'tab1' }];
   host.keysValue = [
-    { section: 'terminal', keys: 'alt-q', action: 'df-status:quote' },
+    { section: 'terminal', keys: 'alt-q', action: 'df-status.quote' },
     { section: 'terminal', keys: 'ctrl-shift-c', action: 'terminal.copy' },
     { section: 'terminal', keys: 'ctrl-shift-v', action: 'terminal.paste' },
   ];
@@ -445,8 +445,8 @@ test('layouts keys and df-menu sources wire instant quote without any quote pane
     readFile(join(HERE, 'app/mods/df-menu/mod.json'), 'utf8').then(JSON.parse),
     readFile(join(HERE, 'app/mods/df-menu/main.js'), 'utf8'),
   ]);
-  assert.equal(keys.terminal['alt-q'], 'df-status:quote');
-  assert.equal(keys.terminal['alt-c'], 'df-status:quote');
+  assert.equal(keys.terminal['alt-q'], 'df-status.quote');
+  assert.equal(keys.terminal['alt-c'], 'df-status.quote');
   assert.equal(Object.values(keys.terminal).includes('mod.open:quote-comment'), false);
   for (const layout of [normal, wide]) {
     assert.equal(layout.terminal_menu, 'df-menu');

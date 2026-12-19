@@ -1777,7 +1777,7 @@ test('Herdr app: snapshot is complete, parseable and free of network identity', 
   const root = join(repoRoot, 'ops/herdr/app');
   const { files, nonregular } = await listTree(root);
   assert.deepEqual(nonregular, [], `non-regular snapshot entries: ${nonregular.join(', ')}`);
-  assert.equal(files.length, 56, `snapshot file count; files: ${files.join(', ')}`);
+  assert.equal(files.length, 60, `snapshot file count; files: ${files.join(', ')}`);
   assert.ok(files.includes('mods/factory-map/workspace.js'), 'factory-map workspace.js missing');
   assert.ok(files.includes('programs.json'), 'programs.json missing');
   for (const name of [
@@ -1792,10 +1792,14 @@ test('Herdr app: snapshot is complete, parseable and free of network identity', 
     'mods/df-menu/main.js',
     'mods/df-menu/mod.json',
     'mods/df-menu/quote.js',
+    'mods/df-status/quote.js',
+    'mods/df-status/df3-model.js',
+    'mods/df-status/df3-view.js',
     'mods/factory-map/df3-model.js',
     'mods/factory-map/df3-view.js',
     'mods/new-menu/main.js',
     'mods/new-menu/mod.json',
+    'mods/new-menu/roles.js',
     'mods/spaces/main.js',
     'mods/spaces/mod.json',
     'mods/spaces/roles.js',
@@ -1824,8 +1828,8 @@ test('Herdr app: snapshot is complete, parseable and free of network identity', 
   }
 
   const keymap = JSON.parse(await readFile(join(root, 'keys.json'), 'utf8'));
-  assert.equal(keymap.terminal['alt-q'], 'df-status:quote');
-  assert.equal(keymap.terminal['alt-c'], 'df-status:quote');
+  assert.equal(keymap.terminal['alt-q'], 'df-status.quote');
+  assert.equal(keymap.terminal['alt-c'], 'df-status.quote');
   assert.equal(Object.values(keymap.terminal).includes('mod.open:quote-comment'), false);
   for (const layoutName of ['layouts/darkfactory.json', 'layouts/darkfactory-wide.json']) {
     const layoutText = await readFile(join(root, layoutName), 'utf8');

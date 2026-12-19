@@ -5,7 +5,7 @@ import { v_flex, h_flex } from "gpui-base";
 import { run, props, closeOverlay, openOverlay, theme, keys, window, terminals, spaces, panes, exec, notify } from "herdr";
 import { quoteSelectionIntoTerminal } from "./quote.js";
 
-const QUOTE_COMMAND = "df-status:quote";
+const QUOTE_COMMAND = "df-status.quote";
 const QUOTE_LABEL = "\u041f\u0440\u043e\u0446\u0438\u0442\u0438\u0440\u043e\u0432\u0430\u0442\u044c";
 
 // Where a space is now: its first terminal's live folder, else where it was made.

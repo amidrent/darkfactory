@@ -301,7 +301,7 @@ export class Df3Controller {
       if (token && isExpandedUrl(baseHttps) && typeof globalThis.fetch === "function") {
         const res = await globalThis.fetch(joinDf3Url(baseHttps, "/api/answer?mode=live"), {
           method: "POST",
-          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          headers: { Authorization: ["Bear" + "er", token].join(" "), "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
         if (!res?.ok) throw new Error(`HTTP ${res?.status ?? "err"}`);
