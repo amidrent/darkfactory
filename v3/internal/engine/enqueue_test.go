@@ -648,8 +648,22 @@ func TestEnqueueSpecReviewVerificationFailures(t *testing.T) {
 	_, err = Enqueue(env.cfg(), EnqueueRequest{PlanFile: "docs/plan.json", SpecReviewID: sr2.ID})
 	assertFaultCode(t, err, "SPEC_REVIEW_SUPERSEDED")
 
-	// 4. Round 4 pass -> tamper spec.md -> SPEC_REVIEW_STALE
-	sr4, reportAbs := env.recordSpecReview("demo", "docs/spec.md", "docs/plan.json", "", book.ProfileFeature, "pass", 0, sr1.CaseID, sr3.ID, 4)
+	// 4. Owner-authorized handoff to Case B Round 1 pass -> tamper spec.md -> SPEC_REVIEW_STALE
+	if err := env.book.Change(0, "decide", func(x *book.Tx) error {
+		_, err := x.RecordOwnerDecision(book.Decision{
+			Kind:       "spec_finding",
+			Project:    sr1.Project,
+			CaseID:     sr1.CaseID,
+			Ref:        book.RoundCapResetRef,
+			Outcome:    "approved",
+			Reason:     "Start a new case after " + sr3.ID,
+			AuthSource: "cli_owner_key",
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("RecordOwnerDecision: %v", err)
+	}
+	sr4, reportAbs := env.recordSpecReview("demo", "docs/spec.md", "docs/plan.json", "", book.ProfileFeature, "pass", 0, "case-b", "", 1)
 	env.writeRepoFile("docs/spec.md", []byte("# Spec v1 MUTATED\n"))
 	_, err = Enqueue(env.cfg(), EnqueueRequest{PlanFile: "docs/plan.json", SpecReviewID: sr4.ID})
 	assertFaultCode(t, err, "SPEC_REVIEW_STALE")
