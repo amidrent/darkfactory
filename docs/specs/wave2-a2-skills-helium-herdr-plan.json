@@ -1,22 +1,41 @@
 {
-  "plan_id": "wave2-a2-skills-helium-herdr-v3",
+  "plan_id": "wave2-a2-skills-helium-herdr-v4",
   "project": "darkfactory",
   "profile": "feature",
-  "outcome": "Inject verified canonical single-catalog review skills into dfc Stage 3 & Stage 5 prompts, mount verified release-only RO catalog skills in ops/bin/pi-runner for both bwrap-ro and bwrap-rw, enforce hard MaxSpecReviewRounds=3 cap with delta R2/R3 and ROUND_CAP owner handoff in dfc spec-review (D-142), adopt agy/gemini-helium & pi/gemini-helium in dfc + fleet-prod.json + pi-gemini-ultra-telemetry.mjs (D-145), fix ops/herdr for herdr-app 0.1.21 in two D-103-compliant tickets (self-contained df-status & new-menu with zero ../ imports, df-status.quote dot-notation, comment-aware fail-closed deploy & test gates), and record D-146 in Wave 2 backlog.",
+  "outcome": "Enforce hard MaxSpecReviewRounds=3 cap with affirmative ROUND_CAP Book reopen validator (including replay & unresolved User-decision protection) and verified Stage 3 reviewer.md mount (W2A2-01a); unify one verified single-catalog root across Stage 5 prompts, core.go launchEnv, and release-only bwrap-ro/bwrap-rw mounts in ops/bin/pi-runner (W2A2-01b); adopt agy/gemini-helium & pi/gemini-helium in dfc + fleet-prod.json + D-146 backlog (W2A2-02); make ops/herdr 0.1.21 mods self-contained with df-status.quote (W2A2-03a); and add comment-aware deploy/test mechanical gates plus gemini-helium telemetry (W2A2-03b).",
   "spec_path": "docs/specs/wave2-a2-skills-helium-herdr-spec.md",
   "tickets": [
     {
-      "id_ref": "W2A2-01",
-      "title": "W2A2-01: Verified Stage 3/5 review skills, release-only bwrap-ro skill mounts & hard MaxSpecReviewRounds=3 cap (D-142)",
-      "dod": "Per docs/specs/wave2-a2-skills-helium-herdr-spec.md (W2A2-01, closing W2A2-R1-01, W2A2-R1-03): (1) In ops/bin/pi-runner, resolve current ONLY when -L and strictly inside $CATALOG_ROOT_REAL/releases/, bind ONLY the verified release dir (never parent catalog root or non-symlink current dir), and mirror verified RO skills (/tmp/sandbox-home/.agents/skills/{review,spec-review,code-quality} + verified host active routers) for BOTH bwrap-ro AND bwrap-rw; (2) In v3/internal/specreview/controller.go, export MaxSpecReviewRounds=3, reject openCount==0 && out.Status!=\"pass\" in ValidateFindings (SPEC_REVIEW_NO_OPEN_FINDINGS), enforce hard cap <=3 in ResolveCaseRound/ResolveCaseRoundAt and Run atomic Tx (ALWAYS rejecting Round 4+ with SPEC_REVIEW_ROUND_CAP even with owner decisions), permit fresh CaseID after capped non-pass R3 ONLY when active verified owner Decision Ref==\"ROUND_CAP\" exists (preserving pass requirement for enqueue), and update BuildReviewPrompt with verified mounted checklist path, 5 categories, P2 non-blocking rule, delta-only scope on BOTH R2 and R3, and R3 convergence; (3) In v3/internal/specreview/sandbox.go, add ResolveCatalogReviewerDoc returning canonical release path (failing closed SPEC_REVIEW_SKILL_INVALID when configured catalog root has missing/non-symlink current or escaping file), mount StagedReviewerDoc RO in BuildSandboxArgv for pi-runner and controller bwrap, and forward canonical AGENT_CATALOG_ROOT + StagedReviewerDoc in HerdrExecutor.Execute; (4) In v3/internal/runtime/cli.go, add ResolveCatalogSkillFile and cite verified readable Stage 5 checklist paths (never unverified $AGENT_CATALOG_ROOT/current) + P2 non-blocking rule in spec_critic, critic, and arbiter prompts; (5) Add unit & Linux bwrap tests in specreview_test.go, cli_test.go, and bwrap_linux_test.go proving actual readability of mounted checklists, EROFS on write, and rejection of non-symlink current dirs; (6) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/specreview/... ./internal/runtime/... && go test -race -count=1 -tags=bwrap ./internal/runtime/... passes with 0 hygiene hits.",
+      "id_ref": "W2A2-01a",
+      "title": "W2A2-01a: Hard MaxSpecReviewRounds=3 cap, affirmative ROUND_CAP Book reopen validator & verified Stage 3 reviewer.md mount (D-142)",
+      "dod": "Per docs/specs/wave2-a2-skills-helium-herdr-spec.md (W2A2-01a, closing W2A2-R1-01, W2A2-R2-01): (1) In v3/internal/book/spec_review.go, export MaxSpecReviewRounds=3 and HasApprovedRoundCapReset(s, project, cappedCaseID, cappedLatest, now) requiring active unrevoked unexpired owner Decision Ref==\"ROUND_CAP\" with Outcome==\"approved\" (strictly affirmative, rejecting rejected/selected_option/revoked/expired) AND active owner Decision (Outcome approved|selected_option) for EVERY open/still_open User decision needed finding in cappedLatest; update validateSpecReview to reject Round>MaxSpecReviewRounds (live & replay) and allow Round 1 fresh CaseID over a capped non-pass case ONLY when HasApprovedRoundCapReset holds at sr.At; (2) In v3/internal/specreview/controller.go, reject openCount==0 && out.Status!=\"pass\" in ValidateFindings (SPEC_REVIEW_NO_OPEN_FINDINGS), reject EVERY Round>3 pre-launch and at commit (SPEC_REVIEW_ROUND_CAP), use book.HasApprovedRoundCapReset for SPEC_REVIEW_OPEN_CASE_EXISTS, keep enqueue requiring pass, and update BuildReviewPrompt with verified mounted checklist path, 5 categories, P2 non-blocking rule, delta-only scope on BOTH R2 and R3, and R3 convergence; (3) In v3/internal/specreview/sandbox.go, add ResolveCatalogReviewerDoc (requiring current symlink inside releases/, failing closed SPEC_REVIEW_SKILL_INVALID on invalid configured/existing catalog), RO-mount StagedReviewerDoc in BuildSandboxArgv for pi-runner and controller bwrap, and forward canonical AGENT_CATALOG_ROOT + StagedReviewerDoc in HerdrExecutor.Execute; (4) Add comprehensive commit->reopen->continuation->OpenExisting replay tests and negative decision tests in book/spec_review_test.go and specreview/specreview_test.go; (5) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/book/... ./internal/specreview/... passes with 0 hygiene hits.",
       "allowed_paths": [
+        "v3/internal/book/spec_review.go",
         "v3/internal/specreview/controller.go",
         "v3/internal/specreview/sandbox.go",
+        "v3/internal/book/spec_review_test.go",
+        "v3/internal/specreview/specreview_test.go"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "bluefield",
+      "preferred_model": "codex/gpt-6.3-astra",
+      "review_mode": "dual"
+    },
+    {
+      "id_ref": "W2A2-01b",
+      "title": "W2A2-01b: Single verified catalog root across Stage 5 prompts, launchEnv & release-only bwrap-ro/bwrap-rw skill mounts (D-142)",
+      "dod": "Per docs/specs/wave2-a2-skills-helium-herdr-spec.md (W2A2-01b, closing W2A2-R1-03): (1) In v3/internal/runtime/cli.go and v3/internal/runtime/core.go, add ONE shared ResolveVerifiedCatalog() used by BOTH newLaunch AND launchEnv (AGENT_CATALOG_ROOT override wins without silent HOME fallback; else $HOME/.local/share/agent-catalog if present; requiring non-symlink root, current symlink strictly inside releases/, and all 4 Stage 5 checklists regular files inside that release; failing closed CATALOG_SKILL_INVALID when configured/present root is invalid; omitting cleanly when absent); export canonical AGENT_CATALOG_ROOT in launchEnv and cite ONLY verified readable paths (never unverified $AGENT_CATALOG_ROOT/current) + P2 non-blocking rule in spec_critic, critic, and arbiter prompts; (2) In ops/bin/pi-runner, resolve current ONLY when -L and strictly inside $CATALOG_ROOT_REAL/releases/, bind ONLY verified $CATALOG_RELEASE_REAL (never parent catalog root or non-symlink current dir), and mirror verified RO skills (/tmp/sandbox-home/.agents/skills/{review,spec-review,code-quality} + verified host active routers) for BOTH bwrap-ro AND bwrap-rw; (3) Add tests in cli_test.go, runtime_test.go, and bwrap_linux_test.go covering conflicting AGENT_CATALOG_ROOT vs HOME roots, CATALOG_SKILL_INVALID fail-closed behavior, actual reads of behavior.md/tests-and-standards.md/review/code-quality, EROFS on writes, and rejection of non-symlink current dirs; (4) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/runtime/... && go test -race -count=1 -tags=bwrap ./internal/runtime/... passes with 0 hygiene hits.",
+      "allowed_paths": [
         "v3/internal/runtime/cli.go",
+        "v3/internal/runtime/core.go",
         "ops/bin/pi-runner",
-        "v3/internal/specreview/specreview_test.go",
         "v3/internal/runtime/cli_test.go",
+        "v3/internal/runtime/runtime_test.go",
         "v3/internal/runtime/bwrap_linux_test.go"
+      ],
+      "deps": [
+        "W2A2-01a"
       ],
       "priority": 1,
       "stack": "go",
@@ -38,7 +57,7 @@
         "v3/internal/engine/quota_test.go"
       ],
       "deps": [
-        "W2A2-01"
+        "W2A2-01b"
       ],
       "priority": 1,
       "stack": "go",
