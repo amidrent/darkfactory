@@ -24,11 +24,12 @@ func usagePercent(raw []byte, provider string, now time.Time) (int, bool) {
 		return 0, false
 	}
 	keys := map[string][]string{
-		"codex":    {"codex", "openai-codex"},
-		"agy":      {"agy", "antigravity"},
-		"devin":    {"devin", "devin-pro", "acp-devin"},
-		"opencode": {"opencode", "opencode-go"},
-		"pi":       {"pi"},
+		"codex":       {"codex", "openai-codex"},
+		"agy":         {"agy", "antigravity"},
+		"devin":       {"devin", "devin-pro", "acp-devin"},
+		"opencode":    {"opencode", "opencode-go"},
+		"opencode-go": {"opencode-go", "opencode"},
+		"pi":          {"pi"},
 	}
 	for _, id := range keys[provider] {
 		if v, ok := root[id]; ok {
@@ -60,6 +61,49 @@ func usagePercent(raw []byte, provider string, now time.Time) (int, bool) {
 		}
 		left = min(left, int(math.Floor(100-*used)))
 		return true
+	}
+	if provider == "opencode-go" {
+		// Paid OpenCode Go requires all three named windows (rolling, weekly,
+		// monthly) via either the modern usage map or the legacy window fields.
+		// Partial subsets and quotaPct/windows[]-only payloads fail closed.
+		named := map[string]usageWindow{}
+		for name, w := range data.Usage {
+			switch strings.ToLower(name) {
+			case "rolling", "weekly", "monthly":
+				named[strings.ToLower(name)] = w
+			}
+		}
+		modernPresent := len(named) > 0
+		modernOK := modernPresent
+		if modernPresent {
+			for _, name := range []string{"rolling", "weekly", "monthly"} {
+				w, ok := named[name]
+				if !ok || !add(w.Percent, w.Resets) {
+					modernOK = false
+					break
+				}
+			}
+			if !modernOK {
+				return 0, false
+			}
+		}
+		legacyPresent := data.RollingUsage != nil || data.WeeklyUsage != nil || data.MonthlyUsage != nil
+		legacyOK := legacyPresent
+		if legacyPresent {
+			for _, w := range []*usageWindow{data.RollingUsage, data.WeeklyUsage, data.MonthlyUsage} {
+				if w == nil || !add(w.Legacy, w.Resets) {
+					legacyOK = false
+					break
+				}
+			}
+			if !legacyOK {
+				return 0, false
+			}
+		}
+		if !modernOK && !legacyOK {
+			return 0, false
+		}
+		return left, left <= 100
 	}
 	if data.QuotaPct != nil && !add(data.QuotaPct, "") {
 		return 0, false

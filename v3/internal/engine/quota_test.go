@@ -1,7 +1,9 @@
 package engine
 
 import (
+	"context"
 	"df3/internal/book"
+	"df3/internal/release"
 	"df3/internal/runtime"
 	"df3/internal/scheduler"
 	"df3/internal/specreview"
@@ -11,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -974,4 +977,281 @@ func TestThreeFamilyOpusReserveRoutingAndDeadlock(t *testing.T) {
 			t.Fatalf("expected immediate errQuota on DEADLOCK after AGY subscription Ref=0, got %v", err)
 		}
 	})
+}
+
+func TestD144EngineRoutingMatrix(t *testing.T) {
+	allSeats := []runtime.Seat{agyOpusSeat, agyNeonSeat, codexAstra, piFlashSeat, piProSeat, piZenDeepSeek, piAstraSeat}
+	roleProviders := map[string][]string{
+		"teamlead":    {key(agyNeonSeat)},
+		"worker":      {"codex", piDeepSeekFlashSeatID, key(piProSeat)},
+		"critic":      {key(agyOpusSeat), piDeepSeekFlashSeatID},
+		"spec_critic": {key(agyOpusSeat), piDeepSeekFlashSeatID},
+		"spec_review": {key(agyOpusSeat), piDeepSeekFlashSeatID},
+		"arbiter":     {key(agyOpusSeat), "codex"},
+	}
+	eng := &Engine{Policy: Policy{Seats: allSeats, RoleProviders: roleProviders}}
+	fullQ := map[string]int{
+		key(agyOpusSeat):   90,
+		key(agyNeonSeat):   90,
+		key(codexAstra):    80,
+		key(piFlashSeat):   90,
+		key(piProSeat):     85,
+		key(piZenDeepSeek): 90,
+		key(piAstraSeat):   90,
+	}
+
+	// Quick worker prefers paid DeepSeek Flash over Codex and other workers.
+	quick := book.Task{Profile: book.ProfileQuick}
+	if seat, err := eng.routeWorkerForTask(quick, fullQ, nil); err != nil || seat != piFlashSeat {
+		t.Fatalf("quick worker = %+v err=%v, want %+v", seat, err, piFlashSeat)
+	}
+
+	// Feature worker with Codex >= 20% uses Codex primary.
+	feature := book.Task{Profile: book.ProfileFeature, RequireSpecReview: true, Stage3Required: true}
+	if seat, err := eng.routeWorkerForTask(feature, fullQ, nil); err != nil || seat != codexAstra {
+		t.Fatalf("feature high-codex worker = %+v err=%v, want %+v", seat, err, codexAstra)
+	}
+	// Exact threshold 20% is not low.
+	thresholdQ := maps.Clone(fullQ)
+	thresholdQ[key(codexAstra)] = 20
+	if seat, err := eng.routeWorkerForTask(feature, thresholdQ, nil); err != nil || seat != codexAstra {
+		t.Fatalf("feature threshold-codex worker = %+v err=%v, want %+v", seat, err, codexAstra)
+	}
+	// Feature worker with Codex < 20% (e.g. 7%) prefers DeepSeek Flash.
+	lowCodexQ := maps.Clone(fullQ)
+	lowCodexQ[key(codexAstra)] = 7
+	if seat, err := eng.routeWorkerForTask(feature, lowCodexQ, nil); err != nil || seat != piFlashSeat {
+		t.Fatalf("feature low-codex worker = %+v err=%v, want %+v", seat, err, piFlashSeat)
+	}
+	// Feature worker with unknown Codex quota also prefers DeepSeek Flash when >= 5%.
+	unknownCodexQ := maps.Clone(fullQ)
+	delete(unknownCodexQ, key(codexAstra))
+	if seat, err := eng.routeWorkerForTask(feature, unknownCodexQ, nil); err != nil || seat != piFlashSeat {
+		t.Fatalf("feature unknown-codex worker = %+v err=%v, want %+v", seat, err, piFlashSeat)
+	}
+	// Feature worker low Codex but DeepSeek Flash < 5% must not prefer Flash.
+	lowDeepSeekQ := maps.Clone(lowCodexQ)
+	lowDeepSeekQ[key(piFlashSeat)] = 4
+	if seat, err := eng.routeWorkerForTask(feature, lowDeepSeekQ, nil); err != nil || seat != codexAstra {
+		t.Fatalf("feature low-codex low-deepseek worker = %+v err=%v, want %+v", seat, err, codexAstra)
+	}
+
+	// 5B critic → Opus, 5A spec_critic → DeepSeek Flash for Codex worker.
+	w, err := eng.routeWorkerForTask(feature, fullQ, nil)
+	if err != nil || w != codexAstra {
+		t.Fatalf("feature worker = %+v err=%v", w, err)
+	}
+	c5B, err := eng.routeReviewForTask("critic", feature, "", fullQ, w.Family)
+	if err != nil || c5B != agyOpusSeat {
+		t.Fatalf("5B critic = %+v err=%v, want %+v", c5B, err, agyOpusSeat)
+	}
+	c5A, err := eng.routeReviewWithPreference("spec_critic", feature, "", fullQ, []string{c5B.Family}, w.Family)
+	if err != nil || c5A != piFlashSeat {
+		t.Fatalf("5A spec_critic = %+v err=%v, want %+v", c5A, err, piFlashSeat)
+	}
+	// DeepSeek worker must pair with independent Opus 5B (and 5A cannot reuse deepseek family).
+	if c5B, err = eng.routeReviewForTask("critic", quick, "", fullQ, piFlashSeat.Family); err != nil || c5B != agyOpusSeat {
+		t.Fatalf("DeepSeek worker 5B = %+v err=%v, want %+v", c5B, err, agyOpusSeat)
+	}
+	if c5A, err = eng.routeReviewWithPreference("spec_critic", quick, "", fullQ, []string{c5B.Family}, piFlashSeat.Family); err != nil || c5A != agyOpusSeat {
+		t.Fatalf("DeepSeek worker 5A = %+v err=%v, want %+v", c5A, err, agyOpusSeat)
+	}
+
+	// Hardened profile unconditionally excludes Pi and DeepSeek from worker, 5B, 5A, arbiter and teamlead.
+	hProviders := map[string][]string{
+		"teamlead":    {key(agyNeonSeat), "pi"},
+		"worker":      {"codex", piDeepSeekFlashSeatID, key(piProSeat), "pi"},
+		"critic":      {key(agyOpusSeat), "codex", piDeepSeekFlashSeatID, key(piProSeat), "pi"},
+		"spec_critic": {key(agyOpusSeat), "codex", piDeepSeekFlashSeatID, key(piProSeat), "pi"},
+		"spec_review": {key(agyOpusSeat), "codex", piDeepSeekFlashSeatID, key(piProSeat), "pi"},
+		"arbiter":     {key(agyOpusSeat), "codex", "pi"},
+	}
+	hardenedEng := &Engine{Policy: Policy{Seats: allSeats, RoleProviders: hProviders}}
+	hardened := book.Task{Profile: book.ProfileHardened, RequireSpecReview: true, Stage3Required: true}
+	hw, err := hardenedEng.routeWorkerForTask(hardened, fullQ, nil)
+	if err != nil || hw != codexAstra {
+		t.Fatalf("hardened worker = %+v err=%v, want codex", hw, err)
+	}
+	h5B, err := hardenedEng.routeReviewForTask("critic", hardened, "", fullQ, hw.Family)
+	if err != nil || h5B != agyOpusSeat {
+		t.Fatalf("hardened 5B = %+v err=%v, want Opus", h5B, err)
+	}
+	h5A, err := hardenedEng.routeReviewWithPreference("spec_critic", hardened, "", fullQ, []string{h5B.Family}, hw.Family)
+	if err != nil || h5A != agyOpusSeat {
+		t.Fatalf("hardened 5A = %+v err=%v, want Opus", h5A, err)
+	}
+	htl, err := hardenedEng.routeReviewForTask("teamlead", hardened, "", fullQ)
+	if err != nil || htl != agyNeonSeat {
+		t.Fatalf("hardened teamlead = %+v err=%v, want Neon", htl, err)
+	}
+	harb, err := hardenedEng.routeReviewForTask("arbiter", hardened, "", fullQ, hw.Family)
+	if err != nil || harb != agyOpusSeat {
+		t.Fatalf("hardened arbiter = %+v err=%v, want Opus", harb, err)
+	}
+	// Hardened fails closed when only Pi/DeepSeek seats are configured for a role.
+	piOnly := &Engine{Policy: Policy{
+		Seats: allSeats,
+		RoleProviders: map[string][]string{
+			"worker":      {"pi"},
+			"critic":      {"pi"},
+			"spec_critic": {"pi"},
+			"arbiter":     {"pi"},
+		},
+	}}
+	if seat, err := piOnly.routeWorkerForTask(hardened, fullQ, nil); err != errQuota || seat != (runtime.Seat{}) {
+		t.Fatalf("hardened worker with only pi seats = %+v err=%v, want errQuota", seat, err)
+	}
+	if seat, err := piOnly.routeReviewForTask("critic", hardened, "", fullQ, "openai"); err != errQuota || seat != (runtime.Seat{}) {
+		t.Fatalf("hardened critic with only pi seats = %+v err=%v, want errQuota", seat, err)
+	}
+	if seat, err := piOnly.routeReviewWithPreference("spec_critic", hardened, "", fullQ, []string{"anthropic"}, "openai"); err != errQuota || seat != (runtime.Seat{}) {
+		t.Fatalf("hardened spec_critic with only pi seats = %+v err=%v, want errQuota", seat, err)
+	}
+
+	// Arbiter and teamlead never select DeepSeek even when DeepSeek has the only/highest quota.
+	deepSeekHigh := map[string]int{key(piFlashSeat): 100, key(piProSeat): 100, key(piZenDeepSeek): 100}
+	guard := &Engine{Policy: Policy{
+		Seats: allSeats,
+		RoleProviders: map[string][]string{
+			"teamlead": {"pi"},
+			"arbiter":  {"pi"},
+		},
+	}}
+	for _, role := range []string{"teamlead", "arbiter"} {
+		if seat, err := guard.routeReviewForTask(role, feature, "", deepSeekHigh, "openai"); err == nil || seat.Family == "deepseek" || seat.Provider == "pi" {
+			t.Fatalf("%s selected ineligible seat %+v err=%v", role, seat, err)
+		}
+		for _, s := range guard.pool(role) {
+			if s.Family == "deepseek" || isOpenCodeGoSeat(s) {
+				t.Fatalf("%s pool must never include DeepSeek/Pi paid seat: %+v", role, s)
+			}
+		}
+	}
+}
+
+func realLaunchTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "df3-launch-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(real, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return real
+}
+
+func TestHardenedDualReviewExcludesPiAndLaunchesLocally(t *testing.T) {
+	root, base, b := setupProfileEnv(t, false)
+	seedPostCutoverDualTask(t, root, base, b, book.Task{
+		Profile:           book.ProfileHardened,
+		Title:             "Hardened dual Pi exclusion",
+		Role:              "worker",
+		Release:           "unverified",
+		RequireSpecReview: true,
+		DoD:               "Hardened dual review routes only to launchable seats",
+	})
+	h := &dualHarness{
+		editFile:       "src/hardened.go",
+		workerEvidence: "hardened unit tests passed",
+		barrier:        newTwoWayBarrier(30 * time.Second),
+	}
+	e := makeDualEngine(root, base, b, h, false)
+	e.Seats = []runtime.Seat{agyOpusSeat, agyNeonSeat, codexAstra, piFlashSeat, piProSeat, piAstraSeat}
+	e.RoleProviders = map[string][]string{
+		"teamlead":    {key(agyNeonSeat), "pi"},
+		"worker":      {"codex", piDeepSeekFlashSeatID, key(piProSeat), "pi"},
+		"critic":      {key(agyOpusSeat), "codex", piDeepSeekFlashSeatID, key(piProSeat), "pi"},
+		"spec_critic": {key(agyOpusSeat), "codex", piDeepSeekFlashSeatID, key(piProSeat), "pi"},
+		"spec_review": {key(agyOpusSeat), "codex", piDeepSeekFlashSeatID, key(piProSeat), "pi"},
+		"arbiter":     {key(agyOpusSeat), "codex", "pi"},
+	}
+	funded := map[string]int{
+		key(agyOpusSeat): 90,
+		key(agyNeonSeat): 90,
+		key(codexAstra):  90,
+		key(piFlashSeat): 95,
+		key(piProSeat):   95,
+		key(piAstraSeat): 95,
+	}
+	e.Limits.Quota = funded
+	if e.CallCosts == nil {
+		e.CallCosts = map[string]int{}
+	}
+	for _, s := range e.Seats {
+		e.CallCosts[key(s)] = 1000
+	}
+
+	if err := e.Tick(t.Context()); err != nil {
+		t.Fatalf("hardened dual Tick failed: %v", err)
+	}
+	st, err := b.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Tasks["T01"].Status != "done" {
+		t.Fatalf("hardened task status = %q, want done (task=%+v)", st.Tasks["T01"].Status, st.Tasks["T01"])
+	}
+	p := st.Proofs["P1"]
+	if !release.Green(st, p) || p.Worker == "" || p.L2 == "" || p.L2Spec == "" {
+		t.Fatalf("hardened dual proof incomplete: %+v", p)
+	}
+
+	selected := map[string]runtime.Job{}
+	for _, j := range h.jobs {
+		switch j.Role {
+		case "worker", "critic", "spec_critic":
+			if j.Seat.Provider == "pi" || j.Seat.Family == "deepseek" {
+				t.Fatalf("hardened role %s selected forbidden seat %+v", j.Role, j.Seat)
+			}
+			selected[j.Role] = j
+		}
+	}
+	if selected["worker"].Seat != codexAstra {
+		t.Fatalf("hardened worker seat = %+v, want codex", selected["worker"].Seat)
+	}
+	if selected["critic"].Seat != agyOpusSeat || selected["spec_critic"].Seat != agyOpusSeat {
+		t.Fatalf("hardened review seats = 5B:%+v 5A:%+v, want Opus", selected["critic"].Seat, selected["spec_critic"].Seat)
+	}
+
+	// Prove each selected seat launches under ExternalSandbox=false with live newLaunch validation.
+	noHCPath := realLaunchTempDir(t)
+	t.Setenv("PATH", noHCPath)
+	for _, role := range []string{"worker", "critic", "spec_critic"} {
+		j := selected[role]
+		head, err := runtime.Git(j.Tree, "rev-parse", "HEAD")
+		if err != nil {
+			t.Fatal(err)
+		}
+		j.SHA = head
+		j.MaxCostMicro = 0
+		gw := runtime.Gateway{
+			Interactive: &runtime.Interactive{
+				Root:            realLaunchTempDir(t),
+				Home:            realLaunchTempDir(t),
+				AgyMode:         runtime.AgyModeInteractivePersist,
+				CodexBackend:    runtime.CodexBackendCodex,
+				ExternalSandbox: false,
+			},
+			Dir:    realLaunchTempDir(t),
+			Runner: "/bin/false",
+			Space:  j.Space,
+			Idle:   time.Second,
+			Wall:   20 * time.Second,
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		_, callErr := gw.Call(ctx, j)
+		cancel()
+		if callErr == nil || strings.HasPrefix(callErr.Error(), "CLI_POLICY") || strings.HasPrefix(callErr.Error(), "WORKTREE_DIRTY") {
+			t.Fatalf("hardened %s launch check failed before Herdr RPC: %v", role, callErr)
+		}
+		if !strings.HasPrefix(callErr.Error(), "HERDR_CONNECT") {
+			t.Fatalf("hardened %s launch expected HERDR_CONNECT after newLaunch success, got %v", role, callErr)
+		}
+	}
 }

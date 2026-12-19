@@ -14,7 +14,29 @@ import (
 	"time"
 )
 
+const codexLowQuotaThreshold = 20
+const piDeepSeekFlashSeatID = "pi/deepseek-v4.1-flash"
+
 func key(s runtime.Seat) string { return s.Provider + "/" + s.Model }
+
+func hardenedExcluded(t book.Task, s runtime.Seat) bool {
+	return book.EffectiveProfile(t.Profile) == book.ProfileHardened && (s.Provider == "pi" || s.Family == "deepseek")
+}
+
+func filterTaskSeats(t book.Task, seats []runtime.Seat) []runtime.Seat {
+	if book.EffectiveProfile(t.Profile) != book.ProfileHardened {
+		return seats
+	}
+	out := slices.DeleteFunc(slices.Clone(seats), func(s runtime.Seat) bool { return hardenedExcluded(t, s) })
+	if out == nil {
+		out = []runtime.Seat{}
+	}
+	return out
+}
+
+func seatInPool(seats []runtime.Seat, id string) bool {
+	return slices.ContainsFunc(seats, func(s runtime.Seat) bool { return strings.EqualFold(key(s), id) })
+}
 
 func cleanGitDiffPath(raw, prefix string) string {
 	s := strings.TrimSpace(raw)
@@ -136,9 +158,9 @@ func d88ExcludedFamilies(t book.Task, diff string, excluded []string) []string {
 // pool already inherits critic providers when spec_critic is unset. Only
 // offensive audits expand the primary pool before attempting to route.
 func (e *Engine) criticPoolForTask(role string, t book.Task, diff string) []runtime.Seat {
-	seats := e.pool(role)
+	seats := filterTaskSeats(t, e.pool(role))
 	if (role == "critic" || role == "spec_critic") && IsSecurityAudit(t, diff) {
-		for _, seat := range e.pool("arbiter") {
+		for _, seat := range filterTaskSeats(t, e.pool("arbiter")) {
 			if seat.Eligible(role) && !slices.Contains(seats, seat) {
 				seats = append(seats, seat)
 			}
@@ -149,23 +171,28 @@ func (e *Engine) criticPoolForTask(role string, t book.Task, diff string) []runt
 
 // An implicit (unrestricted) arbiter pool can cover a quota outage, but
 // must not bypass a role policy with no independent primary to begin with.
-func (e *Engine) routeReserve(primary []runtime.Seat, q map[string]int, except []string) (runtime.Seat, error) {
+func (e *Engine) routeReserve(t book.Task, primary []runtime.Seat, q map[string]int, except []string) (runtime.Seat, error) {
 	if len(e.RoleProviders["arbiter"]) == 0 && !slices.ContainsFunc(primary, func(s runtime.Seat) bool {
 		return !slices.Contains(except, s.Family)
 	}) {
 		return runtime.Seat{}, errQuota
 	}
-	return runtime.Route(e.pool("arbiter"), q, except...)
+	return runtime.Route(filterTaskSeats(t, e.pool("arbiter")), q, except...)
 }
 
 // Use the same pair selection at admission and execution. A preferred
 // worker can be the only available independent critic for another worker.
 func (e *Engine) routeWorker(id string, q map[string]int, excluded []string, critics ...runtime.Seat) (runtime.Seat, error) {
+	return e.routeWorkerWithPool(book.Task{}, id, q, excluded, critics)
+}
+
+func (e *Engine) routeWorkerWithPool(t book.Task, id string, q map[string]int, excluded []string, critics []runtime.Seat) (runtime.Seat, error) {
+	workers := filterTaskSeats(t, e.pool("worker"))
 	if critics == nil {
-		critics = e.pool("critic")
+		critics = filterTaskSeats(t, e.pool("critic"))
 	}
 	var fallback runtime.Seat
-	for _, worker := range preferred(e.pool("worker"), id) {
+	for _, worker := range preferred(workers, id) {
 		if _, err := runtime.Route([]runtime.Seat{worker}, q, excluded...); err != nil {
 			continue
 		}
@@ -175,7 +202,7 @@ func (e *Engine) routeWorker(id string, q map[string]int, excluded []string, cri
 		}
 		// Keep searching for a primary pair before admitting a reserve pair.
 		if fallback.Provider == "" {
-			if _, err := e.routeReserve(critics, q, criticExcluded); err == nil {
+			if _, err := e.routeReserve(t, critics, q, criticExcluded); err == nil {
 				fallback = worker
 			}
 		}
@@ -203,17 +230,31 @@ func (e *Engine) routeWorkerForTask(t book.Task, q map[string]int, excluded []st
 	if !ok {
 		return runtime.Seat{}, errQuota
 	}
+	prof := book.EffectiveProfile(t.Profile)
 	effExcluded := d88ExcludedFamilies(t, "", excluded)
+	workers := filterTaskSeats(t, e.pool("worker"))
 	pref := t.Preferred
-	if pref == "" && spec.PreferredWorker != "" && e.hasWorkerSeat(spec.PreferredWorker) {
+	if pref == "" && prof != book.ProfileHardened && seatInPool(workers, piDeepSeekFlashSeatID) {
+		switch prof {
+		case book.ProfileQuick:
+			pref = piDeepSeekFlashSeatID
+		case book.ProfileFeature:
+			codexLeft, codexKnown := q["codex/gpt-6.3-astra"]
+			dsLeft, dsKnown := q[piDeepSeekFlashSeatID]
+			if (!codexKnown || codexLeft < codexLowQuotaThreshold) && dsKnown && dsLeft >= 5 {
+				pref = piDeepSeekFlashSeatID
+			}
+		}
+	}
+	if pref == "" && spec.PreferredWorker != "" && seatInPool(workers, spec.PreferredWorker) {
 		pref = spec.PreferredWorker
 	}
 	critics := e.criticPoolForTask("critic", t, "")
-	if seat, err := e.routeWorker(pref, q, effExcluded, critics...); err == nil {
+	if seat, err := e.routeWorkerWithPool(t, pref, q, effExcluded, critics); err == nil {
 		return seat, nil
 	}
 	if book.ResolveReviewPolicy(t).AllowL2Skipped && !e.Publish && !e.isPostCutover(t) {
-		seat, err := runtime.Route(preferred(e.pool("worker"), pref), q, effExcluded...)
+		seat, err := runtime.Route(preferred(workers, pref), q, effExcluded...)
 		if err != nil {
 			return runtime.Seat{}, errQuota
 		}
@@ -237,9 +278,13 @@ func (e *Engine) routeReviewWithPreference(role string, t book.Task, diff string
 	if !ok {
 		return runtime.Seat{}, errQuota
 	}
+	prof := book.EffectiveProfile(t.Profile)
 	seats := e.criticPoolForTask(role, t, diff)
 	if role == "critic" && spec.PreferredCritic != "" && slices.ContainsFunc(seats, func(s runtime.Seat) bool { return strings.EqualFold(key(s), spec.PreferredCritic) }) {
 		seats = preferred(seats, spec.PreferredCritic)
+	}
+	if role == "spec_critic" && prof != book.ProfileHardened && seatInPool(seats, piDeepSeekFlashSeatID) {
+		seats = preferred(seats, piDeepSeekFlashSeatID)
 	}
 	effExcept := d88ExcludedFamilies(t, diff, except)
 	if len(preferExcept) > 0 {
@@ -249,7 +294,7 @@ func (e *Engine) routeReviewWithPreference(role string, t book.Task, diff string
 	}
 	seat, err := runtime.Route(seats, q, effExcept...)
 	if err != nil && (role == "critic" || role == "spec_critic") && !IsSecurityAudit(t, diff) {
-		seat, err = e.routeReserve(seats, q, effExcept)
+		seat, err = e.routeReserve(t, seats, q, effExcept)
 	}
 	if err != nil {
 		return runtime.Seat{}, errQuota

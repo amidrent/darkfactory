@@ -3,6 +3,7 @@ package engine
 import (
 	"df3/internal/book"
 	"df3/internal/runtime"
+	"df3/internal/scheduler"
 	"df3/internal/specreview"
 	"fmt"
 	"os"
@@ -19,6 +20,8 @@ var (
 	codexAstra    = runtime.Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}
 	piAstraSeat   = runtime.Seat{Provider: "pi", Family: "openai", Model: "gpt-6.3-astra"}
 	piZenDeepSeek = runtime.Seat{Provider: "pi", Family: "deepseek", Model: "deepseek-v4.1-flash-free"}
+	piFlashSeat   = runtime.Seat{Provider: "pi", Family: "deepseek", Model: "deepseek-v4.1-flash"}
+	piProSeat     = runtime.Seat{Provider: "pi", Family: "deepseek", Model: "deepseek-v4-pro"}
 )
 
 func openCollectorTestBook(t *testing.T, dir string) *book.Book {
@@ -818,5 +821,461 @@ func TestPiDeepSeekFreeNeverInheritsGenericPiQuota(t *testing.T) {
 	cHdr := Collector{Seats: seats, Probes: map[string]Probe{"pi": {File: hdrFile}}}
 	if gotHdr := cHdr.collect(t.Context(), "pi"); gotHdr[key(piZenDeepSeek)] != 61 {
 		t.Fatalf("expected explicit header=61 for pi/deepseek-v4.1-flash-free, got %v", gotHdr)
+	}
+}
+
+func openCodeFeedModernJSON(now time.Time, rolling, weekly, monthly float64) string {
+	future := now.Add(time.Hour).Format(time.RFC3339)
+	return fmt.Sprintf(`{"at":%d,"usage":{"rolling":{"percent":%g,"resetsAt":%q},"weekly":{"percent":%g,"resetsAt":%q},"monthly":{"percent":%g,"resetsAt":%q}}}`,
+		now.UnixMilli(), rolling, future, weekly, future, monthly, future)
+}
+
+func openCodeFeedLegacyJSON(now time.Time, rolling, weekly, monthly float64) string {
+	return fmt.Sprintf(`{"at":%d,"rollingUsage":{"usagePercent":%g},"weeklyUsage":{"usagePercent":%g},"monthlyUsage":{"usagePercent":%g}}`,
+		now.UnixMilli(), rolling, weekly, monthly)
+}
+
+func TestUsagePercentOpenCodeGoRequiresAllThreeWindows(t *testing.T) {
+	now := time.Now()
+	future := now.Add(time.Hour).Format(time.RFC3339)
+	past := now.Add(-time.Hour).Format(time.RFC3339)
+	modernComplete := openCodeFeedModernJSON(now, 12, 28, 40)
+	legacyComplete := openCodeFeedLegacyJSON(now, 12, 28, 40)
+
+	cases := []struct {
+		name   string
+		raw    string
+		want   int
+		wantOK bool
+	}{
+		{"modern_complete_non_100", modernComplete, 60, true},
+		{"legacy_complete_non_100", legacyComplete, 60, true},
+		{"modern_envelope", fmt.Sprintf(`{"opencode-go":%s}`, modernComplete), 60, true},
+		{"legacy_envelope_opencode", fmt.Sprintf(`{"opencode":%s}`, legacyComplete), 60, true},
+		{"modern_rolling_only", fmt.Sprintf(`{"at":%d,"usage":{"rolling":{"percent":12}}}`, now.UnixMilli()), 0, false},
+		{"modern_missing_monthly", fmt.Sprintf(`{"at":%d,"usage":{"rolling":{"percent":12},"weekly":{"percent":28}}}`, now.UnixMilli()), 0, false},
+		{"legacy_missing_weekly", fmt.Sprintf(`{"at":%d,"rollingUsage":{"usagePercent":12},"monthlyUsage":{"usagePercent":40}}`, now.UnixMilli()), 0, false},
+		{"quota_pct_and_windows_only", fmt.Sprintf(`{"at":%d,"quotaPct":40,"windows":[{"usedPercent":10}]}`, now.UnixMilli()), 0, false},
+		{"quota_pct_plus_partial_rolling", fmt.Sprintf(`{"at":%d,"quotaPct":40,"usage":{"rolling":{"percent":12}}}`, now.UnixMilli()), 0, false},
+		{"modern_out_of_range", openCodeFeedModernJSON(now, 12, 104, 40), 0, false},
+		{"modern_negative", openCodeFeedModernJSON(now, -1, 28, 40), 0, false},
+		{"modern_expired_reset", fmt.Sprintf(`{"usage":{"rolling":{"percent":12,"resetsAt":%q},"weekly":{"percent":28},"monthly":{"percent":40}}}`, past), 0, false},
+		{"modern_future_reset", fmt.Sprintf(`{"usage":{"rolling":{"percent":12,"resetsAt":%q},"weekly":{"percent":28,"resetsAt":%q},"monthly":{"percent":40,"resetsAt":%q}}}`, future, future, future), 60, true},
+		{"status_error", fmt.Sprintf(`{"status":"error","usage":{"rolling":{"percent":12},"weekly":{"percent":28},"monthly":{"percent":40}}}`), 0, false},
+		{"stale_at", fmt.Sprintf(`{"at":%d,"usage":{"rolling":{"percent":12},"weekly":{"percent":28},"monthly":{"percent":40}}}`, now.Add(-10*time.Minute).UnixMilli()), 0, false},
+		{"future_at", fmt.Sprintf(`{"at":%d,"usage":{"rolling":{"percent":12},"weekly":{"percent":28},"monthly":{"percent":40}}}`, now.Add(time.Minute).UnixMilli()), 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := usagePercent([]byte(tc.raw), "opencode-go", now)
+			if ok != tc.wantOK || (ok && got != tc.want) {
+				t.Fatalf("usagePercent(opencode-go) = (%d,%v), want (%d,%v)", got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+
+	// Generic provider=="opencode" keeps backward-compatible partial-subset behavior.
+	genericCases := []struct {
+		name   string
+		raw    string
+		want   int
+		wantOK bool
+	}{
+		{"legacy_partial_rolling_weekly", `{"rollingUsage":{"usagePercent":85},"weeklyUsage":{"usagePercent":64}}`, 15, true},
+		{"modern_partial_weekly_monthly", `{"usage":{"weekly":{"percent":17},"monthly":{"percent":31}}}`, 69, true},
+		{"quota_pct_only", `{"quotaPct":90}`, 10, true},
+		{"rolling_only", `{"at":0,"usage":{"rolling":{"percent":12}}}`, 88, true},
+	}
+	for _, tc := range genericCases {
+		t.Run("generic_"+tc.name, func(t *testing.T) {
+			got, ok := usagePercent([]byte(tc.raw), "opencode", now)
+			if ok != tc.wantOK || (ok && got != tc.want) {
+				t.Fatalf("usagePercent(opencode) = (%d,%v), want (%d,%v)", got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestCollectorOpenCodeGoFeedBindingMatrix(t *testing.T) {
+	setup := func(t *testing.T) (string, string, string, map[string]Probe) {
+		t.Helper()
+		root := t.TempDir()
+		home := filepath.Join(root, "home")
+		bin := filepath.Join(root, "bin")
+		for _, d := range []string{home, bin} {
+			if err := os.MkdirAll(d, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Setenv("HOME", home)
+		t.Setenv("PATH", bin+":/usr/bin:/bin")
+		piSrc := filepath.Join(root, "pi-src.json")
+		if err := os.WriteFile(piSrc, []byte(fmt.Sprintf(`{"at":%d,"percent":80}`, time.Now().UnixMilli())), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return root, home, bin, map[string]Probe{"pi": {File: piSrc}}
+	}
+
+	seats := []runtime.Seat{piFlashSeat, piProSeat, piAstraSeat, piZenDeepSeek}
+
+	t.Run("modern_three_windows_populates_both_paid_seats_without_pi_usage", func(t *testing.T) {
+		root, _, _, probes := setup(t)
+		feed := filepath.Join(root, "open.json")
+		if err := os.WriteFile(feed, []byte(openCodeFeedModernJSON(time.Now(), 12, 28, 40)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		probes["opencode"] = Probe{File: feed}
+		got := (Collector{Seats: seats, Probes: probes}).collect(t.Context(), "pi")
+		if got[key(piFlashSeat)] != 60 || got[key(piProSeat)] != 60 || got[key(piAstraSeat)] != 80 {
+			t.Fatalf("unexpected paid/generic map: %v", got)
+		}
+		if _, exists := got[key(piZenDeepSeek)]; exists {
+			t.Fatalf("free Zen seat must stay isolated from opencode-go feed: %v", got)
+		}
+	})
+
+	t.Run("legacy_three_windows_populates_both_paid_seats", func(t *testing.T) {
+		root, _, _, probes := setup(t)
+		feed := filepath.Join(root, "open.json")
+		if err := os.WriteFile(feed, []byte(openCodeFeedLegacyJSON(time.Now(), 12, 28, 40)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		probes["opencode"] = Probe{File: feed}
+		got := (Collector{Seats: seats, Probes: probes}).collect(t.Context(), "pi")
+		if got[key(piFlashSeat)] != 60 || got[key(piProSeat)] != 60 {
+			t.Fatalf("legacy paid seats not populated from 3 windows: %v", got)
+		}
+	})
+
+	t.Run("plain_int_and_percent_feed_forms", func(t *testing.T) {
+		root, _, _, probes := setup(t)
+		feed := filepath.Join(root, "open.txt")
+		if err := os.WriteFile(feed, []byte("63\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		probes["opencode"] = Probe{File: feed}
+		got := (Collector{Seats: seats, Probes: probes}).collect(t.Context(), "pi")
+		if got[key(piFlashSeat)] != 63 || got[key(piProSeat)] != 63 {
+			t.Fatalf("plain integer feed failed: %v", got)
+		}
+		if err := os.WriteFile(feed, []byte(fmt.Sprintf(`{"at":%d,"percent":57}`, time.Now().UnixMilli())), 0600); err != nil {
+			t.Fatal(err)
+		}
+		got = (Collector{Seats: seats, Probes: probes}).collect(t.Context(), "pi")
+		if got[key(piFlashSeat)] != 57 || got[key(piProSeat)] != 57 {
+			t.Fatalf("percent feed failed: %v", got)
+		}
+	})
+
+	t.Run("explicit_per_seat_pi_headers_and_remaining_precedence", func(t *testing.T) {
+		root, _, _, probes := setup(t)
+		piSrc := filepath.Join(root, "pi-src.json")
+		body := fmt.Sprintf(`{"at":%d,"percent":80,"remaining":{"pi/deepseek-v4.1-flash":44},"headers":{"pi/deepseek-v4-pro":{"x-remaining-7d-percent":"51"}}}`, time.Now().UnixMilli())
+		if err := os.WriteFile(piSrc, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		feed := filepath.Join(root, "open.json")
+		if err := os.WriteFile(feed, []byte(openCodeFeedModernJSON(time.Now(), 12, 28, 40)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		probes["opencode"] = Probe{File: feed}
+		got := (Collector{Seats: seats, Probes: probes}).collect(t.Context(), "pi")
+		if got[key(piFlashSeat)] != 44 || got[key(piProSeat)] != 51 || got[key(piAstraSeat)] != 80 {
+			t.Fatalf("explicit per-seat precedence failed: %v", got)
+		}
+	})
+
+	t.Run("opencode_usage_cli_and_absent_pi_usage_no_early_return", func(t *testing.T) {
+		_, _, bin, _ := setup(t)
+		script := "#!/bin/sh\ncat <<'EOF'\n" + openCodeFeedModernJSON(time.Now(), 12, 28, 40) + "\nEOF\n"
+		writeFakeBinary(t, bin, "opencode-usage", script, 0700)
+		got := (Collector{Seats: seats}).collect(t.Context(), "pi")
+		if got[key(piFlashSeat)] != 60 || got[key(piProSeat)] != 60 {
+			t.Fatalf("CLI feed with absent pi-usage failed: %v", got)
+		}
+		if _, exists := got[key(piZenDeepSeek)]; exists {
+			t.Fatalf("free Zen seat unexpectedly populated: %v", got)
+		}
+	})
+
+	t.Run("state_file_fresh_regular_rejects_symlink_and_stale", func(t *testing.T) {
+		_, home, _, _ := setup(t)
+		stateDir := filepath.Join(home, ".local", "state", "darkfactory")
+		if err := os.MkdirAll(stateDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		stateFile := filepath.Join(stateDir, "opencode-usage.json")
+		if err := os.WriteFile(stateFile, []byte(openCodeFeedModernJSON(time.Now(), 12, 28, 40)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		got := (Collector{Seats: seats}).collect(t.Context(), "pi")
+		if got[key(piFlashSeat)] != 60 || got[key(piProSeat)] != 60 {
+			t.Fatalf("fresh state file failed: %v", got)
+		}
+		target := filepath.Join(home, "target.json")
+		if err := os.WriteFile(target, []byte(openCodeFeedModernJSON(time.Now(), 12, 28, 40)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(stateFile); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, stateFile); err != nil {
+			t.Fatal(err)
+		}
+		got = (Collector{Seats: seats}).collect(t.Context(), "pi")
+		if len(got) != 0 {
+			t.Fatalf("symlink state file must be rejected: %v", got)
+		}
+		if err := os.Remove(stateFile); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stateFile, []byte(openCodeFeedModernJSON(time.Now(), 12, 28, 40)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		stale := time.Now().Add(-8 * time.Minute)
+		if err := os.Chtimes(stateFile, stale, stale); err != nil {
+			t.Fatal(err)
+		}
+		got = (Collector{Seats: seats}).collect(t.Context(), "pi")
+		if len(got) != 0 {
+			t.Fatalf("stale state file must be rejected: %v", got)
+		}
+	})
+
+	t.Run("partial_rolling_only_feed_fails_closed", func(t *testing.T) {
+		root, _, _, probes := setup(t)
+		feed := filepath.Join(root, "open.json")
+		body := fmt.Sprintf(`{"at":%d,"usage":{"rolling":{"percent":12}}}`, time.Now().UnixMilli())
+		if err := os.WriteFile(feed, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		probes["opencode"] = Probe{File: feed}
+		got := (Collector{Seats: seats, Probes: probes}).collect(t.Context(), "pi")
+		if _, exists := got[key(piFlashSeat)]; exists {
+			t.Fatalf("partial feed must not populate paid Flash: %v", got)
+		}
+		if _, exists := got[key(piProSeat)]; exists {
+			t.Fatalf("partial feed must not populate paid Pro: %v", got)
+		}
+		if got[key(piAstraSeat)] != 80 {
+			t.Fatalf("generic pi seat must still be parsed independently: %v", got)
+		}
+	})
+}
+
+func TestOpenCodeGoAuthKeyWithoutFeedStaysUnknownUnroutable(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	bin := filepath.Join(root, "bin")
+	authDir := filepath.Join(home, ".pi", "agent")
+	for _, d := range []string{bin, authDir} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(authDir, "auth.json"), []byte(`{"opencode-go":{"type":"api_key","key":"placeholder"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", bin)
+
+	seats := []runtime.Seat{piFlashSeat, piProSeat}
+	b := openCollectorTestBook(t, root)
+	c := Collector{Book: b, Seats: seats}
+	if err := c.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	st, err := b.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.Signals["probe:pi"].Ref; got != "QUOTA_UNAVAILABLE" {
+		t.Fatalf("probe:pi = %q, want QUOTA_UNAVAILABLE", got)
+	}
+	for _, s := range seats {
+		if _, exists := st.Signals["subscription:"+key(s)]; exists {
+			t.Fatalf("auth.json key presence must not fabricate subscription for %s: %+v", key(s), st.Signals["subscription:"+key(s)])
+		}
+	}
+	eng := &Engine{B: b, Policy: Policy{
+		Seats: seats,
+		RoleProviders: map[string][]string{
+			"worker":      {key(piFlashSeat), key(piProSeat)},
+			"critic":      {key(piFlashSeat)},
+			"spec_critic": {key(piFlashSeat)},
+			"spec_review": {key(piFlashSeat)},
+			"arbiter":     {key(piFlashSeat)},
+		},
+	}}
+	q := eng.quota()
+	if len(q) != 0 {
+		t.Fatalf("expected empty quota from key-only auth.json, got %v", q)
+	}
+	for _, task := range []book.Task{{Profile: book.ProfileQuick}, {Profile: book.ProfileFeature}} {
+		if seat, err := eng.routeWorkerForTask(task, q, nil); err != errQuota || seat != (runtime.Seat{}) {
+			t.Fatalf("%s route = %+v err=%v, want errQuota", task.Profile, seat, err)
+		}
+	}
+	if seat, err := specreview.SelectSeat(eng.Seats, eng.RoleProviders, q, []string{"openai"}, false); err == nil || seat != (runtime.Seat{}) {
+		t.Fatalf("SelectSeat must fail closed without feed, got %+v err=%v", seat, err)
+	}
+}
+
+func TestOpenCodeGoRefreshInvalidationTransitionsPreservePiAstra(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	bin := filepath.Join(root, "bin")
+	for _, d := range []string{home, bin} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", bin)
+	b := openCollectorTestBook(t, root)
+	piSrc := filepath.Join(root, "pi-src.json")
+	if err := os.WriteFile(piSrc, []byte(fmt.Sprintf(`{"at":%d,"percent":80}`, time.Now().UnixMilli())), 0600); err != nil {
+		t.Fatal(err)
+	}
+	feed := filepath.Join(root, "opencode-usage.json")
+	writeFeed := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(feed, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFeed(openCodeFeedModernJSON(time.Now(), 12, 28, 40))
+
+	collectorSeats := []runtime.Seat{piFlashSeat, piProSeat, piAstraSeat}
+	c := Collector{Book: b, Seats: collectorSeats, Probes: map[string]Probe{
+		"pi":       {File: piSrc},
+		"opencode": {File: feed},
+	}}
+	eng := &Engine{B: b, Policy: Policy{
+		Seats: []runtime.Seat{piFlashSeat, piProSeat, piAstraSeat, agyOpusSeat},
+		RoleProviders: map[string][]string{
+			"worker":      {key(piFlashSeat), key(piProSeat)},
+			"critic":      {key(agyOpusSeat), key(piFlashSeat)},
+			"spec_critic": {key(agyOpusSeat), key(piFlashSeat)},
+			"spec_review": {key(piFlashSeat)},
+			"arbiter":     {key(piFlashSeat)},
+		},
+		Limits: scheduler.Limits{Quota: map[string]int{key(agyOpusSeat): 90}},
+	}}
+	quick := book.Task{Profile: book.ProfileQuick}
+	feature := book.Task{Profile: book.ProfileFeature}
+
+	view := func(t *testing.T) book.State {
+		t.Helper()
+		st, err := b.View(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	refresh := func(t *testing.T) {
+		t.Helper()
+		if err := c.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	refresh(t)
+	st := view(t)
+	if st.Signals["subscription:"+key(piFlashSeat)].Ref != "60" || st.Signals["subscription:"+key(piProSeat)].Ref != "60" || st.Signals["subscription:"+key(piAstraSeat)].Ref != "80" {
+		t.Fatalf("initial subscription signals mismatch: flash=%q pro=%q astra=%q",
+			st.Signals["subscription:"+key(piFlashSeat)].Ref,
+			st.Signals["subscription:"+key(piProSeat)].Ref,
+			st.Signals["subscription:"+key(piAstraSeat)].Ref)
+	}
+	q := eng.quota()
+	if q[key(piFlashSeat)] != 60 || q[key(piProSeat)] != 60 || q[key(piAstraSeat)] != 80 {
+		t.Fatalf("initial engine quota = %v", q)
+	}
+	if seat, err := eng.routeWorkerForTask(quick, q, nil); err != nil || seat != piFlashSeat {
+		t.Fatalf("quick worker healthy = %+v err=%v, want Flash", seat, err)
+	}
+	if seat, err := eng.routeWorkerForTask(feature, q, nil); err != nil || seat != piFlashSeat {
+		t.Fatalf("feature worker (codex unknown) healthy = %+v err=%v, want Flash", seat, err)
+	}
+	if seat, err := specreview.SelectSeat(eng.Seats, eng.RoleProviders, q, []string{"openai"}, false); err != nil || seat != piFlashSeat {
+		t.Fatalf("Stage 3 healthy = %+v err=%v, want Flash", seat, err)
+	}
+
+	// Complete -> partial (rolling-only without weekly/monthly) invalidates both paid seats immediately.
+	writeFeed(fmt.Sprintf(`{"at":%d,"usage":{"rolling":{"percent":12}}}`, time.Now().UnixMilli()))
+	refresh(t)
+	st = view(t)
+	if st.Signals["subscription:"+key(piFlashSeat)].Ref != "0" || st.Signals["subscription:"+key(piProSeat)].Ref != "0" {
+		t.Fatalf("partial feed must invalidate paid seats to 0: flash=%q pro=%q",
+			st.Signals["subscription:"+key(piFlashSeat)].Ref, st.Signals["subscription:"+key(piProSeat)].Ref)
+	}
+	if st.Signals["subscription:"+key(piAstraSeat)].Ref != "80" {
+		t.Fatalf("partial feed must not clear pi/gpt-6.3-astra: %+v", st.Signals["subscription:"+key(piAstraSeat)])
+	}
+	q = eng.quota()
+	if q[key(piFlashSeat)] != 0 || q[key(piProSeat)] != 0 || q[key(piAstraSeat)] != 80 {
+		t.Fatalf("engine quota after partial invalidation = %v", q)
+	}
+	if _, err := eng.routeWorkerForTask(quick, q, nil); err != errQuota {
+		t.Fatalf("quick route must fail closed after invalidation, got %v", err)
+	}
+	if _, err := specreview.SelectSeat(eng.Seats, eng.RoleProviders, q, []string{"openai"}, false); err == nil {
+		t.Fatalf("SelectSeat must fail closed after invalidation")
+	}
+
+	// Recovery with complete legacy three-window payload restores paid seats.
+	writeFeed(openCodeFeedLegacyJSON(time.Now(), 12, 28, 40))
+	refresh(t)
+	st = view(t)
+	if st.Signals["subscription:"+key(piFlashSeat)].Ref != "60" || st.Signals["subscription:"+key(piProSeat)].Ref != "60" {
+		t.Fatalf("legacy complete recovery failed: flash=%q pro=%q",
+			st.Signals["subscription:"+key(piFlashSeat)].Ref, st.Signals["subscription:"+key(piProSeat)].Ref)
+	}
+	q = eng.quota()
+	if seat, err := eng.routeWorkerForTask(quick, q, nil); err != nil || seat != piFlashSeat {
+		t.Fatalf("quick route after recovery = %+v err=%v", seat, err)
+	}
+	if seat, err := specreview.SelectSeat(eng.Seats, eng.RoleProviders, q, []string{"openai"}, false); err != nil || seat != piFlashSeat {
+		t.Fatalf("SelectSeat after recovery = %+v err=%v", seat, err)
+	}
+
+	// Valid -> corrupt payload invalidates paid seats immediately without clearing pi/gpt-6.3-astra.
+	writeFeed(`{malformed`)
+	refresh(t)
+	st = view(t)
+	if st.Signals["subscription:"+key(piFlashSeat)].Ref != "0" || st.Signals["subscription:"+key(piProSeat)].Ref != "0" {
+		t.Fatalf("corrupt feed must invalidate paid seats: flash=%q pro=%q",
+			st.Signals["subscription:"+key(piFlashSeat)].Ref, st.Signals["subscription:"+key(piProSeat)].Ref)
+	}
+	if st.Signals["subscription:"+key(piAstraSeat)].Ref != "80" {
+		t.Fatalf("corrupt feed must not clear pi/gpt-6.3-astra: %+v", st.Signals["subscription:"+key(piAstraSeat)])
+	}
+	q = eng.quota()
+	if _, err := eng.routeWorkerForTask(feature, q, nil); err != errQuota {
+		t.Fatalf("feature route must fail closed on corrupt feed, got %v", err)
+	}
+	if _, err := specreview.SelectSeat(eng.Seats, eng.RoleProviders, q, []string{"openai"}, false); err == nil {
+		t.Fatalf("SelectSeat must fail closed on corrupt feed")
+	}
+
+	// Valid -> stale file invalidates paid seats again.
+	writeFeed(openCodeFeedModernJSON(time.Now(), 12, 28, 40))
+	refresh(t)
+	stale := time.Now().Add(-8 * time.Minute)
+	if err := os.Chtimes(feed, stale, stale); err != nil {
+		t.Fatal(err)
+	}
+	refresh(t)
+	st = view(t)
+	if st.Signals["subscription:"+key(piFlashSeat)].Ref != "0" || st.Signals["subscription:"+key(piProSeat)].Ref != "0" {
+		t.Fatalf("stale feed must invalidate paid seats: flash=%q pro=%q",
+			st.Signals["subscription:"+key(piFlashSeat)].Ref, st.Signals["subscription:"+key(piProSeat)].Ref)
+	}
+	if st.Signals["subscription:"+key(piAstraSeat)].Ref != "80" {
+		t.Fatalf("stale feed must not clear pi/gpt-6.3-astra: %+v", st.Signals["subscription:"+key(piAstraSeat)])
+	}
+	if q = eng.quota(); q[key(piAstraSeat)] != 80 {
+		t.Fatalf("engine quota lost pi/gpt-6.3-astra after stale refresh: %v", q)
 	}
 }

@@ -27,6 +27,54 @@ const quotaGrace = 15 * time.Minute
 const devinFreeSeatID = "devin/swe-2.1"
 const piDeepSeekFreeSeatID = "pi/deepseek-v4.1-flash-free"
 
+func isOpenCodeGoSeat(s runtime.Seat) bool {
+	return s.Provider == "pi" && s.Family == "deepseek" && (s.Model == "deepseek-v4.1-flash" || s.Model == "deepseek-v4-pro")
+}
+
+// opencodeGoFeed reads the live OpenCode Go usage feed: an explicit opencode
+// probe, the opencode-usage CLI on PATH, or a fresh <=5m regular non-symlink
+// state file. Missing, stale, partial or corrupt feeds stay unknown.
+func (c Collector) opencodeGoFeed(ctx context.Context) (int, bool) {
+	p, explicit := c.Probes["opencode"]
+	if !explicit {
+		if _, err := exec.LookPath("opencode-usage"); err == nil {
+			p = Probe{Command: "opencode-usage", Args: []string{"--json"}}
+		} else {
+			p = Probe{File: filepath.Join(os.Getenv("HOME"), ".local/state/darkfactory", "opencode-usage.json")}
+		}
+	}
+	raw, ok := readProbe(ctx, p)
+	if !ok {
+		return 0, false
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil {
+		if n < 0 || n > 100 {
+			return 0, false
+		}
+		return n, true
+	}
+	var src struct {
+		At        int64
+		Percent   *int
+		Remaining map[string]int
+		Headers   map[string]map[string]string
+	}
+	if strict.Decode(raw, &src) != nil {
+		return 0, false
+	}
+	now := time.Now()
+	if src.At != 0 && (src.At > now.UnixMilli() || src.At <= now.Add(-5*time.Minute).UnixMilli()) {
+		return 0, false
+	}
+	if src.Percent != nil {
+		if *src.Percent < 0 || *src.Percent > 100 {
+			return 0, false
+		}
+		return *src.Percent, true
+	}
+	return usagePercent(raw, "opencode-go", now)
+}
+
 func devinCredentialsReady() bool {
 	home := os.Getenv("HOME")
 	if home == "" {
@@ -266,6 +314,20 @@ func (c Collector) collect(ctx context.Context, provider string) map[string]int 
 		Remaining map[string]int
 		Headers   map[string]map[string]string
 	}
+	hasOpenCodeGo := false
+	if provider == "pi" {
+		for _, s := range c.Seats {
+			if isOpenCodeGoSeat(s) {
+				hasOpenCodeGo = true
+				break
+			}
+		}
+	}
+	var opencodePct int
+	var opencodeKnown bool
+	if hasOpenCodeGo {
+		opencodePct, opencodeKnown = c.opencodeGoFeed(ctx)
+	}
 	switch {
 	case !explicit && provider == "codex":
 		for attempt := 0; attempt < 2 && !known && ctx.Err() == nil; attempt++ {
@@ -313,17 +375,25 @@ func (c Collector) collect(ctx context.Context, provider string) map[string]int 
 				known = true
 				break
 			}
-			return out
-		}
-		if n, e := strconv.Atoi(strings.TrimSpace(string(raw))); e == nil {
+			if !(provider == "pi" && hasOpenCodeGo) {
+				return out
+			}
+		} else if n, e := strconv.Atoi(strings.TrimSpace(string(raw))); e == nil {
 			pct = n
 			known = true
 		} else if strict.Decode(raw, &source) == nil {
 			now := time.Now().UnixMilli()
 			if source.At != 0 && (source.At > now || source.At <= now-300000) {
-				return out
-			}
-			if provider == "agy" {
+				if !(provider == "pi" && hasOpenCodeGo) {
+					return out
+				}
+				source = struct {
+					At        int64
+					Percent   *int
+					Remaining map[string]int
+					Headers   map[string]map[string]string
+				}{}
+			} else if provider == "agy" {
 				agyGroups = agyGroupQuotas(raw)
 			} else {
 				if source.Percent != nil {
@@ -335,7 +405,15 @@ func (c Collector) collect(ctx context.Context, provider string) map[string]int 
 				}
 			}
 		} else {
-			return out
+			if !(provider == "pi" && hasOpenCodeGo) {
+				return out
+			}
+			source = struct {
+				At        int64
+				Percent   *int
+				Remaining map[string]int
+				Headers   map[string]map[string]string
+			}{}
 		}
 	}
 	for _, s := range c.Seats {
@@ -354,6 +432,9 @@ func (c Collector) collect(ctx context.Context, provider string) map[string]int 
 				// Paid devin seats require explicit per-seat usage.
 			case provider == "pi" && id == piDeepSeekFreeSeatID:
 				// OpenCode Zen DeepSeek seat never inherits generic provider-level pi quota.
+			case provider == "pi" && isOpenCodeGoSeat(s):
+				// Paid OpenCode Go seats bind strictly to the live opencode feed.
+				n, ok = opencodePct, opencodeKnown
 			default:
 				n, ok = pct, known
 			}
@@ -403,6 +484,20 @@ func (c Collector) Refresh(ctx context.Context) error {
 			if o.provider == "agy" {
 				for _, s := range c.Seats {
 					if !s.Valid() || s.Provider != "agy" {
+						continue
+					}
+					id := key(s)
+					if _, ok := o.values[id]; ok {
+						continue
+					}
+					if prev, exists := x.Signals["subscription:"+id]; exists && prev.ID != "" && prev.Ref != "0" {
+						x.Put(book.Signal{ID: "subscription:" + id, Kind: "subscription", At: x.At, Ref: "0"})
+					}
+				}
+			}
+			if o.provider == "pi" {
+				for _, s := range c.Seats {
+					if !s.Valid() || !isOpenCodeGoSeat(s) {
 						continue
 					}
 					id := key(s)
