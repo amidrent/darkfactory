@@ -123,7 +123,7 @@ test('Pi Gemini Ultra returns only OAuth metadata and observed counters, includi
 
 test('Pi UTC today is independent from the inclusive observed pilot bounds and clock skew', async (t) => {
   const { collect, log } = await piFixture(t);
-  assert.deepEqual(PILOT_MODELS, ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
+  assert.deepEqual(PILOT_MODELS, ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-helium']);
   const end = Date.UTC(2027, 0, 9);
   const nowMs = end + 1000;
   const first = '2026-10-01T01:02:03.000Z';
@@ -133,6 +133,7 @@ test('Pi UTC today is independent from the inclusive observed pilot bounds and c
   await log([
     piRow(undefined, { timestamp: end, model: PILOT_MODELS[2], usage: usage(3) }),
     piRow(end + 1, { model: PILOT_MODELS[3], usage: usage(4) }),
+    piRow(end, { model: PILOT_MODELS[4], usage: usage(5) }),
     piRow(nowMs + 60_000, { usage: { input: -1, cacheRead: '42', output: 1.5 } }),
     piRow(nowMs + 60_001, { errorMessage: '429' }), piRow('invalid', { errorMessage: '429' }), piRow(null),
     piRow(end, { provider: 'other' }), piRow(end, { role: 'user' }), piRow(end, { model: 'unknown' }),
@@ -144,14 +145,19 @@ test('Pi UTC today is independent from the inclusive observed pilot bounds and c
   assert.equal(daysLeft, 0);
   assert.equal(rateLimitState, 'OK');
   const counts = (requests, n) => ({ requests, ...usage(n) });
-  assert.deepEqual(today, { ...counts(3, 7), byModel: {
+  assert.deepEqual(today, { ...counts(4, 12), byModel: {
     [PILOT_MODELS[0]]: counts(1, 0), [PILOT_MODELS[1]]: counts(0, 0),
     [PILOT_MODELS[2]]: counts(1, 3), [PILOT_MODELS[3]]: counts(1, 4),
+    [PILOT_MODELS[4]]: counts(1, 5),
   } });
-  assert.deepEqual(pilot, { ...counts(3, 6), byModel: {
+  assert.deepEqual(pilot, { ...counts(4, 11), byModel: {
     [PILOT_MODELS[0]]: counts(1, 1), [PILOT_MODELS[1]]: counts(1, 2),
     [PILOT_MODELS[2]]: counts(1, 3), [PILOT_MODELS[3]]: counts(0, 0),
+    [PILOT_MODELS[4]]: counts(1, 5),
   } });
+  assert.equal(PILOT_MODELS[4], 'gemini-helium');
+  assert.deepEqual(today.byModel['gemini-helium'], counts(1, 5));
+  assert.deepEqual(pilot.byModel['gemini-helium'], counts(1, 5));
   const narrow = await collect({ nowMs, pilotStartMs: end - 1, pilotEndMs: end - 1 });
   assert.equal(narrow.pilot.requests, 1);
   assert.equal(narrow.observedStartIso, new Date(end - 1).toISOString());

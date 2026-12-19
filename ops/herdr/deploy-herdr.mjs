@@ -44,6 +44,144 @@ function sha256Hex(buffer) {
   return createHash('sha256').update(buffer).digest('hex');
 }
 
+// Deterministic JS comment stripper used by the one-bug mechanical gate.
+// Removes // line comments and /* ... */ block comments (block comments
+// collapse to a single space so adjacent tokens never fuse) while copying
+// single-quoted, double-quoted, and template string literals verbatim,
+// including backslash escapes and ${...} template expressions.
+export function stripJsComments(source) {
+  const input = typeof source === 'string'
+    ? source
+    : Buffer.isBuffer(source) ? source.toString('utf8') : String(source);
+  const out = [];
+  const stack = [{ mode: 'code', braceDepth: 0 }];
+  let i = 0;
+  while (i < input.length) {
+    const context = stack[stack.length - 1];
+    const ch = input[i];
+    if (context.mode === 'template') {
+      if (ch === '\\') {
+        out.push(ch);
+        i++;
+        if (i < input.length) {
+          out.push(input[i]);
+          i++;
+        }
+        continue;
+      }
+      if (ch === '`') {
+        out.push(ch);
+        i++;
+        stack.pop();
+        continue;
+      }
+      if (ch === '$' && input[i + 1] === '{') {
+        out.push('$', '{');
+        i += 2;
+        stack.push({ mode: 'templateExpr', braceDepth: 0 });
+        continue;
+      }
+      out.push(ch);
+      i++;
+      continue;
+    }
+
+    if (ch === '/' && input[i + 1] === '/') {
+      out.push(' ');
+      i += 2;
+      while (i < input.length && input[i] !== '\n' && input[i] !== '\r') i++;
+      continue;
+    }
+    if (ch === '/' && input[i + 1] === '*') {
+      out.push(' ');
+      i += 2;
+      while (i < input.length && !(input[i] === '*' && input[i + 1] === '/')) i++;
+      if (i < input.length) i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      out.push(ch);
+      i++;
+      while (i < input.length) {
+        const c = input[i];
+        out.push(c);
+        i++;
+        if (c === '\\') {
+          if (i < input.length) {
+            out.push(input[i]);
+            i++;
+          }
+          continue;
+        }
+        if (c === quote) break;
+      }
+      continue;
+    }
+    if (ch === '`') {
+      out.push(ch);
+      i++;
+      stack.push({ mode: 'template', braceDepth: 0 });
+      continue;
+    }
+    if (context.mode === 'templateExpr') {
+      if (ch === '{') {
+        context.braceDepth++;
+        out.push(ch);
+        i++;
+        continue;
+      }
+      if (ch === '}') {
+        if (context.braceDepth === 0) {
+          out.push(ch);
+          i++;
+          stack.pop();
+          continue;
+        }
+        context.braceDepth--;
+        out.push(ch);
+        i++;
+        continue;
+      }
+    }
+    out.push(ch);
+    i++;
+  }
+  return out.join('');
+}
+
+const PARENT_IMPORT_PATTERN = /(?:\b(?:from|import)\s*|\bimport\s*\(\s*)["'`]\.\.\//;
+
+export function checkModParentImport(source, name = '') {
+  const stripped = stripJsComments(source);
+  if (PARENT_IMPORT_PATTERN.test(stripped)) throw new Error(`mod_parent_import:${name}`);
+  return stripped;
+}
+
+export function checkKeysModColon(keys, modDirs = []) {
+  const parsed = typeof keys === 'string' || Buffer.isBuffer(keys)
+    ? JSON.parse(Buffer.isBuffer(keys) ? keys.toString('utf8') : keys)
+    : keys;
+  const dirs = modDirs instanceof Set ? modDirs : new Set(modDirs);
+  const inspect = value => {
+    if (typeof value === 'string') {
+      const colon = value.indexOf(':');
+      if (colon > 0 && dirs.has(value.slice(0, colon))) {
+        throw new Error(`mod_colon_command:${value}`);
+      }
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) inspect(item);
+      return;
+    }
+    if (isPlainObject(value)) {
+      for (const item of Object.values(value)) inspect(item);
+    }
+  };
+  inspect(parsed);
+}
+
 // Containment check on canonicalized absolute paths. Both paths must be
 // real (no symlink indirection) before comparison.
 function isInside(rootReal, candidateReal) {
@@ -434,10 +572,25 @@ export async function planAppDeploy({
   if (entries.length === 0) throw new Error('app_source_empty');
   if (gitVerify) await verifyAppGitTree({ rootReal, sha, sourceReal: source, entries });
 
+  const modDirs = new Set();
+  const modsRoot = join(source, 'mods');
+  const modsInfo = await lstatOrNull(modsRoot);
+  if (modsInfo !== null && !modsInfo.isSymbolicLink() && modsInfo.isDirectory()) {
+    for (const dirent of await readdir(modsRoot, { withFileTypes: true })) {
+      if (dirent.isDirectory()) modDirs.add(dirent.name);
+    }
+  }
+
   for (const entry of entries) {
     if (entry.name === PREVIEW_RENDERER) entry.mode = 0o700;
     const rendered = renderAppContent(entry.content, entry.name, replacements);
     validateRenderedContent(rendered, entry.name, entry.content);
+    if (/^mods\/[^/]+\/.*\.(?:js|mjs)$/.test(entry.name)) {
+      checkModParentImport(rendered.toString('utf8'), entry.name);
+    }
+    if (entry.name === 'keys.json') {
+      checkKeysModColon(rendered.toString('utf8'), modDirs);
+    }
     entry.content = rendered;
     entry.sha256 = sha256Hex(rendered);
     entry.bytes = rendered.length;

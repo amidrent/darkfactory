@@ -19,6 +19,12 @@ import { fileURLToPath } from "node:url";
 import { host } from "./test-fixtures/workspace-host.mjs";
 import { PILOT_MODELS } from "./pi-gemini-ultra-telemetry.mjs";
 import {
+  checkKeysModColon,
+  checkModParentImport,
+  planAppDeploy,
+  stripJsComments,
+} from "./deploy-herdr.mjs";
+import {
   DF_BIN_REL,
   DF_BOOK_REL,
   DF_SERVE_ENV_REL,
@@ -52,6 +58,7 @@ const fixtureUrl = new URL("./test-fixtures/workspace-host.mjs", import.meta.url
 const modRoot = new URL("./app/mods/", import.meta.url).href;
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 const factoryMapDir = fileURLToPath(new URL("./app/mods/factory-map/", import.meta.url));
+const appDir = fileURLToPath(new URL("./app/", import.meta.url));
 
 const nativeStubSource = `
 export * from ${JSON.stringify(fixtureUrl)};
@@ -394,6 +401,27 @@ async function listJsFiles(dir) {
   return out;
 }
 
+// Static mirror of the deploy-herdr mechanical gate: scans every mod JS file
+// with the comment-aware parent-specifier check and keys.json mod-colon commands.
+async function checkStaticModTree(root) {
+  const modsDir = join(root, "mods");
+  const modNames = (await readdir(modsDir, { withFileTypes: true }))
+    .filter((d) => d.isDirectory())
+    .map((d) => d.name)
+    .sort();
+  const jsFiles = [];
+  for (const name of modNames) jsFiles.push(...await listJsFiles(join(modsDir, name)));
+  jsFiles.sort();
+  for (const file of jsFiles) {
+    checkModParentImport(await readFile(file, "utf8"), file);
+  }
+  const keysPath = join(root, "keys.json");
+  if (existsSync(keysPath)) {
+    checkKeysModColon(await readFile(keysPath, "utf8"), modNames);
+  }
+  return { modNames, jsFiles };
+}
+
 test("POSIX sh syntax check (/bin/sh -n -c) passes on ALL df3 shell helpers with zero escaped quotes inside single quotes", () => {
   const scripts = {
     LOCAL_API_SH,
@@ -428,11 +456,14 @@ test("0-PII, 0-tailnet-hostname, 0-secret, and GPUI static hygiene across factor
     combinedFm.push(src);
     assert.doesNotMatch(src, /svg\(\)\.path\(/, `${file} must pass path directly to svg(path)`);
     assert.doesNotMatch(src, /\.(?:bg|text_color|border_color)\([^)]*["'`]transparent["'`]/, `${file} must use #00000000 instead of transparent`);
-    assert.doesNotMatch(src, /from\s+["']\.\.\//, `${file} must have zero cross-mod ../ relative imports`);
+    checkModParentImport(src, file);
     assert.doesNotMatch(src, /(?:^|[^.\w])notify\s*\(|\bherdr\.notify\s*\(/m, `${file} must not emit toasts`);
     assert.doesNotMatch(src, /\.ts\.net/i, `${file} must not hardcode raw tailnet hostname`);
     assert.doesNotMatch(src, /@gmail\.com|@yandex\.|@mail\.ru/i, `${file} must not contain personal emails`);
   }
+  const { modNames, jsFiles } = await checkStaticModTree(appDir);
+  assert.ok(modNames.includes("df-status") && modNames.includes("df-menu") && modNames.includes("new-menu"));
+  assert.ok(jsFiles.length >= 20, "expected all mod JS files to be scanned");
   const allFm = combinedFm.join("\n");
   for (const requiredPlaceholder of [
     "__DF_SNAPSHOT_URL__",
@@ -454,6 +485,98 @@ test("0-PII, 0-tailnet-hostname, 0-secret, and GPUI static hygiene across factor
     assert.doesNotMatch(content, /\.tail[0-9a-f]+\.ts\.net/i, `${rel} leaks raw tailnet hostname`);
     assert.doesNotMatch(content, /@gmail\.com|@yandex\.|@mail\.ru/i, `${rel} leaks personal email`);
   }
+});
+
+test("self-contained mod helper copies byte-match canonical files and keys.json has zero mod-colon commands", async () => {
+  for (const [copy, canonical] of [
+    ["mods/df-status/quote.js", "mods/df-menu/quote.js"],
+    ["mods/df-status/df3-model.js", "mods/factory-map/df3-model.js"],
+    ["mods/df-status/df3-view.js", "mods/factory-map/df3-view.js"],
+    ["mods/new-menu/roles.js", "mods/spaces/roles.js"],
+  ]) {
+    const [copyBytes, canonicalBytes] = await Promise.all([
+      readFile(join(appDir, copy)),
+      readFile(join(appDir, canonical)),
+    ]);
+    assert.ok(Buffer.isBuffer(copyBytes) && Buffer.isBuffer(canonicalBytes));
+    assert.ok(copyBytes.equals(canonicalBytes), `${copy} must byte-match ${canonical}`);
+  }
+  const modNames = (await readdir(join(appDir, "mods"), { withFileTypes: true }))
+    .filter((d) => d.isDirectory())
+    .map((d) => d.name);
+  const keys = JSON.parse(await readFile(join(appDir, "keys.json"), "utf8"));
+  checkKeysModColon(keys, modNames);
+  // Built-in parameterized Herdr commands and dot-notation mod commands stay legal.
+  checkKeysModColon({
+    global: { a: "space.select:1", b: "pane.go:left", c: "layout.toggle:sidebar", d: "mod.open:picker" },
+    terminal: { e: "send:\u0017", f: "df-status.quote" },
+  }, modNames);
+});
+
+test("stripJsComments removes comments without corrupting strings/templates or fusing tokens", () => {
+  const source = [
+    'const url = "http://example.test/*keep*/"; // trailing',
+    "const single = '/* keep */ // keep'; /* block */",
+    "const tpl = `line // keep /* keep */ ${1 /*gone*/ + 2}`;",
+    'let a = 1; /* fused? */let b = 2;',
+    'import { x } from /* helper */ "../other/x.js";',
+  ].join("\n");
+  const stripped = stripJsComments(source);
+  assert.ok(stripped.includes('"http://example.test/*keep*/"'));
+  assert.ok(stripped.includes("'/* keep */ // keep'"));
+  assert.ok(stripped.includes("`line // keep /* keep */"));
+  assert.ok(stripped.includes("let a = 1;  let b = 2;"));
+  assert.equal(stripped.includes("trailing"), false);
+  assert.equal(stripped.includes("/* block */"), false);
+  assert.equal(stripped.includes("gone"), false);
+  assert.match(stripped, /from\s+"\.\.\/other\/x\.js"/);
+  // Comments alone never trigger the parent-import gate.
+  checkModParentImport('// import { x } from "../other/x.js";\n/* from "../y.js" */\nexport const ok = 1;\n', "mods/a/main.js");
+});
+
+test("comment-aware mod gate rejects parent imports and mod-colon keys in both planAppDeploy and static scan", async (t) => {
+  const sandbox = await mkdtemp(join(tmpdir(), "herdr-mod-gate-"));
+  t.after(() => rm(sandbox, { recursive: true, force: true }));
+  const repo = join(sandbox, "repo");
+  const app = join(repo, "app");
+  const target = join(sandbox, "target");
+  await mkdir(join(app, "mods/demo"), { recursive: true });
+  await writeFile(join(app, "keys.json"), JSON.stringify({ global: {}, terminal: {} }));
+  const plan = () => planAppDeploy({
+    repoRoot: repo,
+    appSubdir: "app",
+    targetDir: target,
+    sha: "0".repeat(40),
+    skipGitVerify: true,
+  });
+  const endsWithMain = (error) => error instanceof Error &&
+    error.message.startsWith("mod_parent_import:") && error.message.endsWith("mods/demo/main.js");
+
+  const parentCases = [
+    ['from "../other/x.js"', 'import { thing } from "../other/x.js";\nexport const ok = true;\n'],
+    ['side-effect import', 'import "../df-menu/quote.js";\nexport const ok = true;\n'],
+    ['spaceless import', 'import{quoteSelectionIntoTerminal}from"../df-menu/quote.js";\nexport const ok = true;\n'],
+    ['comment-separated import', 'import { thing } from /* helper */ "../other/x.js";\nexport const ok = true;\n'],
+    ['dynamic import', 'export const load = () => import(/* c */ "../other/x.js");\n'],
+    ['export from', 'export { thing } from "../other/x.js";\n'],
+  ];
+  for (const [label, source] of parentCases) {
+    await writeFile(join(app, "mods/demo/main.js"), source);
+    await assert.rejects(plan(), endsWithMain, `planAppDeploy must reject ${label}`);
+    await assert.rejects(checkStaticModTree(app), endsWithMain, `static scan must reject ${label}`);
+  }
+
+  // keys.json mod-colon command rejected by both deploy plan and static scan.
+  await writeFile(join(app, "mods/demo/main.js"), "export const ok = true;\n");
+  await mkdir(join(app, "mods/df-status"), { recursive: true });
+  await writeFile(join(app, "mods/df-status/main.js"), "export const ok = true;\n");
+  await writeFile(join(app, "keys.json"), JSON.stringify({
+    global: { "alt-x": "draft-guard.safe-close-tab" },
+    terminal: { "alt-q": "df-status:quote" },
+  }));
+  const endsWithKeys = (error) => error instanceof Error && error.message === "mod_colon_command:df-status:quote";
+  await assert.rejects(plan(), endsWithKeys, "planAppDeploy must reject mod-colon keys.json action");
+  await assert.rejects(checkStaticModTree(app), endsWithKeys, "static scan must reject mod-colon keys.json action");
 });
 
 test("normalizes both df3 status --json and /api/state?mode=live identically and picks R3 over stale R1", () => {
@@ -745,7 +868,7 @@ test("Pi renders full-width with compact units, hides dead OpenCode Go and zero-
   const tree = view.render();
   const card = byId(tree, "pi-gemini-ultra-card");
   assert.doesNotMatch(textOf(tree), /OpenCode Go|no active Go plan|bogus quota/);
-  assert.doesNotMatch(textOf(card), /%|NaN|undefined|carbon|hydrogen|flash-lite|12635083/);
+  assert.doesNotMatch(textOf(card), /%|NaN|undefined|carbon|hydrogen|flash-lite|helium|12635083/);
   assert.match(compactText(card), /Pi · Gemini Ultra 22d · Jan 9 '27 OAuth OK/);
   assert.match(compactText(card), /Today \(UTC\) 0 reqs 0 tok in 0 cache 0 out 0 no runs today/);
   assert.match(compactText(card), /Pilot 1,187 reqs 125\.2M tok in 12\.6M cache 110\.6M out 2\.0M neon 1,187 reqs/);
@@ -775,7 +898,7 @@ test("Pi renders full-width with compact units, hides dead OpenCode Go and zero-
   host.execImpl = () => piResult(piSample(now));
   await view.refreshPiGeminiUltra();
   const multiCard = byId(view.render(), "pi-gemini-ultra-card");
-  for (const shortName of ["neon", "carbon", "hydrogen", "flash-lite"]) {
+  for (const shortName of ["neon", "carbon", "hydrogen", "flash-lite", "helium"]) {
     assert.equal(textOf(multiCard).split(shortName).length, 3);
   }
   host.shared.set("df.telemetry", null);

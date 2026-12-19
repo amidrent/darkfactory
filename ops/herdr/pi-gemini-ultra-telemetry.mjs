@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const PILOT_MODELS = Object.freeze([
-  'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite',
+  'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-helium',
 ]);
 export const PILOT_END_MS = Date.UTC(2027, 0, 9);
 export const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;

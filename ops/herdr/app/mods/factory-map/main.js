@@ -24,7 +24,7 @@ const PI_ULTRA_POLL_MS = 30_000;
 const PI_ULTRA_STALE_MS = 120_000;
 const PI_ULTRA_EXPIRE_MS = 10 * 60_000;
 const PI_ULTRA_CLOCK_SKEW_MS = 60_000;
-const PI_ULTRA_MODELS = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-3.5-flash-lite"];
+const PI_ULTRA_MODELS = ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-helium"];
 const WORKER_USAGE_FRESH_MS = 120_000; // GCE telemetry is polled once per minute.
 const MONTH_LIMIT_EUR = 35.0;
 const DAY_LIMIT_EUR = 2.0;
@@ -1352,7 +1352,7 @@ export default class FactoryMap extends View {
     };
     const fmtInt = (v) => String(Math.round(v)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
     const fmtReqs = (n) => `${fmtInt(n)} ${n === 1 ? "req" : "reqs"}`;
-    const shortModel = (m) => m.replace(/^gemini-(?:4-|3\.5-)/, "");
+    const shortModel = (m) => m.replace(/^gemini-(?:4-|3\.5-)?/, "");
     const tokTotal = (x) => x.input + x.cacheRead + x.output;
 
     const metricCol = (lbl, val, muted) => v_flex().min_w(0).gap(1)
