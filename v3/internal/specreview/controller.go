@@ -17,6 +17,8 @@ import (
 	"time"
 )
 
+const MaxSpecReviewRounds = book.MaxSpecReviewRounds
+
 // ReviewOutput is the structured verdict returned by the blind Stage 3 reviewer.
 type ReviewOutput struct {
 	Status   string             `json:"status"`
@@ -110,6 +112,11 @@ type CasePlan struct {
 // ResolveCaseRound enforces canonical deterministic CaseID, open-case anti-reset
 // (SPEC_REVIEW_OPEN_CASE_EXISTS), and linear round monotonicity (SPEC_REVIEW_CHAIN_BROKEN).
 func ResolveCaseRound(s book.State, project, cleanSpec, reqCaseID, reqPrevID string) (CasePlan, error) {
+	return ResolveCaseRoundAt(s, project, cleanSpec, reqCaseID, reqPrevID, time.Now().UnixMilli())
+}
+
+// ResolveCaseRoundAt evaluates the same launch and commit gates at the supplied time.
+func ResolveCaseRoundAt(s book.State, project, cleanSpec, reqCaseID, reqPrevID string, now int64) (CasePlan, error) {
 	caseID := strings.TrimSpace(reqCaseID)
 	if caseID == "" {
 		caseID = book.SpecReviewCaseID(project, cleanSpec)
@@ -125,18 +132,21 @@ func ResolveCaseRound(s book.State, project, cleanSpec, reqCaseID, reqPrevID str
 		}
 	}
 
-	// Open-case anti-reset: forbid opening a fresh case or using a different CaseID
-	// when any unclosed (revise/block) case exists for (project, cleanSpec).
+	latestSame, hasSame := latestByCase[caseID]
+	if hasSame && (latestSame.Project != project || latestSame.SpecPath != cleanSpec) {
+		return CasePlan{}, fault.New("SPEC_REVIEW_CHAIN_BROKEN", "CaseID belongs to a different project or spec_path")
+	}
+	if latestSame.Round >= MaxSpecReviewRounds {
+		return CasePlan{}, fault.New("SPEC_REVIEW_ROUND_CAP", "Spec review round limit reached for case "+caseID+"; use a new case ID")
+	}
+	nextRound := latestSame.Round + 1
 	for cid, latest := range latestByCase {
-		if cid == caseID {
-			continue
-		}
-		if latest.Project == project && latest.SpecPath == cleanSpec && latest.Status != "pass" {
-			return CasePlan{}, fault.New("SPEC_REVIEW_OPEN_CASE_EXISTS", "An unclosed spec review case already exists for this spec; continue case "+cid)
+		if cid != caseID && latest.Project == project && latest.SpecPath == cleanSpec && latest.Status != "pass" &&
+			!book.IsSupersededCappedCase(s, project, cid, latest, caseID, nextRound, now) {
+			return CasePlan{}, fault.New("SPEC_REVIEW_OPEN_CASE_EXISTS", "An unclosed spec review case blocks this review: "+cid)
 		}
 	}
 
-	latestSame, hasSame := latestByCase[caseID]
 	prevArg := strings.TrimSpace(reqPrevID)
 	if !hasSame {
 		if prevArg != "" {
@@ -149,16 +159,13 @@ func ResolveCaseRound(s book.State, project, cleanSpec, reqCaseID, reqPrevID str
 		}, nil
 	}
 
-	if latestSame.Project != project || latestSame.SpecPath != cleanSpec {
-		return CasePlan{}, fault.New("SPEC_REVIEW_CHAIN_BROKEN", "CaseID belongs to a different project or spec_path")
-	}
 	if prevArg != "" && prevArg != latestSame.ID {
 		return CasePlan{}, fault.New("SPEC_REVIEW_CHAIN_BROKEN", "Supplied --previous-id does not match the latest round "+latestSame.ID)
 	}
 	prevCopy := latestSame
 	return CasePlan{
 		CaseID:     caseID,
-		Round:      latestSame.Round + 1,
+		Round:      nextRound,
 		PreviousID: latestSame.ID,
 		Prev:       &prevCopy,
 	}, nil
@@ -297,7 +304,20 @@ func ActiveOwnerDecisionsForCase(s book.State, project, caseID string, now int64
 // open findings and verbatim owner decisions (Outcome, ChoiceText, Reason) so the
 // independent reviewer verifies the revised spec implements the chosen option.
 func BuildReviewPrompt(pkt Packet, plan CasePlan, ownerDecisions []book.Decision) string {
+	return BuildReviewPromptWithSkill(pkt, plan, ownerDecisions, "")
+}
+
+func reviewerChecklistInstruction(path string) string {
+	if path == "" {
+		return ""
+	}
+	return "Read-only Stage 3 checklist: " + path + "\nYou MUST read this exact mounted file before issuing a verdict. Use its review criteria and the JSON contract below.\n"
+}
+
+// BuildReviewPromptWithSkill cites only a caller-verified, mounted checklist.
+func BuildReviewPromptWithSkill(pkt Packet, plan CasePlan, ownerDecisions []book.Decision, reviewerDocPath string) string {
 	var b strings.Builder
+	b.WriteString(reviewerChecklistInstruction(reviewerDocPath))
 	fmt.Fprintf(&b, "You are an independent blind Stage 3 specification reviewer for project %q.\n", pkt.Project)
 	fmt.Fprintf(&b, "CaseID: %s | Round: %d | Profile: %s\n", plan.CaseID, plan.Round, pkt.Profile)
 	fmt.Fprintf(&b, "Reviewed documents (read-only): spec=%s, plan=%s", pkt.SpecPath, pkt.PlanPath)
@@ -306,6 +326,15 @@ func BuildReviewPrompt(pkt Packet, plan CasePlan, ownerDecisions []book.Decision
 	}
 	b.WriteString("\n\n")
 	b.WriteString("Inspect the full untruncated session transcript and all reviewed documents.\n")
+	b.WriteString("Use the 5 defect categories: Agreed-decision violation, Requirements conflict, Ambiguous wording, Requirements gap, Unverifiable acceptance.\n")
+	b.WriteString("For each defect give a stable ID (never ROUND_CAP), a concrete counterexample, exact source locations and an observable closure condition in EvidenceRef. Use ResolutionMarker: Restore agreement | User decision needed | Verify fact | Author fix (local convention).\n")
+	b.WriteString("Only concrete P0/P1 defects may be open or still_open. P2 nits NEVER block status: \"pass\"; mention them only in the summary. Return pass exactly when no open or still_open findings remain.\n")
+	if plan.Round >= 2 {
+		b.WriteString("Scope is delta-only: check prior open findings and only new P0/P1 defects introduced by the revision. Do not reopen unrelated issues.\n")
+	}
+	if plan.Round == MaxSpecReviewRounds {
+		b.WriteString("Round 3 is the final convergence sign-off: pass if no concrete P0/P1 remain. Mark unresolved product trade-offs as User decision needed; there is no fourth round.\n")
+	}
 	b.WriteString("Return ONLY a JSON object with keys: {\"status\": \"pass\"|\"revise\"|\"block\", \"summary\": \"...\", \"findings\": [{\"ID\": \"...\", \"Category\": \"...\", \"ResolutionMarker\": \"...\", \"Status\": \"open\"|\"fixed\"|\"dismissed\"|\"still_open\", \"EvidenceRef\": \"...\"}]}.\n")
 
 	if plan.Prev != nil {
@@ -346,6 +375,9 @@ func ValidateFindings(s book.State, project, caseID string, prev *book.SpecRevie
 	byID := map[string]book.SpecFinding{}
 	openCount := 0
 	for _, f := range out.Findings {
+		if strings.EqualFold(strings.TrimSpace(f.ID), book.RoundCapResetRef) {
+			return 0, fault.New("FINDING_INVALID", "Finding ID ROUND_CAP is reserved for reset authorization")
+		}
 		if !book.Clean(f.ID) {
 			return 0, fault.New("FINDING_INVALID", "Every finding must have a clean non-empty ID")
 		}
@@ -408,6 +440,9 @@ func ValidateFindings(s book.State, project, caseID string, prev *book.SpecRevie
 	if openCount > 0 && out.Status == "pass" {
 		return 0, fault.New("SPEC_REVIEW_OPEN_FINDINGS", "Cannot pass spec review while open or still_open findings remain")
 	}
+	if openCount == 0 && out.Status != "pass" {
+		return 0, fault.New("SPEC_REVIEW_NO_OPEN_FINDINGS", "Non-pass spec review verdict requires at least one open or still_open finding")
+	}
 	return openCount, nil
 }
 
@@ -450,7 +485,7 @@ func Run(ctx context.Context, cfg Config, req Request) (Result, error) {
 	}
 
 	// 2. Resolve canonical CaseID, open-case anti-reset, and linear round chain.
-	plan, err := ResolveCaseRound(state, cfg.Project, pkt.SpecPath, req.CaseID, req.PreviousID)
+	plan, err := ResolveCaseRoundAt(state, cfg.Project, pkt.SpecPath, req.CaseID, req.PreviousID, now)
 	if err != nil {
 		return Result{}, err
 	}
@@ -620,30 +655,13 @@ func Run(ctx context.Context, cfg Config, req Request) (Result, error) {
 	var committedRun book.Run
 	var committedSR book.SpecReview
 	err = cfg.Book.Change(0, "spec_review", func(x *book.Tx) error {
-		// Re-check open-case anti-reset and concurrent round monotonicity inside atomic Tx.
-		latestByCase := map[string]book.SpecReview{}
-		for _, sr := range x.SpecReviews {
-			if cur, ok := latestByCase[sr.CaseID]; !ok || sr.Round > cur.Round {
-				latestByCase[sr.CaseID] = sr
-			}
+		// Recompute the next legal round at commit time, including cap and handoff.
+		current, err := ResolveCaseRoundAt(x.State, cfg.Project, pkt.SpecPath, plan.CaseID, "", x.At)
+		if err != nil {
+			return err
 		}
-		for cid, latest := range latestByCase {
-			if cid == plan.CaseID {
-				continue
-			}
-			if latest.Project == cfg.Project && latest.SpecPath == pkt.SpecPath && latest.Status != "pass" {
-				return fault.New("SPEC_REVIEW_OPEN_CASE_EXISTS", "Concurrent unclosed spec review case exists: "+cid)
-			}
-		}
-		latestSame, hasSame := latestByCase[plan.CaseID]
-		if plan.Round == 1 {
-			if hasSame {
-				return fault.New("SPEC_REVIEW_CONCURRENT_ROUND", "Concurrent Round 1 spec review already committed for case "+plan.CaseID)
-			}
-		} else {
-			if !hasSame || latestSame.ID != plan.PreviousID || latestSame.Round+1 != plan.Round {
-				return fault.New("SPEC_REVIEW_CONCURRENT_ROUND", "Concurrent spec review round advanced case "+plan.CaseID)
-			}
+		if current.Round != plan.Round || current.PreviousID != plan.PreviousID {
+			return fault.New("SPEC_REVIEW_CONCURRENT_ROUND", "Concurrent spec review round advanced case "+plan.CaseID)
 		}
 
 		// Re-validate owner decisions against the atomic transaction snapshot.

@@ -265,7 +265,7 @@ func (x *Tx) Put(value any) {
 			x.invalid = x.invalid || !validateReservedDecisionSignal(x.State, v)
 		}
 	case SpecReview:
-		x.invalid = x.invalid || !validateSpecReview(x.State, v)
+		x.invalid = x.invalid || !validateSpecReviewWrite(x.State, v, x.At)
 	}
 	for _, s := range []*State{&x.State, &x.patch} {
 		switch v := value.(type) {
@@ -2002,6 +2002,10 @@ func decodePatch(p []byte) (map[string]json.RawMessage, State, error) {
 	return raw, patch, nil
 }
 func applyPatch(s *State, patch State) error {
+	return applyPatchWithReviewValidator(s, patch, validateSpecReview)
+}
+
+func applyPatchWithReviewValidator(s *State, patch State, validReview func(State, SpecReview) bool) error {
 	for id, v := range patch.Projects {
 		put(&s.Projects, id, v)
 	}
@@ -2058,7 +2062,7 @@ func applyPatch(s *State, patch State) error {
 		}
 		for _, id := range ids {
 			sr := patch.SpecReviews[id]
-			if sr.ID != id || !validateSpecReview(*s, sr) {
+			if sr.ID != id || !validReview(*s, sr) {
 				return ErrDenied
 			}
 			put(&s.SpecReviews, id, cloneSpecReview(sr))
@@ -2137,7 +2141,11 @@ func (b *Book) Change(at int64, kind string, fn func(*Tx) error) error {
 		return e
 	}
 	pre := cloneState(b.live)
-	if e = applyPatch(&pre, patch); e != nil {
+	// Revalidate the serialized facts in replay order against the actual event
+	// timestamp, independent of any changes the callback made to x.State or x.At.
+	if e = applyPatchWithReviewValidator(&pre, patch, func(s State, sr SpecReview) bool {
+		return validateSpecReviewWrite(s, sr, at)
+	}); e != nil {
 		return e
 	}
 	m := Mark{at, kind, x.id}

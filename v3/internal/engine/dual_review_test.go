@@ -1185,6 +1185,7 @@ func TestDualReviewBundleContinuityAndFailClosed(t *testing.T) {
 	seedDualTaskWithReview := func(t *testing.T, root, base string, b *book.Book, sr book.SpecReview) {
 		t.Helper()
 		if err := b.Change(0, "seed_bundle_case", func(x *book.Tx) error {
+			sr.At = x.At
 			x.Put(sr)
 			x.Put(book.Request{
 				ID: "R1", Project: "demo", Title: "Bundle continuity", Outcome: "Done", Raw: "Bundle continuity",
@@ -1223,7 +1224,6 @@ func TestDualReviewBundleContinuityAndFailClosed(t *testing.T) {
 			Family:         "openai",
 			Model:          "gpt-6.3-astra",
 			AuthorFamilies: []string{"google"},
-			At:             1001,
 		}
 	}
 
@@ -1394,7 +1394,6 @@ func TestDualReviewBundleContinuityAndFailClosed(t *testing.T) {
 			Family:         "openai",
 			Model:          "gpt-6.3-astra",
 			AuthorFamilies: []string{"google"},
-			At:             1001,
 		}
 		seedDualTaskWithReview(t, root, base, b, sr)
 

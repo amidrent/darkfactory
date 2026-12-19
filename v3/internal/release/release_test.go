@@ -307,7 +307,9 @@ func TestRecordRecoveryFullTenFieldInheritance(t *testing.T) {
 	if err := b.Change(0, "seed", func(x *book.Tx) error {
 		x.Put(s.Projects["demo"])
 		x.Put(book.Request{ID: "R1", Project: "demo", Title: "Release", Outcome: "Done", Raw: "Release", Status: "active", Profile: book.ProfileHardened, Created: x.At})
-		x.Put(s.SpecReviews["SR1"])
+		sr := s.SpecReviews["SR1"]
+		sr.At = x.At
+		x.Put(sr)
 		x.Put(parent)
 		for _, r := range s.Runs {
 			x.Put(r)
@@ -392,7 +394,7 @@ func TestRecordRecoveryBranchNamingAndLegacyPreservation(t *testing.T) {
 		x.Put(book.Project{ID: "demo", Name: "Demo", Push: true, Slots: 2})
 		x.Put(book.SpecReview{
 			ID: "SR1", Project: "demo", CaseID: "case-1", Round: 1, SpecPath: "docs/spec.md",
-			Profile: book.ProfileFeature, ManifestSHA256: manifest, Status: "pass", OpenFindings: 0, At: 100,
+			Profile: book.ProfileFeature, ManifestSHA256: manifest, Status: "pass", OpenFindings: 0, At: x.At,
 		})
 		x.Put(book.Request{ID: "R1", Project: "demo", Title: "Historical recovery", Outcome: "Done", Raw: "Historical recovery", Status: "done", Profile: book.ProfileFeature, Created: 100})
 		x.Put(book.Request{ID: "R2", Project: "demo", Title: "Release rollback", Outcome: "Done", Raw: "Release rollback", Status: "active", Profile: book.ProfileFeature, Created: 200})

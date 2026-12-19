@@ -751,6 +751,196 @@ func TestNativeHerdrVisibilityAndBwrapSandboxAllAdapters(t *testing.T) {
 	assertFaultCode(t, err, "HERDR_SPACE_MISSING")
 }
 
+func makeReviewerCatalog(t *testing.T, root string) string {
+	t.Helper()
+	release := filepath.Join("releases", strings.Repeat("a", 40))
+	doc := filepath.Join(root, release, "library/ops/spec-review/vendor/skills/engineering/spec-review/references/reviewer.md")
+	if err := os.MkdirAll(filepath.Dir(doc), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(doc, []byte("verified checklist\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(release, filepath.Join(root, "current")); err != nil {
+		t.Fatal(err)
+	}
+	return doc
+}
+
+func TestCatalogReviewerDocFailsClosed(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("AGENT_CATALOG_ROOT", "")
+	fallback := filepath.Join(home, ".local", "share", "agent-catalog")
+	req := ExecuteRequest{Project: "df", SpaceID: "sp-test", CaseID: "A", RunID: "sr-1", Round: 1, Repo: t.TempDir(), Seat: testSeats()[0], Prompt: "review"}
+	rpc := &mockHerdrRPC{verdictOut: ReviewOutput{Status: "pass", Summary: "ok"}}
+	executor := HerdrExecutor{RPC: rpc, SkipBinLookup: true}
+	if _, _, err := executor.Execute(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := rpc.runParams["env"].(map[string]string)["AGENT_CATALOG_ROOT"]; ok || strings.Contains(strings.Join(rpc.runParams["argv"].([]string), " "), "reviewer.md") {
+		t.Fatal("absent catalog should not be advertised")
+	}
+	deny := func(t *testing.T, root string) {
+		t.Helper()
+		_, _, err := ResolveCatalogReviewerDoc(root)
+		assertFaultCode(t, err, "SPEC_REVIEW_SKILL_INVALID")
+		before := len(rpc.calls)
+		_, _, err = executor.Execute(t.Context(), req)
+		assertFaultCode(t, err, "SPEC_REVIEW_SKILL_INVALID")
+		if len(rpc.calls) != before {
+			t.Fatal("invalid catalog reached Herdr")
+		}
+	}
+	if err := os.MkdirAll(fallback, 0700); err != nil {
+		t.Fatal(err)
+	}
+	deny(t, fallback) // Existing default without current is not an absent catalog.
+	fallbackDoc := makeReviewerCatalog(t, fallback)
+	if _, _, err := executor.Execute(t.Context(), req); err != nil || rpc.runParams["env"].(map[string]string)["AGENT_CATALOG_ROOT"] != fallback ||
+		!slices.Contains(rpc.runParams["argv"].([]string), fallbackDoc) {
+		t.Fatalf("failed to select valid default: %v", err)
+	}
+	for _, kind := range []string{"missing_root", "symlink_root", "current_directory", "current_escape", "release_root", "doc_escape", "missing_doc", "directory_doc"} {
+		t.Run(kind, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "catalog")
+			t.Setenv("AGENT_CATALOG_ROOT", root) // Never fall back to the valid HOME catalog.
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if kind == "symlink_root" {
+				must(os.Symlink(fallback, root))
+			} else if kind != "missing_root" {
+				doc := makeReviewerCatalog(t, root)
+				current := filepath.Join(root, "current")
+				release, err := filepath.EvalSymlinks(current)
+				must(err)
+				switch kind {
+				case "current_directory":
+					must(os.Remove(current))
+					must(os.Rename(release, current))
+				case "current_escape":
+					must(os.Remove(current))
+					outside := filepath.Join(root, "releases-other")
+					must(os.Rename(release, outside))
+					must(os.Symlink(outside, current))
+				case "release_root":
+					must(os.Remove(current))
+					must(os.Rename(filepath.Join(release, "library"), filepath.Join(root, "releases/library")))
+					must(os.Symlink("releases", current))
+				case "doc_escape", "missing_doc", "directory_doc":
+					must(os.Remove(doc))
+					if kind == "doc_escape" {
+						other := filepath.Join(root, "releases/other/reviewer.md")
+						must(os.MkdirAll(filepath.Dir(other), 0700))
+						must(os.WriteFile(other, []byte("different release"), 0600))
+						must(os.Symlink(other, doc))
+					} else if kind == "directory_doc" {
+						must(os.Mkdir(doc, 0700))
+					}
+				}
+			}
+			deny(t, root)
+		})
+	}
+	for _, doc := range []string{fallback, fallbackDoc + ".missing", filepath.Join(fallback, "current", reviewerDocRelPath), filepath.Dir(fallbackDoc) + "/./reviewer.md"} {
+		_, err := BuildSandboxArgv(SandboxSpec{Seat: req.Seat, Repo: req.Repo, TmpHome: home, StagedTranscript: filepath.Join(home, "transcript"),
+			StagedReviewerDoc: doc, SkipBinLookup: true})
+		assertFaultCode(t, err, "SPEC_REVIEW_SKILL_INVALID")
+	}
+	_, err := BuildSandboxArgv(SandboxSpec{Seat: req.Seat, Repo: req.Repo, TmpHome: home, StagedTranscript: filepath.Join(home, "transcript"),
+		StagedReviewerDoc: fallbackDoc, TmpOutDir: filepath.Dir(fallbackDoc), SkipBinLookup: true})
+	assertFaultCode(t, err, "SANDBOX_PATHS")
+}
+
+func TestHerdrExecutorReviewerDocReadableRO(t *testing.T) {
+	if _, err := exec.LookPath("bwrap"); err != nil {
+		t.Skip("bwrap not installed on host")
+	}
+	home, parent, binDir := t.TempDir(), t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	t.Setenv("PATH", binDir+":/usr/bin:/bin")
+	makeReviewerCatalog(t, filepath.Join(home, ".local/share/agent-catalog"))
+	root := filepath.Join(parent, "catalog")
+	doc := makeReviewerCatalog(t, root)
+	alias := filepath.Join(home, "parent-alias")
+	if err := os.Symlink(parent, alias); err != nil {
+		t.Fatal(err)
+	}
+	override := filepath.Join(alias, "catalog")
+	t.Setenv("AGENT_CATALOG_ROOT", override)
+	if gotRoot, gotDoc, err := ResolveCatalogReviewerDoc(override); err != nil || gotRoot != root || gotDoc != doc {
+		t.Fatalf("catalog resolution: root=%q doc=%q err=%v", gotRoot, gotDoc, err)
+	}
+	runner, err := filepath.Abs("../../../ops/bin/pi-runner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Execute both real bwrap routes, substituting only the provider CLI. The
+	// probe reads the path from the actual prompt and writes the verdict itself.
+	probe := filepath.Join(binDir, "agy")
+	const script = `#!/usr/bin/python3
+import errno, json, os, sys
+line = sys.argv[-1].splitlines()[0]
+path = line.removeprefix("Read-only Stage 3 checklist: ")
+with open(path) as f:
+    assert f.read() == "verified checklist\n"
+try:
+    os.open(path, os.O_WRONLY)
+except OSError as e:
+    assert e.errno == errno.EROFS, e
+else:
+    raise AssertionError("writable checklist")
+with open(os.environ["DF_SPEC_REVIEW_OUT"], "w") as f:
+    json.dump({"status":"pass", "summary":"read-only"}, f)
+`
+	if err := os.WriteFile(probe, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, seat := range []runtime.Seat{testSeats()[0], testSeats()[2]} {
+		t.Run(seat.Provider, func(t *testing.T) {
+			rpc := &mockHerdrRPC{onRun: func(params map[string]any) {
+				argv := params["argv"].([]string)
+				env := params["env"].(map[string]string)
+				prompt := argv[len(argv)-1]
+				if env["AGENT_CATALOG_ROOT"] != root || !strings.HasPrefix(prompt, "Read-only Stage 3 checklist: "+doc+"\n") || !strings.Contains(prompt, "MUST read") {
+					t.Fatalf("unverified root or prompt: %q, %q", env["AGENT_CATALOG_ROOT"], prompt)
+				}
+				i := slices.Index(argv, doc)
+				if i < 1 || (seat.Provider == "codex" && argv[i-1] != "--ro-bind-extra") || (seat.Provider == "agy" && (argv[i-1] != "--ro-bind" || argv[i+1] != doc)) {
+					t.Fatalf("missing read-only checklist mount: %v", argv)
+				}
+				idx := slices.IndexFunc(argv, func(arg string) bool { return strings.HasSuffix(arg, "/prompt.txt") })
+				if idx < 0 {
+					t.Fatal("missing staged prompt")
+				}
+				if staged, err := os.ReadFile(argv[idx]); err != nil || string(staged) != prompt {
+					t.Fatalf("prompt on disk differs from argv: %v", err)
+				}
+				cmd := exec.CommandContext(t.Context(), argv[0], argv[1:]...)
+				cmd.Dir = params["cwd"].(string)
+				cmd.Env = []string{"PATH=/usr/bin:/bin", "PI_BIN=" + probe}
+				for k, v := range env {
+					cmd.Env = append(cmd.Env, k+"="+v)
+				}
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("sandbox checklist probe: %v\n%s", err, out)
+				}
+			}}
+			executor := HerdrExecutor{RPC: rpc}
+			out, _, err := executor.Execute(t.Context(), ExecuteRequest{Project: "df", SpaceID: "sp-test", CaseID: "A", RunID: "sr-1", Round: 1,
+				Repo: t.TempDir(), Seat: seat, PiRunnerBin: runner, Prompt: "review", SessionRaw: []byte("{}\n")})
+			if err != nil || out.Summary != "read-only" {
+				t.Fatalf("missing probe verdict: %+v, %v", out, err)
+			}
+		})
+	}
+}
+
 func TestBwrapMinimalMountIsolationRealOS(t *testing.T) {
 	bwrapPath, err := exec.LookPath("bwrap")
 	if err != nil {
@@ -1048,6 +1238,261 @@ func TestRound1ReviseDecideRound2PassAndAntiReset(t *testing.T) {
 	}
 	if res2.SpecReview.ID != "SR2" || res2.Round != 2 || res2.PreviousID != "SR1" || res2.SpecReview.Status != "pass" || res2.SpecReview.OpenFindings != 0 {
 		t.Fatalf("unexpected Round 2 result: %+v", res2.SpecReview)
+	}
+}
+
+func TestCalibratedPromptAndVerdict(t *testing.T) {
+	const doc = "/catalog/releases/r1/reviewer.md"
+	for round := 1; round <= 3; round++ {
+		plan := CasePlan{CaseID: "A", Round: round}
+		prompt := BuildReviewPromptWithSkill(Packet{}, plan, nil, doc)
+		for _, want := range []string{doc, "MUST read", "before issuing a verdict", "Agreed-decision violation", "Requirements conflict",
+			"Ambiguous wording", "Requirements gap", "Unverifiable acceptance", "concrete counterexample", "Restore agreement",
+			"User decision needed", "Verify fact", "Author fix", `P2 nits NEVER block status: "pass"`} {
+			if !strings.Contains(prompt, want) {
+				t.Errorf("R%d: missing %q in prompt", round, want)
+			}
+		}
+		if strings.Contains(prompt, "delta-only") != (round >= 2) || strings.Contains(prompt, "new P0/P1") != (round >= 2) ||
+			strings.Contains(prompt, "final convergence sign-off") != (round == 3) {
+			t.Errorf("wrong R%d scope: %s", round, prompt)
+		}
+		plain := BuildReviewPrompt(Packet{}, plan, nil)
+		if strings.Contains(prompt+plain, "$AGENT_CATALOG_ROOT") || strings.Contains(plain, "reviewer.md") {
+			t.Error("advertised an unverified checklist")
+		}
+	}
+	for _, id := range []string{"ROUND_CAP", "round_cap", " Round_Cap "} {
+		_, err := ValidateFindings(book.State{}, "df", "A", nil, ReviewOutput{Status: "revise", Findings: []book.SpecFinding{{ID: id, Status: "open"}}}, 1)
+		assertFaultCode(t, err, "FINDING_INVALID")
+	}
+	for _, status := range []string{"revise", "block"} {
+		for _, findings := range [][]book.SpecFinding{nil, {{ID: "F", Status: "fixed"}}} {
+			_, err := ValidateFindings(book.State{}, "df", "A", nil, ReviewOutput{Status: status, Findings: findings}, 1)
+			assertFaultCode(t, err, "SPEC_REVIEW_NO_OPEN_FINDINGS")
+		}
+	}
+}
+
+func (f *testFixture) reviewRequest(caseID string) Request {
+	return Request{SpecPath: f.specRel, PlanPath: f.planRel, SessionID: testSessionUUID, CaseID: caseID, Write: true}
+}
+
+func (f *testFixture) decideForA(t *testing.T, ref, outcome string, expires int64) book.Decision {
+	t.Helper()
+	var d book.Decision
+	if err := f.book.Change(f.nowMs, "owner", func(x *book.Tx) error {
+		var err error
+		d, err = x.RecordOwnerDecision(book.Decision{Project: f.project, CaseID: "A", Kind: "spec_finding", Ref: ref,
+			Outcome: outcome, ChoiceText: "option B", Reason: "review handoff", AuthSource: "cli_owner_key", ExpiresAt: expires})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.nowMs = d.At
+	return d
+}
+
+func (f *testFixture) revokeReviewDecision(t *testing.T, d book.Decision) {
+	t.Helper()
+	if err := f.book.Change(f.nowMs, "revoke", func(x *book.Tx) error {
+		f.nowMs = x.At
+		return x.RevokeOwnerDecision(d.ID, "superseded")
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRoundCapHandoffAndColdReplay(t *testing.T) {
+	for _, after := range []string{"expire", "revoke"} {
+		t.Run(after, func(t *testing.T) {
+			f := setupFixture(t, "", "", "")
+			executor := &stubExecutor{fn: func(_ context.Context, req ExecuteRequest) (ReviewOutput, string, error) {
+				finding := book.SpecFinding{ID: "F", Status: "open", ResolutionMarker: "User decision needed"}
+				if req.Round > 1 {
+					finding.Status, finding.EvidenceRef = "still_open", "spec section 2"
+				}
+				status := "revise"
+				if req.CaseID == "B" {
+					finding.ResolutionMarker = "Author fix"
+					if req.Round == 2 {
+						status, finding.Status = "pass", "fixed"
+					}
+				}
+				return ReviewOutput{Status: status, Summary: "review", Findings: []book.SpecFinding{finding}}, "tab", nil
+			}}
+			cfg := f.baseConfig(executor)
+			commit := func(caseID string, round int, status string) book.SpecReview {
+				t.Helper()
+				res, err := Run(t.Context(), cfg, f.reviewRequest(caseID))
+				if err != nil || res.Round != round || res.SpecReview.Status != status {
+					t.Fatalf("%s R%d: %+v, %v", caseID, round, res.SpecReview, err)
+				}
+				f.nowMs = res.SpecReview.At
+				return res.SpecReview
+			}
+			deny := func(caseID, code string) {
+				t.Helper()
+				before := executor.callCount
+				_, err := Run(t.Context(), cfg, f.reviewRequest(caseID))
+				assertFaultCode(t, err, code)
+				if executor.callCount != before {
+					t.Fatalf("launched reviewer despite %s", code)
+				}
+				err = f.book.Change(f.nowMs, "denied", func(x *book.Tx) error {
+					sr := book.SpecReview{Project: f.project, SpecPath: f.specRel, CaseID: caseID, Round: 1, Status: "pass"}
+					if caseID == "A" {
+						sr.Round, sr.PreviousID = 4, "SR3"
+					}
+					_, err := x.RecordSpecReview(sr)
+					return err
+				})
+				if !errors.Is(err, book.ErrDenied) {
+					t.Fatalf("Book did not enforce %s: %v", code, err)
+				}
+			}
+			for r := 1; r <= 3; r++ {
+				commit("A", r, "revise")
+			}
+			const blocked = "SPEC_REVIEW_OPEN_CASE_EXISTS"
+			deny("A", "SPEC_REVIEW_ROUND_CAP")
+			deny("B", blocked)
+			unresolved := f.decideForA(t, book.RoundCapResetRef, "approved", 0)
+			deny("B", blocked) // Cannot silently drop the product decision.
+			f.revokeReviewDecision(t, unresolved)
+			choice := f.decideForA(t, "F", "selected_option", 0)
+			deny("B", blocked) // No active reset.
+			for _, outcome := range []string{"rejected", "selected_option", "approved"} {
+				d := f.decideForA(t, book.RoundCapResetRef, outcome, 0)
+				if outcome != "approved" {
+					deny("B", blocked)
+				}
+				f.revokeReviewDecision(t, d)
+				deny("B", blocked)
+			}
+			expired := f.decideForA(t, book.RoundCapResetRef, "approved", f.nowMs+10)
+			f.nowMs = expired.ExpiresAt
+			deny("B", blocked)
+			reset := f.decideForA(t, book.RoundCapResetRef, "approved", f.nowMs+600_000)
+			deny("A", "SPEC_REVIEW_ROUND_CAP")
+			first := commit("B", 1, "revise")
+			if after == "revoke" {
+				f.revokeReviewDecision(t, reset)
+				f.revokeReviewDecision(t, choice)
+			} else {
+				f.nowMs = reset.ExpiresAt
+				if err := f.book.Change(f.nowMs, "advance", func(x *book.Tx) error {
+					x.Put(book.Signal{ID: "clock", At: x.At})
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			last := commit("B", 2, "pass")
+			f.book.Close()
+			cold, err := book.OpenExisting(filepath.Join(filepath.Dir(f.repo), "book", "book.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cold.Close()
+			s, err := cold.View(0)
+			if err != nil || len(s.SpecReviews) != 5 || len(s.Runs) != 5 || s.SpecReviews[last.ID].PreviousID != first.ID || s.SpecReviews[last.ID].Status != "pass" {
+				t.Fatalf("cold replay: %d reviews, %d runs, err=%v", len(s.SpecReviews), len(s.Runs), err)
+			}
+			if book.HasApprovedRoundCapReset(s, f.project, "A", s.SpecReviews["SR3"], last.At) {
+				t.Fatal("control: reset still active after B R1")
+			}
+			if plan, err := ResolveCaseRoundAt(s, f.project, f.specRel, "B", last.ID, last.At); err != nil || plan.Round != 3 {
+				t.Fatalf("B R3 continuation after replay: %+v, %v", plan, err)
+			}
+		})
+	}
+}
+
+func TestReverseOrderCannotSupersedeCappedCase(t *testing.T) {
+	for _, approved := range []bool{false, true} {
+		t.Run(fmt.Sprintf("preapproved=%v", approved), func(t *testing.T) {
+			f := setupFixture(t, "", "", "")
+			if approved {
+				f.decideForA(t, "F", "approved", 0)
+				f.decideForA(t, book.RoundCapResetRef, "approved", 0)
+			}
+			// Same timestamp: numeric SR order must still disqualify the old B R1.
+			if err := f.book.Change(0, "reverse", func(x *book.Tx) error {
+				if _, err := x.RecordSpecReview(book.SpecReview{Project: f.project, SpecPath: f.specRel, CaseID: "B", Round: 1, Status: "pass"}); err != nil {
+					return err
+				}
+				prev := ""
+				for round := 1; round <= 3; round++ {
+					sr, err := x.RecordSpecReview(book.SpecReview{Project: f.project, SpecPath: f.specRel, CaseID: "A", Round: round,
+						PreviousID: prev, Status: "revise", Findings: []book.SpecFinding{{ID: "F", Status: "open", ResolutionMarker: "User decision needed"}}})
+					if err != nil {
+						return err
+					}
+					prev = sr.ID
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			s, err := f.book.View(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = ResolveCaseRound(s, f.project, f.specRel, "B", "SR1")
+			assertFaultCode(t, err, "SPEC_REVIEW_OPEN_CASE_EXISTS")
+			err = f.book.Change(0, "continue", func(x *book.Tx) error {
+				_, err := x.RecordSpecReview(book.SpecReview{Project: f.project, SpecPath: f.specRel, CaseID: "B", Round: 2, PreviousID: "SR1", Status: "pass"})
+				return err
+			})
+			if !errors.Is(err, book.ErrDenied) {
+				t.Fatalf("old B R1 allowed B R2: %v", err)
+			}
+		})
+	}
+}
+
+func TestRunRechecksCapAndResetInTransaction(t *testing.T) {
+	for _, tc := range []struct{ caseID, code string }{{"A", "SPEC_REVIEW_ROUND_CAP"}, {"B", "SPEC_REVIEW_OPEN_CASE_EXISTS"}} {
+		t.Run(tc.code, func(t *testing.T) {
+			f := setupFixture(t, "", "", "")
+			advance := func(round int) {
+				t.Helper()
+				if err := f.book.Change(0, "advance", func(x *book.Tx) error {
+					sr := book.SpecReview{Project: f.project, SpecPath: f.specRel, CaseID: "A", Round: round, Status: "pass"}
+					if round > 1 {
+						sr.PreviousID = fmt.Sprintf("SR%d", round-1)
+					}
+					if round == 3 {
+						sr.Status, sr.Findings = "revise", []book.SpecFinding{{ID: "F", Status: "open"}}
+					}
+					_, err := x.RecordSpecReview(sr)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			advance(1)
+			advance(2)
+			if tc.caseID == "B" {
+				advance(3)
+			}
+			reset := f.decideForA(t, book.RoundCapResetRef, "approved", 0)
+			executor := &stubExecutor{fn: func(context.Context, ExecuteRequest) (ReviewOutput, string, error) {
+				if tc.caseID == "A" {
+					advance(3) // Concurrent R3 winner: no R4, even with approval.
+				} else {
+					f.revokeReviewDecision(t, reset) // After launch but before B R1 commits.
+				}
+				return ReviewOutput{Status: "pass", Summary: "late"}, "tab", nil
+			}}
+			_, err := Run(t.Context(), f.baseConfig(executor), f.reviewRequest(tc.caseID))
+			assertFaultCode(t, err, tc.code)
+			s, err := f.book.View(0)
+			if err != nil || executor.callCount != 1 || len(s.Runs) != 0 || len(s.SpecReviews) != 3 {
+				t.Fatalf("non-atomic rejection: runs=%d reviews=%d err=%v", len(s.Runs), len(s.SpecReviews), err)
+			}
+		})
 	}
 }
 
@@ -2638,9 +3083,9 @@ func TestResolveReviewBundleContinuityAndFailClosed(t *testing.T) {
 
 	t.Run("conflicting_copies_across_roots_fail_closed", func(t *testing.T) {
 		for _, tc := range []struct {
-			name        string
-			tamperRoot  int
-			tamperFile  string
+			name       string
+			tamperRoot int
+			tamperFile string
 		}{
 			{"df3_tampered_report", 1, "report.json"},
 			{"df_tampered_spec", 0, "spec.snapshot"},

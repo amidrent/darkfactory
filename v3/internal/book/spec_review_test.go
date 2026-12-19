@@ -510,18 +510,23 @@ func TestSpecReviewNumericOrderAndMultiCaseSingleTx(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Single Tx commits SR1..SR10 on Case A (crossing SR9 -> SR10 numeric boundary),
-	// closes Case A at SR10 with pass, then opens Case B at SR11 for the same spec!
+	// Cross SR9 -> SR10 on one legal two-round case in the same patch,
+	// then open Case B at SR11 for the same spec.
 	if err := b.Change(2, "multi_sr", func(x *Tx) error {
+		for i := range 8 {
+			if _, err := x.RecordSpecReview(SpecReview{
+				Project: "df", Round: 1, SpecPath: fmt.Sprintf("seed-%d.md", i), Status: "pass",
+			}); err != nil {
+				return err
+			}
+		}
 		var prev SpecReview
-		for round := 1; round <= 10; round++ {
+		for round := 1; round <= 2; round++ {
 			status := "revise"
-			var findings []SpecFinding
-			if round < 10 {
-				findings = []SpecFinding{{ID: fmt.Sprintf("F%d", round), Status: "still_open"}}
-			} else {
+			findings := []SpecFinding{{ID: "F9", Status: "open"}}
+			if round == 2 {
 				status = "pass"
-				findings = []SpecFinding{{ID: "F9", Status: "fixed"}}
+				findings[0].Status = "fixed"
 			}
 			var err error
 			prev, err = x.RecordSpecReview(SpecReview{
@@ -578,6 +583,240 @@ func TestSpecReviewNumericOrderAndMultiCaseSingleTx(t *testing.T) {
 	}
 	if len(s2.SpecReviews) != 11 {
 		t.Fatalf("cold replay count mismatch: %d", len(s2.SpecReviews))
+	}
+}
+
+// Exercise the API, direct Put and serialized commit guard independently. In
+// the last case simulate a patch bypassing Put's validation in this package.
+func assertDeniedReviewWrite(t *testing.T, b *Book, at int64, sr SpecReview) {
+	t.Helper()
+	for _, route := range []string{"record", "put", "commit"} {
+		err := b.Change(at, "review", func(x *Tx) error {
+			if route == "record" {
+				_, err := x.RecordSpecReview(sr)
+				if !errors.Is(err, ErrDenied) {
+					t.Fatalf("RecordSpecReview returned %v for %+v", err, sr)
+				}
+				return err
+			}
+			fact := sr
+			fact.ID = x.nextSpecReviewID()
+			if route == "put" {
+				x.Put(fact)
+				if !x.invalid {
+					t.Fatalf("Put accepted %+v", fact)
+				}
+			} else {
+				x.Put(x.Projects[sr.Project])
+				put(&x.patch.SpecReviews, fact.ID, fact)
+			}
+			return nil
+		})
+		if !errors.Is(err, ErrDenied) {
+			t.Fatalf("%s: expected ErrDenied for %+v, got %v", route, sr, err)
+		}
+	}
+}
+
+func TestSpecReviewLegacyReplayAndLiveWriteFence(t *testing.T) {
+	b, path := openTestBook(t)
+	if err := b.Change(1, "init", func(x *Tx) error {
+		x.Put(Project{ID: "df"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Historical facts bypass today's writer, not the reducer or hash chain.
+	for _, chain := range []struct {
+		lastID, rounds int
+		finding        string
+	}{{34, 17, "F1"}, {46, 4, "F2"}, {68, 4, "F3"}, {71, 3, "ROUND_CAP"}, {74, 3, "F4"}} {
+		prev := ""
+		for round := 1; round <= chain.rounds; round++ {
+			id := fmt.Sprintf("SR%d", chain.lastID-chain.rounds+round)
+			sr := SpecReview{
+				ID: id, Project: "df", CaseID: chain.finding, PreviousID: prev, Round: round,
+				SpecPath: chain.finding + ".md", Status: "revise", OpenFindings: 1,
+				Findings: []SpecFinding{{ID: chain.finding, Status: "open", ResolutionMarker: "User decision needed"}},
+			}
+			payload, err := json.Marshal(State{SpecReviews: map[string]SpecReview{id: sr}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			appendRawEvent(t, b, "book.SpecReview", id, "legacy", payload)
+			prev = id
+		}
+	}
+	b.Close()
+	reopen := func() (*Book, State) {
+		t.Helper()
+		cold, err := OpenExisting(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cold.Close)
+		s, err := cold.View(0)
+		if err != nil || s.SpecReviews["SR34"].Round != 17 || s.SpecReviews["SR46"].Round != 4 || s.SpecReviews["SR68"].Round != 4 {
+			t.Fatalf("legacy replay failed: %v, reviews=%d", err, len(s.SpecReviews))
+		}
+		return cold, s
+	}
+	b, s := reopen()
+	legacy := s.SpecReviews["SR71"]
+	if err := b.Change(100, "owner", func(x *Tx) error {
+		_, err := x.RecordOwnerDecision(Decision{Kind: "spec_finding", Project: "df", CaseID: legacy.CaseID,
+			Ref: RoundCapResetRef, Outcome: "approved", Reason: "reopen", AuthSource: "cli_owner_key"})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := b.View(0)
+	if err != nil || legacy.Round != 3 || HasApprovedRoundCapReset(s, "df", legacy.CaseID, legacy, 100) {
+		t.Fatalf("legacy collision must not authorize reset: %v, %+v", err, legacy)
+	}
+	assertDeniedReviewWrite(t, b, 101, SpecReview{At: 101, Project: "df", CaseID: "F4", SpecPath: "F4.md", Round: 4, PreviousID: "SR74", Status: "pass"})
+	legal := SpecReview{At: 101, Project: "df", CaseID: "new", SpecPath: "new.md", Round: 1, Status: "pass"}
+	for _, id := range []string{"ROUND_CAP", "round_cap", " Round_Cap "} {
+		reserved := legal
+		reserved.Findings = []SpecFinding{{ID: id, Status: "fixed"}}
+		assertDeniedReviewWrite(t, b, 101, reserved)
+	}
+	legal.At = 0
+	if err := b.Change(101, "direct", func(x *Tx) error {
+		fact := legal
+		fact.ID = x.nextSpecReviewID()
+		x.Put(fact)
+		return nil
+	}); !errors.Is(err, ErrDenied) {
+		t.Fatalf("direct Put must require transaction time: %v", err)
+	}
+	if err := b.Change(101, "review", func(x *Tx) error {
+		_, err := x.RecordSpecReview(legal)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b.Close()
+	_, s = reopen()
+	if sr := s.SpecReviews["SR75"]; sr.CaseID != legal.CaseID || sr.Round != 1 || sr.At != 101 {
+		t.Fatalf("legal write after replay: %+v", sr)
+	}
+}
+
+func TestSpecReviewBackdatingCannotReuseExpiredReset(t *testing.T) {
+	b, path := openTestBook(t)
+	if err := b.Change(100, "cap", func(x *Tx) error {
+		x.Put(Project{ID: "df"})
+		prev := ""
+		for r := 1; r <= 3; r++ {
+			sr, err := x.RecordSpecReview(SpecReview{Project: "df", CaseID: "A", SpecPath: "spec.md", Round: r,
+				PreviousID: prev, Status: "revise", Findings: []SpecFinding{{ID: "F", Status: "open"}}})
+			if err != nil {
+				return err
+			}
+			prev = sr.ID
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Change(110, "reset", func(x *Tx) error {
+		_, err := x.RecordOwnerDecision(Decision{Project: "df", CaseID: "A", Kind: "spec_finding", Ref: RoundCapResetRef,
+			Outcome: "approved", AuthSource: "cli_owner_key", Reason: "restart review", ExpiresAt: 150})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Even an active reset never authorizes a fourth round on the same case.
+	assertDeniedReviewWrite(t, b, 120, SpecReview{Project: "df", CaseID: "A", SpecPath: "spec.md", Round: 4, PreviousID: "SR3", At: 120, Status: "pass"})
+	backdated := SpecReview{Project: "df", CaseID: "B", SpecPath: "spec.md", Round: 1, At: 120, Status: "pass"}
+	assertDeniedReviewWrite(t, b, 200, backdated)
+	if err := b.Change(200, "mutate_tx_clock", func(x *Tx) error {
+		x.At = 120
+		_, err := x.RecordSpecReview(backdated)
+		if err != nil {
+			t.Fatalf("control: valid as of 120: %v", err)
+		}
+		return nil
+	}); !errors.Is(err, ErrDenied) {
+		t.Fatalf("commit trusted modified Tx.At: %v", err)
+	}
+	b.Close()
+	cold, err := OpenExisting(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cold.Close()
+	if s, err := cold.View(0); err != nil || len(s.SpecReviews) != 3 || s.Last != 110 {
+		t.Fatalf("rejected writes leaked into cold replay: last=%d, err=%v", s.Last, err)
+	}
+}
+
+func TestRoundCapResetAsOfRequiresAllOwnerChoices(t *testing.T) {
+	capped := SpecReview{ID: "SR9", SpecPath: "spec.md", Round: 3, Status: "block", At: 100, Findings: []SpecFinding{
+		{ID: "F1", Status: "open", ResolutionMarker: "User decision needed"},
+		{ID: "F2", Status: "still_open", ResolutionMarker: "User decision needed"},
+		{ID: "F3", Status: "fixed", ResolutionMarker: "User decision needed"},
+		{ID: "F4", Status: "open", ResolutionMarker: "Author fix"},
+	}}
+	reset := Decision{ID: "D1", Actor: "owner", Kind: "spec_finding", Project: "df", CaseID: "A", Ref: RoundCapResetRef, Outcome: "approved", At: 110, ExpiresAt: 150}
+	f1, f2 := reset, reset
+	f1.ID, f1.Ref = "D2", "F1"
+	f2.ID, f2.Ref, f2.Outcome = "D3", "F2", "selected_option"
+	s := State{Decisions: map[string]Decision{"D1": reset, "D2": f1, "D3": f2}, Signals: map[string]Signal{}}
+	for _, at := range []int64{109, 110, 149, 150} {
+		if HasApprovedRoundCapReset(s, "df", "A", capped, at) != (at >= 110 && at < 150) {
+			t.Fatalf("wrong decision lifetime at %d", at)
+		}
+	}
+	for _, invalid := range []SpecReview{
+		{Round: 2, Status: "revise"}, {Round: 3, Status: "pass"},
+		{Round: 4, Status: "revise", Findings: []SpecFinding{{ID: " round_cap ", Status: "still_open"}}},
+	} {
+		if HasApprovedRoundCapReset(s, "df", "A", invalid, 120) || IsSupersededCappedCase(s, "df", "A", invalid, "B", 1, 120) {
+			t.Errorf("invalid handoff: %+v", invalid)
+		}
+	}
+	for id, d := range s.Decisions {
+		for name, mutate := range map[string]func(*Decision){
+			"actor":    func(d *Decision) { d.Actor = "worker" },
+			"kind":     func(d *Decision) { d.Kind = "urgent_fast_track" },
+			"project":  func(d *Decision) { d.Project = "other" },
+			"case":     func(d *Decision) { d.CaseID = "other" },
+			"ref":      func(d *Decision) { d.Ref = "other" },
+			"rejected": func(d *Decision) { d.Outcome = "rejected" },
+			"future":   func(d *Decision) { d.At = 121 },
+			"expired":  func(d *Decision) { d.ExpiresAt = 120 },
+		} {
+			bad := d
+			mutate(&bad)
+			s.Decisions[id] = bad
+			if HasApprovedRoundCapReset(s, "df", "A", capped, 120) {
+				t.Errorf("accepted %s with invalid %s", id, name)
+			}
+		}
+		s.Decisions[id] = d
+		revID := DecisionRevokedSignalID(id)
+		s.Signals[revID] = Signal{ID: revID, At: 120}
+		if HasApprovedRoundCapReset(s, "df", "A", capped, 120) || !HasApprovedRoundCapReset(s, "df", "A", capped, 119) {
+			t.Errorf("wrong revocation boundary for %s", id)
+		}
+		delete(s.Signals, revID)
+	}
+	// Keep approvals valid on both sides of the cap timestamp so a bad SR
+	// sequence or a backdated handoff independently fails the ordering check.
+	capped.At = 115
+	first := SpecReview{CaseID: "B", Project: "df", SpecPath: capped.SpecPath, Round: 1}
+	for _, tc := range []struct {
+		id   string
+		at   int64
+		want bool
+	}{{"SR10", 115, true}, {"SR8", 120, false}, {"SR10", 114, false}, {"SR10", 150, false}} {
+		first.ID, first.At = tc.id, tc.at
+		s.SpecReviews = map[string]SpecReview{first.ID: first}
+		if got := IsSupersededCappedCase(s, "df", "A", capped, "B", 3, 200); got != tc.want {
+			t.Errorf("handoff via %s at %d = %v", tc.id, tc.at, got)
+		}
 	}
 }
 
@@ -871,6 +1110,7 @@ func TestChangeValidatesReplayOrderBeforeCommit(t *testing.T) {
 		x.Put(Project{ID: "df", Name: "Darkfactory"})
 		x.Put(SpecReview{
 			ID:       "SR2",
+			At:       x.At,
 			CaseID:   "case-a",
 			Project:  "df",
 			Round:    1,
@@ -878,13 +1118,14 @@ func TestChangeValidatesReplayOrderBeforeCommit(t *testing.T) {
 			Status:   "pass",
 		})
 		x.Put(SpecReview{
-			ID:       "SR1",
-			CaseID:   "case-b",
-			Project:  "df",
-			Round:    1,
-			SpecPath: "spec.md",
-			Status:   "revise",
-			Findings: []SpecFinding{{ID: "F1", Status: "open"}},
+			ID:           "SR1",
+			At:           x.At,
+			CaseID:       "case-b",
+			Project:      "df",
+			Round:        1,
+			SpecPath:     "spec.md",
+			Status:       "revise",
+			Findings:     []SpecFinding{{ID: "F1", Status: "open"}},
 			OpenFindings: 1,
 		})
 		return nil
@@ -907,6 +1148,7 @@ func TestChangeValidatesReplayOrderBeforeCommit(t *testing.T) {
 		x.Put(Project{ID: "df", Name: "Darkfactory"})
 		x.Put(SpecReview{
 			ID:           "SR2",
+			At:           x.At,
 			CaseID:       "case-a",
 			Project:      "df",
 			Round:        1,
@@ -917,6 +1159,7 @@ func TestChangeValidatesReplayOrderBeforeCommit(t *testing.T) {
 		})
 		x.Put(SpecReview{
 			ID:         "SR1",
+			At:         x.At,
 			CaseID:     "case-a",
 			PreviousID: "SR2",
 			Project:    "df",
@@ -938,6 +1181,7 @@ func TestChangeValidatesReplayOrderBeforeCommit(t *testing.T) {
 		x.State.Projects["ghost"] = Project{ID: "ghost", Name: "Ghost"}
 		x.Put(SpecReview{
 			ID:       "SR1",
+			At:       x.At,
 			CaseID:   "case-g",
 			Project:  "ghost",
 			Round:    1,

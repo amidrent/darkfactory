@@ -169,19 +169,20 @@ func (n NativeHerdrRPC) Kill(ctx context.Context, address string) error {
 // SandboxSpec holds the paths and adapter configuration for building a read-only
 // OS-sandboxed Stage 3 reviewer command.
 type SandboxSpec struct {
-	Seat             runtime.Seat
-	Repo             string
-	CaseID           string
-	StagedTranscript string
-	StagedPrompt     string
-	TmpHome          string
-	TmpOutDir        string
-	OutFile          string
-	PromptText       string
-	PiRunnerBin      string
-	PiCodexBin       string
-	BwrapBin         string
-	SkipBinLookup    bool // for pure unit tests asserting argv structure
+	Seat              runtime.Seat
+	Repo              string
+	CaseID            string
+	StagedTranscript  string
+	StagedPrompt      string
+	StagedReviewerDoc string
+	TmpHome           string
+	TmpOutDir         string
+	OutFile           string
+	PromptText        string
+	PiRunnerBin       string
+	PiCodexBin        string
+	BwrapBin          string
+	SkipBinLookup     bool // for pure unit tests asserting argv structure
 }
 
 var nodeModulesPkgRe = regexp.MustCompile(`^(.*/node_modules/(?:@[^/]+/[^/]+|[^/]+))/`)
@@ -275,6 +276,73 @@ func validateExtraROFile(p string) error {
 		}
 	}
 	return nil
+}
+
+const reviewerDocRelPath = "library/ops/spec-review/vendor/skills/engineering/spec-review/references/reviewer.md"
+
+func validReviewerDoc(p string) bool {
+	if validateSandboxPathBasic(p) != nil || isSensitiveHostPath(p) {
+		return false
+	}
+	// Require the canonical path even when called directly by BuildSandboxArgv.
+	real, err := filepath.EvalSymlinks(p)
+	if err != nil || real != p {
+		return false
+	}
+	st, err := os.Lstat(p)
+	if err != nil || !st.Mode().IsRegular() {
+		return false
+	}
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	return f.Close() == nil
+}
+
+// ResolveCatalogReviewerDoc pins the checklist to a specific catalog release,
+// so a later switch of the current symlink cannot redirect the sandbox mount.
+func ResolveCatalogReviewerDoc(catalogRoot string) (canonicalRoot, canonicalDoc string, err error) {
+	invalid := fault.New("SPEC_REVIEW_SKILL_INVALID", "Expected a real catalog root, current symlink into releases/ and a readable Stage 3 reviewer.md in that release")
+	if validateSandboxPathBasic(catalogRoot) != nil {
+		return "", "", invalid
+	}
+	root := filepath.Clean(catalogRoot)
+	if st, err := os.Lstat(root); err != nil || !st.IsDir() {
+		return "", "", invalid
+	}
+	canonicalRoot, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", "", invalid
+	}
+	current := filepath.Join(canonicalRoot, "current")
+	if st, err := os.Lstat(current); err != nil || st.Mode()&os.ModeSymlink == 0 {
+		return "", "", invalid
+	}
+	release, err := filepath.EvalSymlinks(current)
+	if err != nil || !isInsideRoot(release, filepath.Join(canonicalRoot, "releases")) {
+		return "", "", invalid
+	}
+	canonicalDoc, err = filepath.EvalSymlinks(filepath.Join(release, reviewerDocRelPath))
+	if err != nil || !isInsideRoot(canonicalDoc, release) || !validReviewerDoc(canonicalDoc) {
+		return "", "", invalid
+	}
+	return canonicalRoot, canonicalDoc, nil
+}
+
+func configuredReviewerDoc() (string, string, error) {
+	if root := os.Getenv("AGENT_CATALOG_ROOT"); root != "" {
+		return ResolveCatalogReviewerDoc(root)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "", "", nil
+	}
+	root := filepath.Join(home, ".local", "share", "agent-catalog")
+	if _, err := os.Lstat(root); errors.Is(err, os.ErrNotExist) {
+		return "", "", nil
+	}
+	return ResolveCatalogReviewerDoc(root)
 }
 
 func hostHomePaths() (string, string) {
@@ -506,6 +574,9 @@ func BuildSandboxArgv(spec SandboxSpec) ([]string, error) {
 			return nil, err
 		}
 	}
+	if spec.StagedReviewerDoc != "" && !validReviewerDoc(spec.StagedReviewerDoc) {
+		return nil, fault.New("SPEC_REVIEW_SKILL_INVALID", "Stage 3 checklist mount requires a canonical, readable regular file")
+	}
 	if err := validateSandboxPathBasic(spec.TmpHome); err != nil {
 		return nil, err
 	}
@@ -533,6 +604,9 @@ func BuildSandboxArgv(spec SandboxSpec) ([]string, error) {
 		for _, cand := range []string{outDirClean, outDirReal} {
 			if isHostRootOrHome(cand, hostHome, hostHomeReal) || cand == "/etc" || cand == "/usr" || isSensitiveHostPath(cand) {
 				return nil, fault.New("SANDBOX_PATHS", "Refused unsafe writable sandbox output directory")
+			}
+			if spec.StagedReviewerDoc != "" && (cand == spec.StagedReviewerDoc || isInsideRoot(spec.StagedReviewerDoc, cand)) {
+				return nil, fault.New("SANDBOX_PATHS", "Writable sandbox output directory must not overlap the Stage 3 checklist")
 			}
 			if cand == repoClean || cand == repoReal ||
 				strings.HasPrefix(cand, repoClean+"/") || strings.HasPrefix(cand, repoReal+"/") ||
@@ -564,6 +638,9 @@ func BuildSandboxArgv(spec SandboxSpec) ([]string, error) {
 		}
 		if spec.StagedPrompt != "" {
 			argv = append(argv, "--ro-bind-extra", spec.StagedPrompt)
+		}
+		if spec.StagedReviewerDoc != "" {
+			argv = append(argv, "--ro-bind-extra", spec.StagedReviewerDoc)
 		}
 		if outDirClean != "" {
 			argv = append(argv, "--rw-bind-out", outDirClean)
@@ -718,6 +795,9 @@ func BuildSandboxArgv(spec SandboxSpec) ([]string, error) {
 	addRO(spec.StagedTranscript, spec.StagedTranscript)
 	if spec.StagedPrompt != "" {
 		addRO(spec.StagedPrompt, spec.StagedPrompt)
+	}
+	if spec.StagedReviewerDoc != "" {
+		addRO(spec.StagedReviewerDoc, spec.StagedReviewerDoc)
 	}
 
 	// When executing for real, resolve the adapter binary, mount ONLY that binary (or its
@@ -935,6 +1015,11 @@ func (e HerdrExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewO
 		wall = 20 * time.Minute
 	}
 
+	catalogRoot, reviewerDoc, err := configuredReviewerDoc()
+	if err != nil {
+		return ReviewOutput{}, "", err
+	}
+
 	// Stage 0600 transcript and isolated /tmp home in a private 0700 directory under /tmp.
 	stageDir, err := os.MkdirTemp("", "df-sr-stage-*")
 	if err != nil {
@@ -961,26 +1046,27 @@ func (e HerdrExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewO
 	}
 	outFile := filepath.Join(tmpOutDir, "verdict.json")
 	promptWithPaths := fmt.Sprintf("%s\n\nStaged read-only session transcript path: %s\nWrite your final JSON verdict object to %s (and print it as the final JSON object on stdout).\n",
-		req.Prompt, stagedTranscript, outFile)
+		reviewerChecklistInstruction(reviewerDoc)+req.Prompt, stagedTranscript, outFile)
 	stagedPrompt := filepath.Join(stageDir, "prompt.txt")
 	if err := writeAtomic0600(stagedPrompt, []byte(promptWithPaths)); err != nil {
 		return ReviewOutput{}, "", fault.Wrap("STAGE_PROMPT", "Failed to stage 0600 prompt", err)
 	}
 
 	argv, err := BuildSandboxArgv(SandboxSpec{
-		Seat:             req.Seat,
-		Repo:             req.Repo,
-		CaseID:           req.CaseID,
-		StagedTranscript: stagedTranscript,
-		StagedPrompt:     stagedPrompt,
-		TmpHome:          tmpHome,
-		TmpOutDir:        tmpOutDir,
-		OutFile:          outFile,
-		PromptText:       promptWithPaths,
-		PiRunnerBin:      req.PiRunnerBin,
-		PiCodexBin:       req.PiCodexBin,
-		BwrapBin:         req.BwrapBin,
-		SkipBinLookup:    e.SkipBinLookup,
+		Seat:              req.Seat,
+		Repo:              req.Repo,
+		CaseID:            req.CaseID,
+		StagedTranscript:  stagedTranscript,
+		StagedPrompt:      stagedPrompt,
+		StagedReviewerDoc: reviewerDoc,
+		TmpHome:           tmpHome,
+		TmpOutDir:         tmpOutDir,
+		OutFile:           outFile,
+		PromptText:        promptWithPaths,
+		PiRunnerBin:       req.PiRunnerBin,
+		PiCodexBin:        req.PiCodexBin,
+		BwrapBin:          req.BwrapBin,
+		SkipBinLookup:     e.SkipBinLookup,
 	})
 	if err != nil {
 		return ReviewOutput{}, "", err
@@ -996,6 +1082,9 @@ func (e HerdrExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewO
 		"DF_SPEC_REVIEW_CASE":  req.CaseID,
 		"DF3_SPEC_REVIEW_OUT":  outFile,
 		"DF3_SPEC_REVIEW_CASE": req.CaseID,
+	}
+	if catalogRoot != "" {
+		env["AGENT_CATALOG_ROOT"] = catalogRoot
 	}
 	if usesPiReviewRunner(req.Seat) {
 		if agentDir := resolvePiAgentDir(req.ProjectHome); agentDir != "" {

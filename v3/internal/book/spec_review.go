@@ -11,6 +11,9 @@ import (
 )
 
 const (
+	MaxSpecReviewRounds = 3
+	RoundCapResetRef    = "ROUND_CAP"
+
 	SignalDecisionRevoked        = "decision_revoked"
 	SignalDecisionConsumed       = "decision_consumed"
 	DecisionRevokedSignalPrefix  = "decision_revoked:"
@@ -297,6 +300,77 @@ func validSpecFindingStatus(status string) bool {
 	return status == "open" || status == "fixed" || status == "dismissed" || status == "still_open"
 }
 
+// Unlike DecisionStatus, a historical handoff must ignore later revocations.
+func decisionActiveAsOf(s State, d Decision, at int64) bool {
+	rev, ok := s.Signals[DecisionRevokedSignalID(d.ID)]
+	return d.At <= at && (d.ExpiresAt == 0 || at < d.ExpiresAt) &&
+		!(ok && rev.ID != "" && rev.At <= at)
+}
+
+// HasApprovedRoundCapReset requires separate, affirmative owner decisions for
+// reopening the capped case and for every outstanding product choice.
+func HasApprovedRoundCapReset(s State, project, cappedCaseID string, cappedLatest SpecReview, at int64) bool {
+	if cappedLatest.Round < MaxSpecReviewRounds || cappedLatest.Status == "pass" {
+		return false
+	}
+	required := map[string]bool{RoundCapResetRef: true}
+	for _, f := range cappedLatest.Findings {
+		if f.Status != "open" && f.Status != "still_open" {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(f.ID), RoundCapResetRef) {
+			return false // Legacy collision: one decision cannot serve both purposes.
+		}
+		if f.ResolutionMarker == "User decision needed" {
+			required[f.ID] = true
+		}
+	}
+	for _, d := range s.Decisions {
+		if !required[d.Ref] || d.Actor != "owner" || d.Kind != "spec_finding" ||
+			d.Project != project || d.CaseID != cappedCaseID || !decisionActiveAsOf(s, d, at) {
+			continue
+		}
+		if d.Outcome == "approved" || (d.Ref != RoundCapResetRef && d.Outcome == "selected_option") {
+			delete(required, d.Ref)
+		}
+	}
+	return len(required) == 0
+}
+
+// IsSupersededCappedCase anchors a successor's authorization to its first
+// committed round, not to the clock at continuation or replay time.
+func IsSupersededCappedCase(s State, project, cappedCaseID string, cappedLatest SpecReview, candidateCaseID string, candidateRound int, now int64) bool {
+	if cappedLatest.Round < MaxSpecReviewRounds || cappedLatest.Status == "pass" {
+		return false
+	}
+	cappedNum, valid := parseSeqID("SR", cappedLatest.ID)
+	for _, first := range s.SpecReviews {
+		if first.CaseID != candidateCaseID || first.Round != 1 || first.Project != project ||
+			first.SpecPath != cappedLatest.SpecPath || first.At < cappedLatest.At {
+			continue
+		}
+		if n, ok := parseSeqID("SR", first.ID); valid && ok && n > cappedNum &&
+			HasApprovedRoundCapReset(s, project, cappedCaseID, cappedLatest, first.At) {
+			return true
+		}
+	}
+	return candidateRound == 1 && HasApprovedRoundCapReset(s, project, cappedCaseID, cappedLatest, now)
+}
+
+// Live writes are stricter than replay: old events may predate the round cap,
+// reserved finding namespace, or binding to transaction time.
+func validateSpecReviewWrite(s State, sr SpecReview, txAt int64) bool {
+	if sr.At != txAt || sr.Round > MaxSpecReviewRounds {
+		return false
+	}
+	for _, f := range sr.Findings {
+		if strings.EqualFold(strings.TrimSpace(f.ID), RoundCapResetRef) {
+			return false
+		}
+	}
+	return validateSpecReview(s, sr)
+}
+
 func validateSpecReview(s State, sr SpecReview) bool {
 	if _, ok := parseSeqID("SR", sr.ID); !ok {
 		return false
@@ -368,13 +442,10 @@ func validateSpecReview(s State, sr SpecReview) bool {
 		}
 	}
 
-	// Open-case anti-reset: forbid opening a fresh case OR continuing a different
-	// case when any other unclosed case exists for (Project, SpecPath).
+	// An open case blocks both new cases and continuations without a proven handoff.
 	for caseID, latest := range latestByCase {
-		if caseID == sr.CaseID {
-			continue
-		}
-		if latest.Project == sr.Project && latest.SpecPath == sr.SpecPath && latest.Status != "pass" {
+		if caseID != sr.CaseID && latest.Project == sr.Project && latest.SpecPath == sr.SpecPath && latest.Status != "pass" &&
+			!IsSupersededCappedCase(s, sr.Project, caseID, latest, sr.CaseID, sr.Round, sr.At) {
 			return false
 		}
 	}
@@ -450,7 +521,7 @@ func (x *Tx) RecordSpecReview(sr SpecReview) (SpecReview, error) {
 	if sr.At == 0 {
 		sr.At = x.At
 	}
-	if !validateSpecReview(x.State, sr) {
+	if !validateSpecReviewWrite(x.State, sr, x.At) {
 		return SpecReview{}, ErrDenied
 	}
 	x.Put(sr)
