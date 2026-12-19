@@ -480,8 +480,13 @@ func mountCLIAuthRO(provider, hostHome, hostHomeReal string, addDir func(string)
 	}
 }
 
+// Keep the wrapper route and the trusted agent-dir handoff in sync.
+func usesPiReviewRunner(s runtime.Seat) bool {
+	return s.Family == "openai" || (s.Provider == "pi" && s.Family == "deepseek")
+}
+
 // BuildSandboxArgv constructs the OS-level read-only sandboxed argv for any Stage 3 seat:
-//   - openai: `pi-runner --sandbox bwrap-ro` with `--ro-bind-extra` for staged files
+//   - OpenAI and paid Pi/DeepSeek: `pi-runner --sandbox bwrap-ro` with `--ro-bind-extra` for staged files
 //   - devin/anthropic and google (agy): controller minimal-mount `bwrap` wrapper
 //     (--clearenv, selective /usr + symlinks + minimal TLS/DNS /etc files, tmpfs /tmp
 //     with isolated /tmp/sandbox-home, RO repo, RO staged 0600 transcript/prompt, and
@@ -537,7 +542,7 @@ func BuildSandboxArgv(spec SandboxSpec) ([]string, error) {
 		}
 	}
 
-	if spec.Seat.Family == "openai" {
+	if usesPiReviewRunner(spec.Seat) {
 		var piBin string
 		if spec.SkipBinLookup {
 			piBin = cmp.Or(strings.TrimSpace(spec.PiRunnerBin), strings.TrimSpace(spec.PiCodexBin), "pi-runner")
@@ -545,12 +550,12 @@ func BuildSandboxArgv(spec SandboxSpec) ([]string, error) {
 			var ok bool
 			piBin, ok = runtime.ResolvePiRunnerBin(spec.PiRunnerBin, spec.PiCodexBin)
 			if !ok {
-				return nil, fault.New("SANDBOX_UNAVAILABLE", "pi-runner or legacy pi-codex is required for OpenAI Stage 3 bwrap-ro sandboxing")
+				return nil, fault.New("SANDBOX_UNAVAILABLE", "pi-runner or legacy pi-codex is required for Stage 3 bwrap-ro sandboxing")
 			}
 		}
 		argv := []string{
 			piBin,
-			"--model", spec.Seat.Family + "/" + spec.Seat.Model,
+			"--model", runtime.PiModelSpec(spec.Seat),
 			"--thinking", "high",
 			"--cwd", spec.Repo,
 			"--sandbox", "bwrap-ro",
@@ -567,7 +572,7 @@ func BuildSandboxArgv(spec SandboxSpec) ([]string, error) {
 		return argv, nil
 	}
 
-	// Non-OpenAI adapters (devin, anthropic, google/agy, pi) MUST run under controller minimal-mount bwrap.
+	// All other adapters MUST run under controller minimal-mount bwrap.
 	bwrap := strings.TrimSpace(spec.BwrapBin)
 	if !spec.SkipBinLookup {
 		if bwrap == "" {
@@ -610,16 +615,19 @@ func BuildSandboxArgv(spec SandboxSpec) ([]string, error) {
 			"-p", spec.PromptText,
 		}
 	case "pi":
-		inner = []string{
-			"pi",
-			"--no-session",
+		model := runtime.PiModelSpec(spec.Seat)
+		inner = []string{"pi"}
+		if !strings.HasPrefix(model, "opencode-go/") {
+			inner = append(inner, "--no-session")
+		}
+		inner = append(inner,
 			"--print",
 			"--mode", "text",
-			"--model", runtime.PiModelSpec(spec.Seat),
+			"--model", model,
 			"--thinking", "high",
 			"--tools", "read,grep,find,ls",
 			"--", spec.PromptText,
-		}
+		)
 	default:
 		return nil, fault.New("SANDBOX_UNSUPPORTED", "Adapter cannot enforce read-only Stage 3 execution")
 	}
@@ -989,7 +997,7 @@ func (e HerdrExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewO
 		"DF3_SPEC_REVIEW_OUT":  outFile,
 		"DF3_SPEC_REVIEW_CASE": req.CaseID,
 	}
-	if req.Seat.Family == "openai" {
+	if usesPiReviewRunner(req.Seat) {
 		if agentDir := resolvePiAgentDir(req.ProjectHome); agentDir != "" {
 			env["PI_CODING_AGENT_DIR"] = agentDir
 		}

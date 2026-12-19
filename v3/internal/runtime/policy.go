@@ -30,6 +30,8 @@ var pool = []Seat{
 	{"pi", "anthropic", "claude-opus-5.5"},
 	{"agy", "anthropic", "claude-opus-5.5"},
 	{"pi", "deepseek", "deepseek-v4.1-flash-free"},
+	{"pi", "deepseek", "deepseek-v4.1-flash"},
+	{"pi", "deepseek", "deepseek-v4-pro"},
 }
 
 // MatchesRoleEntry reports whether s matches a role_providers entry specified
@@ -46,20 +48,19 @@ func (s Seat) Eligible(role string) bool {
 	switch role {
 	case "check":
 		return true
-	case "critic", "spec_critic", "arbiter":
+	case "critic", "spec_critic":
 		return s.Model != "gemini-4-hydrogen"
+	case "arbiter":
+		return s.Family != "deepseek" && s.Model != "gemini-4-hydrogen"
 	case "spec_review":
-		if s.Provider == "pi" && s.Family == "deepseek" {
-			return false
-		}
-		return s.Model != "gemini-4-hydrogen"
+		return s.Model != "gemini-4-hydrogen" && s.Model != "deepseek-v4.1-flash-free"
 	case "worker":
 		if s.Provider == "agy" && s.Family == "anthropic" && s.Model == "claude-opus-5.5" {
 			return true
 		}
 		return s.Family != "anthropic" && s.Model != "gemini-4-hydrogen"
 	case "teamlead":
-		return s.Family != "anthropic" && s.Model != "gemini-4-hydrogen"
+		return s.Family != "anthropic" && s.Family != "deepseek" && s.Model != "gemini-4-hydrogen"
 	}
 	return false
 }

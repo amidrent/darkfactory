@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Canonical Darkfactory pi-runner wrapper (~/.agents/bin/pi-runner).
-# Runs Pi seats via `pi --no-session` or `pi --persistent` (with `--print` by default
+# Runs Pi seats with provider-aware session handling (with `--print` by default
 # or native interactive Pi TUI when `--interactive` is set), with explicit model
 # validation, cwd handling, tool constraints, OS-level `--sandbox bwrap-ro` and
 # `--sandbox bwrap-rw` isolation (including confined linked-worktree Git staging),
@@ -46,8 +46,8 @@ PROMPT_ARGS=()
 usage() {
   printf 'Usage: %s [options] [--] [prompt...]\n\n' "${PROG_NAME}"
   cat <<'EOF'
-Runs Pi with `--no-session` and `--print` by default, or native interactive
-Pi TUI when `--interactive` is set.
+Runs Pi with `--print` by default, or native interactive Pi TUI when
+`--interactive` is set. Non-persistent runs use `--no-session` except on OpenCode Go.
 Reads prompt from positional arguments or from stdin when piped.
 
 Options:
@@ -216,6 +216,7 @@ fi
 if [[ "${MODEL}" != */* ]]; then
   MODEL="openai/${MODEL}"
 fi
+TARGET_PROVIDER="${MODEL%%/*}"
 
 # Fail closed on retired models (assembled without raw retired literals).
 _r1="gemini""-4-""argon"
@@ -367,10 +368,12 @@ fi
 build_pi_cmd() {
   local pi_bin="$1"
   local agent_dir_override="$2"
+  CMD=("${pi_bin}")
+  # OpenCode Go needs a Pi session for x-opencode-session, even on single-shot runs.
   if [ "${PERSISTENT}" -eq 1 ]; then
-    CMD=("${pi_bin}" "--persistent")
-  else
-    CMD=("${pi_bin}" "--no-session")
+    CMD+=("--persistent")
+  elif [ "${TARGET_PROVIDER}" != "opencode-go" ]; then
+    CMD+=("--no-session")
   fi
   if [ "${INTERACTIVE}" -eq 0 ]; then
     CMD+=("--print" "--mode" "${OUTPUT_MODE}")
@@ -758,7 +761,6 @@ if [ -n "${OUT_DIR_REAL}" ] && [ -n "${SRC_AGENT_DIR}" ]; then
   fi
 fi
 
-TARGET_PROVIDER="${MODEL%%/*}"
 STAGE_DIR=""
 CHILD_PID=""
 

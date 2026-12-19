@@ -22,7 +22,8 @@ import (
 // The opt-in test runs the real Core with four credential-free PTY peers.
 // Each peer must be directly addressable and receive an actual keyboard turn.
 func TestMain(m *testing.M) {
-	if slices.Contains([]string{"codex", "pi", "agy", "devin"}, filepath.Base(os.Args[0])) {
+	bin := filepath.Base(os.Args[0])
+	if slices.Contains([]string{"codex", "pi", "pi-runner", "agy", "devin"}, bin) {
 		id := os.Getenv("DF3_RUN_ID")
 		if !strings.HasPrefix(id, "df3-") || os.Getenv("DF3_TEST_PRIVATE") != "" || os.Getenv("GIT_ASKPASS") != "" || os.Getenv("GIT_TERMINAL_PROMPT") != "0" || os.Getenv("DF3_RUN_PROOF") == "" || strings.Contains(strings.Join(os.Args, "\n"), os.Getenv("DF3_RUN_PROOF")) {
 			os.Exit(31)
@@ -34,17 +35,8 @@ func TestMain(m *testing.M) {
 				fmt.Println("ACK", "T11")
 			}
 			if strings.TrimSpace(in.Text()) == "finish" {
-				if os.WriteFile("new.txt", []byte("native interaction\n"), 0600) != nil {
-					os.Exit(32)
-				}
-				dir, _ := os.Getwd()
-				for _, args := range [][]string{{"add", "new.txt"}, {"commit", "-m", "file handoff"}} {
-					if _, e := Git(dir, args...); e != nil {
-						os.Exit(33)
-					}
-				}
-				sha, _ := Git(dir, "rev-parse", "HEAD")
-				if Send(context.Background(), Submission{Command: "submit", Run: id, SHA: sha, Evidence: "native"}, os.Stdout) != nil {
+				if err := submitLivePeer(id, bin == "pi-runner"); err != nil {
+					fmt.Fprintln(os.Stderr, err)
 					os.Exit(34)
 				}
 			}
@@ -52,6 +44,96 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
+}
+
+func submitLivePeer(id string, confined bool) error {
+	dir, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	var gitDir string
+	if confined {
+		// Model bwrap-rw: share files and base objects, never the host index or refs.
+		scratch, err := os.MkdirTemp(os.Getenv("HOME"), "peer-git-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(scratch)
+		if _, err := Git(scratch, "init"); err != nil {
+			return err
+		}
+		gitDir = filepath.Join(scratch, ".git")
+		objects := filepath.Join(dir, ".git", "objects")
+		if err := os.WriteFile(filepath.Join(gitDir, "objects", "info", "alternates"), []byte(objects+"\n"), 0600); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte(os.Getenv("DF3_BASE_SHA")+"\n"), 0600); err != nil {
+			return err
+		}
+		if _, err := GitPinned(gitDir, dir, "read-tree", "HEAD"); err != nil {
+			return err
+		}
+		for key, value := range map[string]string{"DF3_CONFINED_GIT": "1", "GIT_DIR": gitDir, "GIT_WORK_TREE": dir} {
+			if err := os.Setenv(key, value); err != nil {
+				return err
+			}
+		}
+	}
+	if err := os.WriteFile("new.txt", []byte("native interaction\n"), 0600); err != nil {
+		return err
+	}
+	for _, args := range [][]string{{"add", "new.txt"}, {"commit", "-m", "file handoff"}} {
+		if _, err := gitOrPinned(gitDir, dir, args...); err != nil {
+			return err
+		}
+	}
+	sha, err := gitOrPinned(gitDir, dir, "rev-parse", "HEAD")
+	if err != nil {
+		return err
+	}
+	if confined && !atHead(dir, os.Getenv("DF3_BASE_SHA")) {
+		return fmt.Errorf("confined commit changed host HEAD")
+	}
+	return Send(context.Background(), Submission{Command: "submit", Run: id, SHA: sha, Evidence: "native"}, os.Stdout)
+}
+
+// Exercise the pi-runner peer and the real bundle handoff even without a live Core.
+func TestPiRunnerPeerBundle(t *testing.T) {
+	g, j := cliJob(t, Seat{"pi", "deepseek", "deepseek-v4.1-flash"}, "worker")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Interactive.PiRunnerBin = filepath.Join(t.TempDir(), "pi-runner")
+	if err := os.Symlink(exe, g.Interactive.PiRunnerBin); err != nil {
+		t.Fatal(err)
+	}
+	l, err := newLaunch(j, *g.Interactive)
+	if err != nil || !l.ConfinedGit {
+		t.Fatalf("expected confined Pi launch: %+v, %v", l, err)
+	}
+	m, err := openMailbox(t.Context(), g.Interactive.Root, filepath.Join(g.Dir, j.ID), ticket{Job: j, Terminal: l})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.stop()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, l.Argv[0], l.Argv[1:]...)
+	cmd.Dir, cmd.Stdin = j.Tree, strings.NewReader("finish\n")
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + g.Interactive.Home, "GIT_TERMINAL_PROMPT=0",
+		"DF3_RUN_ID=" + j.ID, "DF3_RUN_RECEIPT=" + m.Addr().String(), "DF3_RUN_PROOF=" + m.key, "DF3_BASE_SHA=" + j.SHA}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("peer handoff: %v\n%s", err, out)
+	}
+	select {
+	case r := <-m.accepted:
+		if r.SHA == j.SHA || !Clean(j.Tree, r.SHA) {
+			t.Fatal("bundle did not advance the clean host worktree")
+		}
+	case <-ctx.Done():
+		t.Fatal("missing peer receipt")
+	}
 }
 
 func privateCore(t *testing.T, home string) {
@@ -86,6 +168,9 @@ func privateCore(t *testing.T, home string) {
 		if e := os.Symlink(core, filepath.Join(dir, name)); e != nil {
 			t.Fatal(e)
 		}
+	}
+	if e := os.Symlink(exe, filepath.Join(dir, "pi-runner")); e != nil {
+		t.Fatal(e)
 	}
 	for _, agent := range fourAgents() {
 		if e := os.Symlink(exe, filepath.Join(dir, agent.Provider)); e != nil {
@@ -171,8 +256,15 @@ func TestLiveInteractiveCore(t *testing.T) {
 				waitText("READY " + j.ID)
 				var v terminal
 				raw, e := hc(ctx, 3*time.Second, "get", "--json", target)
-				if e != nil || json.Unmarshal(raw, &v) != nil || v.Argv[0] != seat.Provider || v.Labels["herdr.space"] != g.Space || !strings.Contains(v.Labels["herdr.tab"], j.Task) || v.PID <= 1 || !Live(g.Dir, j.ID) {
+				if e != nil || json.Unmarshal(raw, &v) != nil || len(v.Argv) == 0 || v.Labels["herdr.space"] != g.Space || !strings.Contains(v.Labels["herdr.tab"], j.Task) || v.PID <= 1 || !Live(g.Dir, j.ID) {
 					t.Fatal("missing live binding", e)
+				}
+				if seat.Provider == "pi" {
+					if filepath.Base(v.Argv[0]) != "pi-runner" {
+						t.Fatalf("expected confined pi-runner, got %q", v.Argv[0])
+					}
+				} else if v.Argv[0] != seat.Provider {
+					t.Fatalf("unexpected provider binary %q", v.Argv[0])
 				}
 				pidDir := g.Dir
 				if machine != "" {

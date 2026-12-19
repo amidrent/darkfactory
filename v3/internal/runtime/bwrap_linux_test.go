@@ -251,6 +251,79 @@ print("BWRAP_RO_ISOLATION_OK")
 	}
 }
 
+func TestPiRunnerSessionDryRun(t *testing.T) {
+	wrapper := piRunnerWrapperPath(t)
+	home, cwd := t.TempDir(), t.TempDir()
+	for _, tc := range []struct {
+		model     string
+		noSession bool
+	}{
+		{"opencode-go/deepseek-v4.1-flash", false},
+		{"opencode-go/deepseek-v4-pro", false},
+		{"opencode-zen/deepseek-v4.1-flash-free", true},
+		{"openai/gpt-6.3-astra", true},
+	} {
+		for _, mode := range []string{"direct", "bwrap-ro"} {
+			t.Run(tc.model+"/"+mode, func(t *testing.T) {
+				args := []string{"--dry-run", "--cwd", cwd, "--model", tc.model}
+				if mode != "direct" {
+					args = append(args, "--sandbox", mode)
+				}
+				cmd := exec.CommandContext(t.Context(), wrapper, args...)
+				cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "PI_BIN=/bin/false"}
+				out, err := cmd.CombinedOutput()
+				argv := strings.Fields(string(out))
+				if err != nil || !slices.Contains(argv, tc.model) || slices.Contains(argv, "--persistent") ||
+					slices.Contains(argv, "--no-session") != tc.noSession {
+					t.Fatalf("unexpected Pi session flags: %v\n%s", err, out)
+				}
+			})
+		}
+	}
+}
+
+func TestPiRunnerBwrapOpenCodeGoSession(t *testing.T) {
+	wrapper := piRunnerWrapperPath(t)
+	home := t.TempDir()
+	wt, _, _, base := setupRealWorktree(t, home)
+	agent := filepath.Join(home, ".pi", "agent")
+	if err := os.MkdirAll(agent, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const fixture = `{"opencode-go":{"mode":"paid"},"opencode-zen":{"mode":"free"},"openai":{"mode":"other"}}`
+	if err := os.WriteFile(filepath.Join(agent, "auth.json"), []byte(fixture), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fakePi := filepath.Join(t.TempDir(), "pi")
+	const probe = `#!/usr/bin/python3
+import json, os, sys
+agent = os.environ["PI_CODING_AGENT_DIR"]
+assert agent == "/tmp/pi-agent"
+assert sys.argv[sys.argv.index("--model") + 1] == "opencode-go/deepseek-v4.1-flash"
+assert "--no-session" not in sys.argv and "--persistent" not in sys.argv
+with open(os.path.join(agent, "auth.json")) as f:
+    assert json.load(f) == {"opencode-go": {"mode": "paid"}}
+os.mkdir(os.path.join(agent, "sessions"))
+print("SESSION_OK")
+`
+	if err := os.WriteFile(fakePi, []byte(probe), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"bwrap-ro", "bwrap-rw"} {
+		t.Run(mode, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), wrapper, "--sandbox", mode, "--cwd", wt,
+				"--model", "opencode-go/deepseek-v4.1-flash", "--interactive", "--", "probe")
+			cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "PI_BIN=" + fakePi, "DF_BASE_SHA=" + base}
+			if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "SESSION_OK") {
+				t.Fatalf("OpenCode Go session probe: %v\n%s", err, out)
+			}
+			if _, err := os.Stat(filepath.Join(agent, "sessions")); !os.IsNotExist(err) {
+				t.Fatal("sandbox session directory escaped to host")
+			}
+		})
+	}
+}
+
 func TestBwrapRoAgentDirStagingValidationAndExtras(t *testing.T) {
 	wrapper := piCodexWrapperPath(t)
 	rootDir := t.TempDir()

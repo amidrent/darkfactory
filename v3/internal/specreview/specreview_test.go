@@ -388,6 +388,7 @@ func TestD88WholePacketOpenAIExclusion(t *testing.T) {
 
 type mockHerdrRPC struct {
 	runParams  map[string]any
+	onRun      func(map[string]any)
 	calls      []string
 	verdictOut ReviewOutput
 	writeFile  bool
@@ -396,6 +397,9 @@ type mockHerdrRPC struct {
 func (m *mockHerdrRPC) RunTerminal(_ context.Context, params map[string]any) (string, int, error) {
 	m.runParams = params
 	m.calls = append(m.calls, "terminal.run")
+	if m.onRun != nil {
+		m.onRun(params)
+	}
 	if m.writeFile {
 		if env, ok := params["env"].(map[string]string); ok {
 			if outFile := env["DF3_SPEC_REVIEW_OUT"]; outFile != "" {
@@ -501,6 +505,72 @@ func TestOpenAIReviewPiAgentDirAndWrapper(t *testing.T) {
 				t.Errorf("df3.run = %q, Book run ID = %q", got, res.SpecReview.RunID)
 			}
 		})
+	}
+}
+
+func TestHerdrExecutorOpenCodeGoStaging(t *testing.T) {
+	host, project := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", host)
+	t.Setenv("PI_CODING_AGENT_DIR", "")
+	agent := filepath.Join(project, ".pi", "agent")
+	if err := os.MkdirAll(agent, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const fixture = `{"opencode-go":{"mode":"paid"},"opencode-zen":{"mode":"free"},"openai":{"mode":"other"}}`
+	if err := os.WriteFile(filepath.Join(agent, "auth.json"), []byte(fixture), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runner, err := filepath.Abs(filepath.Join("..", "..", "..", "ops", "bin", "pi-runner"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Run the real wrapper while the executor's private transcript and output directory
+	// exist. Intercept bwrap at the mount boundary, before the wrapper deletes its stage.
+	probe := filepath.Join(t.TempDir(), "bwrap")
+	const script = `#!/usr/bin/python3
+import json, os, sys
+args = sys.argv[1:]
+assert args[args.index("--model") + 1] == "opencode-go/deepseek-v4.1-flash"
+assert "--no-session" not in args and "--persistent" not in args
+i = args.index("/tmp/pi-agent-ro")
+assert args[i-2] == "--ro-bind"
+assert os.environ["PI_CODING_AGENT_DIR"] not in args
+with open(os.path.join(args[i-1], "auth.json")) as f:
+    assert json.load(f) == {"opencode-go": {"mode": "paid"}}
+with open(os.environ["DF_SPEC_REVIEW_OUT"], "w") as f:
+    json.dump({"status":"pass", "summary":"filtered"}, f)
+`
+	if err := os.WriteFile(probe, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	rpc := &mockHerdrRPC{onRun: func(params map[string]any) {
+		env := params["env"].(map[string]string)
+		argv := params["argv"].([]string)
+		if argv[0] != runner || env["PI_CODING_AGENT_DIR"] != agent || env["HOME"] == host || env["HOME"] == project {
+			t.Fatal("expected pi-runner with isolated HOME and the project agent directory")
+		}
+		if files, err := os.ReadDir(env["HOME"]); err != nil || len(files) != 0 {
+			t.Fatalf("expected empty temporary HOME, got %v, %v", files, err)
+		}
+		cmd := exec.CommandContext(t.Context(), argv[0], argv[1:]...)
+		cmd.Dir = params["cwd"].(string)
+		cmd.Env = []string{"PATH=/usr/bin:/bin", "PI_BIN=/bin/false", "BWRAP_BIN=" + probe}
+		for k, v := range env {
+			cmd.Env = append(cmd.Env, k+"="+v)
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("Stage 3 pi-runner staging failed: %v\n%s", err, out)
+		}
+	}}
+	executor := HerdrExecutor{RPC: rpc}
+	out, _, err := executor.Execute(t.Context(), ExecuteRequest{
+		Project: "darkfactory", ProjectHome: project, Repo: t.TempDir(), SpaceID: "sp-test",
+		CaseID: "case-deepseek", Round: 1, RunID: "sr-deepseek", PiRunnerBin: runner,
+		Seat:   runtime.Seat{Provider: "pi", Family: "deepseek", Model: "deepseek-v4.1-flash"},
+		Prompt: "review", SessionRaw: []byte("{}\n"),
+	})
+	if err != nil || out.Status != "pass" || out.Summary != "filtered" {
+		t.Fatalf("missing staged verdict: %+v, %v", out, err)
 	}
 }
 
@@ -2062,6 +2132,30 @@ func TestReadVerdictOutFileAndHostileOutFileNoHang(t *testing.T) {
 	})
 }
 
+func TestBuildSandboxArgvOpenCodeGo(t *testing.T) {
+	stage := t.TempDir()
+	spec := SandboxSpec{
+		Repo: t.TempDir(), TmpHome: filepath.Join(stage, "home"), TmpOutDir: filepath.Join(stage, "out"),
+		StagedTranscript: filepath.Join(stage, "transcript.jsonl"), StagedPrompt: filepath.Join(stage, "prompt.txt"),
+		PromptText: "review spec", SkipBinLookup: true,
+	}
+	for _, model := range []string{"deepseek-v4.1-flash", "deepseek-v4-pro"} {
+		spec.Seat = runtime.Seat{Provider: "pi", Family: "deepseek", Model: model}
+		argv, err := BuildSandboxArgv(spec)
+		want := []string{"pi-runner", "--model", "opencode-go/" + model, "--thinking", "high",
+			"--cwd", spec.Repo, "--sandbox", "bwrap-ro", "--interactive",
+			"--ro-bind-extra", spec.StagedTranscript, "--ro-bind-extra", spec.StagedPrompt,
+			"--rw-bind-out", spec.TmpOutDir, "--tools", "read,grep,find,ls,bash", "--", spec.PromptText}
+		if err != nil || !slices.Equal(argv, want) {
+			t.Fatalf("%s Stage 3: got %v, %v; want %v", model, argv, err, want)
+		}
+	}
+	spec.SkipBinLookup = false
+	spec.PiRunnerBin = filepath.Join(stage, "missing")
+	_, err := BuildSandboxArgv(spec)
+	assertFaultCode(t, err, "SANDBOX_UNAVAILABLE")
+}
+
 func TestBuildSandboxArgvAgyOpusAndPiZen(t *testing.T) {
 	repo := t.TempDir()
 	stage := t.TempDir()
@@ -2110,7 +2204,7 @@ func TestBuildSandboxArgvAgyOpusAndPiZen(t *testing.T) {
 	})
 	assertFaultCode(t, err, "SANDBOX_SEAT")
 
-	// 3. Eligible non-OpenAI pi seat uses runtime.PiModelSpec inside bwrap.
+	// 3. Other Pi seats retain the no-session controller bwrap route.
 	argvPiNeon, err := BuildSandboxArgv(SandboxSpec{
 		Seat:             runtime.Seat{Provider: "pi", Family: "google", Model: "gemini-4-neon"},
 		Repo:             repo,
@@ -2125,8 +2219,8 @@ func TestBuildSandboxArgvAgyOpusAndPiZen(t *testing.T) {
 		t.Fatalf("BuildSandboxArgv(pi/gemini-4-neon) failed: %v", err)
 	}
 	sepPi := slices.Index(argvPiNeon, "--")
-	if sepPi < 0 || !slices.Contains(argvPiNeon[sepPi+1:], "google/gemini-4-neon") {
-		t.Fatalf("expected pi inner argv to contain google/gemini-4-neon, got %v", argvPiNeon)
+	if sepPi < 0 || !slices.Contains(argvPiNeon[sepPi+1:], "google/gemini-4-neon") || !slices.Contains(argvPiNeon[sepPi+1:], "--no-session") {
+		t.Fatalf("expected no-session Pi with google/gemini-4-neon, got %v", argvPiNeon)
 	}
 }
 

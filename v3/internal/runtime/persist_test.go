@@ -1177,17 +1177,14 @@ func TestPiPersistentUnifiedRoutingAndFamilyAttribution(t *testing.T) {
 			t.Fatalf("quick codex worker (effort=%s) must omit persistent/goals/bwrap-ro: %v", eff, lQ.Argv)
 		}
 
-		// Quick worker under pi provider also stays non-persistent.
-		gQP, qWP := cliJob(t, piOpenAISeat, "worker")
-		qWP.Profile = book.ProfileQuick
+		// Quick Pi uses the confined runner, but never the persistent Astra alias.
+		_, qWP := cliJob(t, piOpenAISeat, "worker")
 		qWP.Effort = eff
-		lQP, err := newLaunch(qWP, *gQP.Interactive)
-		if err != nil {
-			t.Fatalf("quick pi worker (effort=%s) failed: %v", eff, err)
+		thinking := eff
+		if eff == "persistent" {
+			thinking = "high"
 		}
-		if lQP.Argv[0] != "pi" || strings.Contains(strings.Join(lQP.Argv, " "), "persistent") {
-			t.Fatalf("quick pi worker (effort=%s) must stay non-persistent pi: %v", eff, lQP.Argv)
-		}
+		checkQuickPiLaunch(t, qWP, fakeRunner, thinking)
 	}
 
 	// 8. Read-only reviewers under codex_backend=pi-persistent stay non-persistent on bwrap-ro (or hardened read-only under ExternalSandbox).
@@ -1260,6 +1257,27 @@ func TestPiPersistentUnifiedRoutingAndFamilyAttribution(t *testing.T) {
 	}
 	if !foundDF {
 		t.Fatal("darkfactory entry missing in fleet-prod.json")
+	}
+}
+
+func checkQuickPiLaunch(t *testing.T, j Job, runner, thinking string) {
+	t.Helper()
+	j.Profile = book.ProfileQuick
+	cfg := Interactive{PiRunnerBin: runner}
+	l, err := newLaunch(j, cfg)
+	want := []string{runner, "--model", PiModelSpec(j.Seat), "--thinking", thinking, "--cwd", j.Tree, "--sandbox", "bwrap-rw", "--interactive", "--"}
+	if err != nil || !l.ConfinedGit || l.Mode != CodexModePiRunner || !slices.Equal(l.Argv[:len(l.Argv)-1], want) {
+		t.Fatalf("%s quick worker must use non-persistent confined Pi: %+v, %v", j.Seat.Model, l, err)
+	}
+	cfg.PiRunnerBin = filepath.Join(filepath.Dir(runner), "missing-pi-runner")
+	if _, err := newLaunch(j, cfg); err != book.ErrDenied {
+		t.Fatalf("%s quick worker without runner: want ErrDenied, got %v", j.Seat.Model, err)
+	}
+	cfg.ExternalSandbox, cfg.Machine = true, "oci-worker"
+	l, err = newLaunch(j, cfg)
+	want = []string{"pi", "--model", PiModelSpec(j.Seat), "--thinking", thinking, "--"}
+	if err != nil || l.ConfinedGit || !slices.Equal(l.Argv[:len(l.Argv)-1], want) {
+		t.Fatalf("%s external quick worker must use direct Pi: %+v, %v", j.Seat.Model, l, err)
 	}
 }
 
@@ -1452,15 +1470,26 @@ func TestSeatCatalogMatchesRoleEntryAndEligibility(t *testing.T) {
 		{agyHydro, "spec_review", false},
 		{piZen, "check", true},
 		{piZen, "worker", true},
-		{piZen, "teamlead", true},
+		{piZen, "teamlead", false},
 		{piZen, "critic", true},
 		{piZen, "spec_critic", true},
-		{piZen, "arbiter", true},
+		{piZen, "arbiter", false},
 		{piZen, "spec_review", false},
 	}
 	for _, tc := range eligCases {
 		if got := tc.seat.Eligible(tc.role); got != tc.want {
 			t.Errorf("Seat%+v.Eligible(%q) = %v, want %v", tc.seat, tc.role, got, tc.want)
+		}
+	}
+	for _, model := range []string{"deepseek-v4.1-flash", "deepseek-v4-pro"} {
+		s := Seat{"pi", "deepseek", model}
+		if !s.Valid() || !s.Interactive() || !MatchesRoleEntry(s, "pi") || !MatchesRoleEntry(s, "pi/"+model) || MatchesRoleEntry(s, "opencode-go/"+model) {
+			t.Errorf("invalid paid Pi seat or role matching: %+v", s)
+		}
+		for _, role := range []string{"check", "worker", "critic", "spec_critic", "spec_review", "teamlead", "arbiter"} {
+			if want := role != "teamlead" && role != "arbiter"; s.Eligible(role) != want {
+				t.Errorf("%s.Eligible(%q): want %v", model, role, want)
+			}
 		}
 	}
 }
@@ -1565,6 +1594,8 @@ func TestAgyOpusCLIMappingAndLaunch(t *testing.T) {
 }
 
 func TestPiModelSpecAndDeepSeekLaunch(t *testing.T) {
+	piFlash := Seat{Provider: "pi", Family: "deepseek", Model: "deepseek-v4.1-flash"}
+	piPro := Seat{Provider: "pi", Family: "deepseek", Model: "deepseek-v4-pro"}
 	piZen := Seat{Provider: "pi", Family: "deepseek", Model: "deepseek-v4.1-flash-free"}
 	piAstra := Seat{Provider: "pi", Family: "openai", Model: "gpt-6.3-astra"}
 	codexAstra := Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}
@@ -1575,6 +1606,8 @@ func TestPiModelSpecAndDeepSeekLaunch(t *testing.T) {
 		want string
 	}{
 		{piZen, "opencode-zen/deepseek-v4.1-flash-free"},
+		{piFlash, "opencode-go/deepseek-v4.1-flash"},
+		{piPro, "opencode-go/deepseek-v4-pro"},
 		{piAstra, "openai/gpt-6.3-astra"},
 		{codexAstra, "openai/gpt-6.3-astra"},
 		{piNeon, "google/gemini-4-neon"},
@@ -1601,53 +1634,39 @@ func TestPiModelSpecAndDeepSeekLaunch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Read-only critic with configured pi-runner uses --sandbox bwrap-ro and --model opencode-zen/deepseek-v4.1-flash-free.
-	gCrit, crit := cliJob(t, piZen, "critic")
-	crit.Profile = book.ProfileFeature
-	crit.Effort = "high"
-	gCrit.Interactive.PiRunnerBin = fakeRunner
-	lCrit, err := newLaunch(crit, *gCrit.Interactive)
-	if err != nil {
-		t.Fatalf("newLaunch(pi deepseek critic) failed: %v", err)
-	}
-	if lCrit.Argv[0] != fakeRunner || lCrit.Mode != CodexModePiRunner ||
-		!slices.Contains(lCrit.Argv, "opencode-zen/deepseek-v4.1-flash-free") ||
-		!slices.Contains(lCrit.Argv, "bwrap-ro") {
-		t.Fatalf("unexpected pi deepseek bwrap-ro launch: mode=%q argv=%v", lCrit.Mode, lCrit.Argv)
-	}
-	if slices.Contains(lCrit.Argv, "deepseek/deepseek-v4.1-flash-free") || slices.Contains(lCrit.Argv, "--persistent") {
-		t.Fatalf("pi deepseek critic used raw deepseek/ prefix or --persistent: %v", lCrit.Argv)
+	for _, seat := range []Seat{piZen, piFlash, piPro} {
+		t.Run(seat.Model, func(t *testing.T) {
+			g, worker := cliJob(t, seat, "worker")
+			worker.Effort = "medium"
+			checkQuickPiLaunch(t, worker, fakeRunner, "medium")
+
+			g.Interactive.PiRunnerBin = fakeRunner
+			worker.Profile, worker.Effort = book.ProfileFeature, "high"
+			for _, role := range []string{"worker", "critic", "spec_critic"} {
+				j := worker
+				j.Role, j.ReadOnly = role, role != "worker"
+				mode, sandbox := CodexModePiPersistent, "bwrap-rw"
+				if j.ReadOnly {
+					mode, sandbox = CodexModePiRunner, "bwrap-ro"
+				}
+				l, err := newLaunch(j, *g.Interactive)
+				if err != nil {
+					t.Fatalf("%s launch: %v", role, err)
+				}
+				want := []string{fakeRunner, "--model", PiModelSpec(seat), "--thinking", "high", "--cwd", j.Tree, "--sandbox", sandbox, "--interactive"}
+				if l.ConfinedGit != (role == "worker") || l.Mode != mode || len(l.Argv) < len(want) || !slices.Equal(l.Argv[:len(want)], want) ||
+					slices.Contains(l.Argv, "--persistent") || slices.Contains(l.Argv, "--no-session") {
+					t.Fatalf("unexpected DeepSeek %s launch: %+v", role, l)
+				}
+			}
+			g.Interactive.PiRunnerBin = filepath.Join(binDir, "missing")
+			if _, err := newLaunch(worker, *g.Interactive); err != book.ErrDenied {
+				t.Fatalf("feature worker without runner: want ErrDenied, got %v", err)
+			}
+		})
 	}
 
-	// 2. Feature worker with configured pi-runner uses bwrap-rw + opencode-zen/deepseek-v4.1-flash-free (no --persistent).
-	gWork, work := cliJob(t, piZen, "worker")
-	work.Profile = book.ProfileFeature
-	work.Effort = "high"
-	gWork.Interactive.PiRunnerBin = fakeRunner
-	lWork, err := newLaunch(work, *gWork.Interactive)
-	if err != nil {
-		t.Fatalf("newLaunch(pi deepseek worker) failed: %v", err)
-	}
-	if !lWork.ConfinedGit || lWork.Argv[0] != fakeRunner ||
-		!slices.Contains(lWork.Argv, "opencode-zen/deepseek-v4.1-flash-free") ||
-		!slices.Contains(lWork.Argv, "bwrap-rw") ||
-		slices.Contains(lWork.Argv, "--persistent") {
-		t.Fatalf("unexpected pi deepseek feature worker launch: %v", lWork.Argv)
-	}
-
-	// 3. Quick worker direct pi branch uses opencode-zen/deepseek-v4.1-flash-free.
-	gQuick, quick := cliJob(t, piZen, "worker")
-	quick.Profile = book.ProfileQuick
-	quick.Effort = "medium"
-	lQuick, err := newLaunch(quick, *gQuick.Interactive)
-	if err != nil {
-		t.Fatalf("newLaunch(pi deepseek quick worker) failed: %v", err)
-	}
-	if lQuick.Argv[0] != "pi" || lQuick.Argv[1] != "--model" || lQuick.Argv[2] != "opencode-zen/deepseek-v4.1-flash-free" {
-		t.Fatalf("unexpected pi deepseek quick launch: %v", lQuick.Argv)
-	}
-
-	// 4. Astra persistent alias parity preserved for both codex (pi-persistent) and pi providers.
+	// Astra persistent alias parity preserved for both codex (pi-persistent) and pi providers.
 	for _, seat := range []Seat{codexAstra, piAstra} {
 		gA, wA := cliJob(t, seat, "worker")
 		wA.Profile = book.ProfileFeature

@@ -55,8 +55,13 @@ func inside(dir, path string) bool {
 // PiModelSpec formats a Seat as the `<provider>/<model>` spec expected by the
 // `pi` CLI and `pi-runner` wrapper.
 func PiModelSpec(s Seat) string {
-	if s.Family == "deepseek" && s.Model == "deepseek-v4.1-flash-free" {
-		return "opencode-zen/deepseek-v4.1-flash-free"
+	if s.Family == "deepseek" {
+		switch s.Model {
+		case "deepseek-v4.1-flash-free":
+			return "opencode-zen/" + s.Model
+		case "deepseek-v4.1-flash", "deepseek-v4-pro":
+			return "opencode-go/" + s.Model
+		}
 	}
 	return s.Family + "/" + s.Model
 }
@@ -242,6 +247,17 @@ func newLaunch(j Job, cfg Interactive) (*launch, error) {
 		if j.Profile == book.ProfileQuick && j.Effort == "persistent" {
 			quickEffort = "high"
 		}
+		if !cfg.ExternalSandbox {
+			// Quick workers need the same write boundary, not Astra's persistent alias.
+			piBin, ok := resolveConfinedPiRunner(cfg)
+			if !ok {
+				return nil, book.ErrDenied
+			}
+			argv = []string{piBin, "--model", PiModelSpec(j.Seat), "--thinking", quickEffort,
+				"--cwd", j.Tree, "--sandbox", "bwrap-rw", "--interactive", "--", prompt}
+			launchMode = CodexModePiRunner
+			break
+		}
 		argv[2] = PiModelSpec(j.Seat)
 		argv = append(argv, "--thinking", quickEffort, "--", prompt)
 	case "agy":
@@ -258,8 +274,9 @@ func newLaunch(j Job, cfg Interactive) (*launch, error) {
 	return &launch{
 		Machine: cfg.Machine, Root: cfg.Root, Dir: j.Tree,
 		Tab: j.Task + " · " + agent + " · " + role, Mode: launchMode, Argv: argv,
-		ConfinedGit: launchMode == CodexModePiPersistent && !cfg.ExternalSandbox,
-		Created:     time.Now().UnixMilli(),
+		ConfinedGit: !j.ReadOnly && !cfg.ExternalSandbox && (launchMode == CodexModePiPersistent ||
+			(j.Seat.Provider == "pi" && launchMode == CodexModePiRunner)),
+		Created: time.Now().UnixMilli(),
 	}, nil
 }
 

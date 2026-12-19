@@ -34,7 +34,7 @@ func cliJob(t *testing.T, seat Seat, role string) (Gateway, Job) {
 	}
 	t.Cleanup(func() { os.RemoveAll(root) })
 	g := Gateway{Interactive: &Interactive{Root: root, Home: home}, Dir: t.TempDir(), Runner: "/usr/bin/false", Space: "sp-qa", Scope: []string{"unit.cjs", "new.txt"}, Wall: 25 * time.Second, Idle: 15 * time.Second}
-	// The generic live PTY fixture runs each provider directly, without wrappers.
+	// Quick workers use their native PTY or, for local Pi, the confined runner.
 	j := Job{Seat: seat, Pool: fourAgents(), Role: role, Task: "T11", Profile: book.ProfileQuick, Effort: "persistent", ID: "df3-" + strings.ToLower(rand.Text()), Tree: tree, SHA: sha, Main: sha, BaseBranch: "main", Branch: "df3/T11", ReadOnly: role != "worker", Scope: g.Scope, DataOnly: "Private intake text"}
 	return g, j
 }
@@ -97,15 +97,22 @@ func TestDirectPTY(t *testing.T) {
 			}
 		})
 	}
-	// Quick profile pi worker stays non-persistent direct pi without --persistent.
+	// Even a persistent effort hint must not enable persistent Astra on quick jobs.
 	g, j := cliJob(t, Seat{Provider: "pi", Family: "openai", Model: "gpt-6.3-astra"}, "worker")
-	j.Profile = book.ProfileQuick
+	g.Interactive.PiRunnerBin = fakePiRunner
 	l, err := newLaunch(j, *g.Interactive)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if l.Argv[0] != "pi" || slices.Contains(l.Argv, "--persistent") || slices.Contains(l.Argv, "openai/gpt-6.3-astra-persistent") {
-		t.Fatalf("quick pi worker must stay non-persistent direct pi, got argv=%v", l.Argv)
+	want := []string{fakePiRunner, "--model", "openai/gpt-6.3-astra", "--thinking", "high", "--cwd", j.Tree, "--sandbox", "bwrap-rw", "--interactive", "--"}
+	if !l.ConfinedGit || l.Mode != CodexModePiRunner || !slices.Equal(l.Argv[:len(l.Argv)-1], want) {
+		t.Fatalf("expected confined non-persistent quick Pi, got %+v", l)
+	}
+	g.Interactive.ExternalSandbox, g.Interactive.Machine = true, "oci-worker"
+	l, err = newLaunch(j, *g.Interactive)
+	want = []string{"pi", "--model", "openai/gpt-6.3-astra", "--thinking", "high", "--"}
+	if err != nil || l.ConfinedGit || !slices.Equal(l.Argv[:len(l.Argv)-1], want) {
+		t.Fatalf("expected direct external quick Pi, got %+v, %v", l, err)
 	}
 }
 func TestSingleUseSubmission(t *testing.T) {
@@ -482,6 +489,26 @@ func confinedTicket(t *testing.T, j Job) ticket {
 		t.Fatalf("expected confined launch, got %+v, %v", l, err)
 	}
 	return ticket{Job: j, Nonce: rand.Text(), Terminal: l}
+}
+
+func TestQuickPiMailboxRequiresBundle(t *testing.T) {
+	for _, seat := range []Seat{{"pi", "deepseek", "deepseek-v4.1-flash"}, {"pi", "openai", "gpt-6.3-astra"}} {
+		t.Run(seat.Model, func(t *testing.T) {
+			g, j := cliJob(t, seat, "worker")
+			j.Profile = book.ProfileQuick
+			lease := confinedTicket(t, j)
+			m, err := openMailbox(t.Context(), g.Interactive.Root, filepath.Join(g.Dir, j.ID), lease)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.stop()
+			// Bypass the client entirely: the signed request cannot opt out of confinement.
+			v := Submission{Run: j.ID, Command: "submit", Dir: j.Tree, SHA: j.SHA, Evidence: "tested"}
+			if r := sendRawSubmission(t, m.Addr().String(), m.key, v); r.OK || !strings.Contains(r.Message, "BUNDLE_REQUIRED") {
+				t.Fatalf("quick Pi lease did not require a bundle: %+v", r)
+			}
+		})
+	}
 }
 
 func TestConfinedBundleBoundsAndBaseValidation(t *testing.T) {
