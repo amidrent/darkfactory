@@ -44,113 +44,236 @@ function sha256Hex(buffer) {
   return createHash('sha256').update(buffer).digest('hex');
 }
 
-// Deterministic JS comment stripper used by the one-bug mechanical gate.
-// Removes // line comments and /* ... */ block comments (block comments
-// collapse to a single space so adjacent tokens never fuse) while copying
-// single-quoted, double-quoted, and template string literals verbatim,
-// including backslash escapes and ${...} template expressions.
-export function stripJsComments(source) {
-  const input = typeof source === 'string'
-    ? source
-    : Buffer.isBuffer(source) ? source.toString('utf8') : String(source);
-  const out = [];
-  const stack = [{ mode: 'code', braceDepth: 0 }];
-  let i = 0;
-  while (i < input.length) {
-    const context = stack[stack.length - 1];
-    const ch = input[i];
-    if (context.mode === 'template') {
-      if (ch === '\\') {
-        out.push(ch);
-        i++;
-        if (i < input.length) {
-          out.push(input[i]);
-          i++;
-        }
-        continue;
-      }
-      if (ch === '`') {
-        out.push(ch);
-        i++;
-        stack.pop();
-        continue;
-      }
-      if (ch === '$' && input[i + 1] === '{') {
-        out.push('$', '{');
-        i += 2;
-        stack.push({ mode: 'templateExpr', braceDepth: 0 });
-        continue;
-      }
-      out.push(ch);
-      i++;
-      continue;
-    }
+// --- Comment-aware mod import / keys.json gate ------------------------------
 
-    if (ch === '/' && input[i + 1] === '/') {
-      out.push(' ');
+const PARENT_IMPORT_PATTERN = /(?:\b(?:from|import)\s*|\bimport\s*\(\s*)["'`]\.\.\//;
+const WHITESPACE_PATTERN = /\s/;
+const REGEX_FLAG_PATTERN = /[a-z]/i;
+const NUMBER_PART_PATTERN = /[0-9A-Za-z_.]/;
+const REGEX_PREFIX_CHARS = new Set([
+  '(', '[', '{', ',', ';', ':', '=', '!', '&', '|', '?', '+', '-', '*', '%', '^', '~', '<', '>',
+]);
+const REGEX_PREFIX_KEYWORDS = new Set([
+  'return', 'case', 'throw', 'in', 'of', 'typeof', 'void', 'delete', 'new',
+  'yield', 'await', 'else', 'do', 'default', 'instanceof',
+]);
+
+function isLineTerminator(ch) {
+  return ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029';
+}
+
+function isIdentStart(ch) {
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_' || ch === '$';
+}
+
+function isIdentPart(ch) {
+  return isIdentStart(ch) || (ch >= '0' && ch <= '9');
+}
+
+function regexCanStartAfter(prev) {
+  if (prev === '') return true;
+  if (prev === 'value') return false;
+  if (prev.length === 1) return REGEX_PREFIX_CHARS.has(prev);
+  return REGEX_PREFIX_KEYWORDS.has(prev);
+}
+
+function scanIdentifier(input, start) {
+  let end = start + 1;
+  while (end < input.length && isIdentPart(input[end])) end++;
+  return end;
+}
+
+function scanNumberToken(input, start) {
+  let end = start + 1;
+  while (end < input.length && NUMBER_PART_PATTERN.test(input[end])) end++;
+  return end;
+}
+
+function scanQuotedString(input, start, quote) {
+  let i = start + 1;
+  while (i < input.length) {
+    const ch = input[i];
+    if (ch === '\\') {
       i += 2;
-      while (i < input.length && input[i] !== '\n' && input[i] !== '\r') i++;
       continue;
     }
-    if (ch === '/' && input[i + 1] === '*') {
-      out.push(' ');
+    if (ch === quote) return i + 1;
+    i++;
+  }
+  return input.length;
+}
+
+// Scan a regex literal starting at "/", honoring escapes and character
+// classes. Returns -1 when the token is division or an unterminated regex.
+function scanRegexLiteral(input, start) {
+  let i = start + 1;
+  let inClass = false;
+  while (i < input.length) {
+    const ch = input[i];
+    if (isLineTerminator(ch)) return -1;
+    if (ch === '\\') {
       i += 2;
-      while (i < input.length && !(input[i] === '*' && input[i + 1] === '/')) i++;
-      if (i < input.length) i += 2;
       continue;
     }
-    if (ch === '"' || ch === "'") {
-      const quote = ch;
-      out.push(ch);
+    if (inClass) {
+      if (ch === ']') inClass = false;
       i++;
-      while (i < input.length) {
-        const c = input[i];
-        out.push(c);
-        i++;
-        if (c === '\\') {
-          if (i < input.length) {
-            out.push(input[i]);
-            i++;
-          }
-          continue;
-        }
-        if (c === quote) break;
-      }
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+      i++;
+      continue;
+    }
+    if (ch === '/') {
+      i++;
+      while (i < input.length && REGEX_FLAG_PATTERN.test(input[i])) i++;
+      return i;
+    }
+    i++;
+  }
+  return -1;
+}
+
+function skipLineComment(input, start) {
+  let i = start + 2;
+  while (i < input.length && !isLineTerminator(input[i])) i++;
+  return i;
+}
+
+function skipBlockComment(input, start) {
+  let i = start + 2;
+  while (i < input.length && !(input[i] === '*' && input[i + 1] === '/')) i++;
+  return i < input.length ? i + 2 : input.length;
+}
+
+function scanTemplateLiteral(input, start) {
+  const out = ['`'];
+  let i = start + 1;
+  while (i < input.length) {
+    const ch = input[i];
+    if (ch === '\\') {
+      const end = Math.min(i + 2, input.length);
+      out.push(input.slice(i, end));
+      i = end;
       continue;
     }
     if (ch === '`') {
-      out.push(ch);
-      i++;
-      stack.push({ mode: 'template', braceDepth: 0 });
-      continue;
+      out.push('`');
+      return { text: out.join(''), index: i + 1 };
     }
-    if (context.mode === 'templateExpr') {
-      if (ch === '{') {
-        context.braceDepth++;
-        out.push(ch);
+    if (ch === '$' && input[i + 1] === '{') {
+      out.push('${');
+      const expr = stripCode(input, i + 2, true);
+      out.push(expr.text);
+      i = expr.index;
+      if (i < input.length && input[i] === '}') {
+        out.push('}');
         i++;
-        continue;
       }
-      if (ch === '}') {
-        if (context.braceDepth === 0) {
-          out.push(ch);
-          i++;
-          stack.pop();
-          continue;
-        }
-        context.braceDepth--;
-        out.push(ch);
-        i++;
-        continue;
-      }
+      continue;
     }
     out.push(ch);
     i++;
   }
-  return out.join('');
+  return { text: out.join(''), index: input.length };
 }
 
-const PARENT_IMPORT_PATTERN = /(?:\b(?:from|import)\s*|\bimport\s*\(\s*)["'`]\.\.\//;
+function stripCode(input, start, stopAtTemplateExprBrace) {
+  const out = [];
+  let i = start;
+  let prev = '';
+  let braceDepth = 0;
+  while (i < input.length) {
+    const ch = input[i];
+    if (stopAtTemplateExprBrace) {
+      if (ch === '}') {
+        if (braceDepth === 0) return { text: out.join(''), index: i };
+        braceDepth--;
+        out.push(ch);
+        i++;
+        prev = ch;
+        continue;
+      }
+      if (ch === '{') {
+        braceDepth++;
+        out.push(ch);
+        i++;
+        prev = ch;
+        continue;
+      }
+    }
+    if (WHITESPACE_PATTERN.test(ch)) {
+      out.push(ch);
+      i++;
+      continue;
+    }
+    if (ch === '/' && input[i + 1] === '/') {
+      out.push(' ');
+      i = skipLineComment(input, i);
+      continue;
+    }
+    if (ch === '/' && input[i + 1] === '*') {
+      out.push(' ');
+      i = skipBlockComment(input, i);
+      continue;
+    }
+    if (ch === '/' && regexCanStartAfter(prev)) {
+      const end = scanRegexLiteral(input, i);
+      if (end !== -1) {
+        out.push(input.slice(i, end));
+        i = end;
+        prev = 'value';
+        continue;
+      }
+    }
+    if (ch === '"' || ch === "'") {
+      const end = scanQuotedString(input, i, ch);
+      out.push(input.slice(i, end));
+      i = end;
+      prev = 'value';
+      continue;
+    }
+    if (ch === '`') {
+      const template = scanTemplateLiteral(input, i);
+      out.push(template.text);
+      i = template.index;
+      prev = 'value';
+      continue;
+    }
+    if (isIdentStart(ch)) {
+      const end = scanIdentifier(input, i);
+      const word = input.slice(i, end);
+      out.push(word);
+      i = end;
+      prev = word;
+      continue;
+    }
+    if (ch >= '0' && ch <= '9') {
+      const end = scanNumberToken(input, i);
+      out.push(input.slice(i, end));
+      i = end;
+      prev = 'value';
+      continue;
+    }
+    out.push(ch);
+    i++;
+    prev = ch;
+  }
+  return { text: out.join(''), index: input.length };
+}
+
+// Deterministic JS comment stripper used by the one-bug mechanical gate.
+// Removes // line comments (terminating on all ECMAScript line terminators)
+// and /* ... */ block comments (collapsed to a single space so adjacent tokens
+// never fuse) while copying single-quoted, double-quoted, template, and regex
+// literals verbatim, including backslash escapes and nested ${...} expressions.
+export function stripJsComments(source) {
+  const input = typeof source === 'string'
+    ? source
+    : Buffer.isBuffer(source) ? source.toString('utf8') : String(source);
+  return stripCode(input, 0, false).text;
+}
 
 export function checkModParentImport(source, name = '') {
   const stripped = stripJsComments(source);

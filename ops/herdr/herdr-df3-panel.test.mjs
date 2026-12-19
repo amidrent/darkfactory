@@ -14,7 +14,7 @@ import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { host } from "./test-fixtures/workspace-host.mjs";
 import { PILOT_MODELS } from "./pi-gemini-ultra-telemetry.mjs";
@@ -534,6 +534,51 @@ test("stripJsComments removes comments without corrupting strings/templates or f
   checkModParentImport('// import { x } from "../other/x.js";\n/* from "../y.js" */\nexport const ok = 1;\n', "mods/a/main.js");
 });
 
+test("stripJsComments handles regex literals, escaped strings, ECMAScript line terminators, nested templates and real mod files", async () => {
+  const regexFalsePositive = "const re = /'/;\n/* import { x } from \"../other/x.js\" */\nexport const ok = 1;\n";
+  checkModParentImport(regexFalsePositive, "mods/a/main.js");
+  const strippedNoFalsePositive = stripJsComments(regexFalsePositive);
+  assert.equal(strippedNoFalsePositive.includes("../other/x.js"), false);
+  assert.ok(strippedNoFalsePositive.includes("export const ok = 1;"));
+
+  const escapedSource = String.raw`const a = "a\"//keep";
+const b = 'a\'/*keep*/';
+const c = "\\";`;
+  assert.equal(stripJsComments(escapedSource), escapedSource);
+  assert.ok(stripJsComments(escapedSource).includes("//keep"));
+  assert.ok(stripJsComments(escapedSource).includes("/*keep*/"));
+
+  assert.ok(stripJsComments("const re = /[/*]/;").includes("/[/*]/"));
+
+  const multiline = stripJsComments("const a = 1; /* a\nb */ const b = 2;\n");
+  assert.equal(multiline.includes("a\nb"), false);
+  assert.match(multiline, /const a = 1;\s+const b = 2;/);
+
+  for (const terminator of ["\u2028", "\u2029"]) {
+    const strippedComment = stripJsComments(`// comment${terminator}const x = 1;`);
+    assert.equal(strippedComment.includes(terminator), true);
+    assert.ok(strippedComment.includes("const x = 1;"));
+    assert.equal(strippedComment.includes("comment"), false);
+  }
+
+  const nestedTemplate = stripJsComments("const t = `a ${(() => { /* gone */ return { b: 1 }; })()} // keep`;");
+  assert.equal(nestedTemplate.includes("gone"), false);
+  assert.ok(nestedTemplate.includes("`a ${"));
+  assert.ok(nestedTemplate.includes("return { b: 1 }; })()} // keep`;"));
+
+  const df3ModelPath = join(factoryMapDir, "df3-model.js");
+  const df3ModelSource = await readFile(df3ModelPath, "utf8");
+  const df3ModelStripped = stripJsComments(df3ModelSource);
+  assert.ok(df3ModelStripped.length > 0);
+  assert.ok(df3ModelStripped.includes("export const DF3_LOCAL_ANSWER_URL"));
+  checkModParentImport(df3ModelSource, df3ModelPath);
+  const syntax = spawnSync(process.execPath, ["--input-type=module", "--check", "-"], {
+    input: df3ModelStripped,
+    encoding: "utf8",
+  });
+  assert.equal(syntax.status, 0, syntax.stderr);
+});
+
 test("comment-aware mod gate rejects parent imports and mod-colon keys in both planAppDeploy and static scan", async (t) => {
   const sandbox = await mkdtemp(join(tmpdir(), "herdr-mod-gate-"));
   t.after(() => rm(sandbox, { recursive: true, force: true }));
@@ -549,24 +594,37 @@ test("comment-aware mod gate rejects parent imports and mod-colon keys in both p
     sha: "0".repeat(40),
     skipGitVerify: true,
   });
-  const endsWithMain = (error) => error instanceof Error &&
-    error.message.startsWith("mod_parent_import:") && error.message.endsWith("mods/demo/main.js");
+  const endsWithPath = (relPath) => (error) => error instanceof Error &&
+    error.message.startsWith("mod_parent_import:") && error.message.endsWith(relPath);
 
   const parentCases = [
-    ['from "../other/x.js"', 'import { thing } from "../other/x.js";\nexport const ok = true;\n'],
-    ['side-effect import', 'import "../df-menu/quote.js";\nexport const ok = true;\n'],
-    ['spaceless import', 'import{quoteSelectionIntoTerminal}from"../df-menu/quote.js";\nexport const ok = true;\n'],
-    ['comment-separated import', 'import { thing } from /* helper */ "../other/x.js";\nexport const ok = true;\n'],
-    ['dynamic import', 'export const load = () => import(/* c */ "../other/x.js");\n'],
-    ['export from', 'export { thing } from "../other/x.js";\n'],
+    ['from "../other/x.js"', 'mods/demo/main.js', 'import { thing } from "../other/x.js";\nexport const ok = true;\n'],
+    ['side-effect import', 'mods/demo/main.js', 'import "../df-menu/quote.js";\nexport const ok = true;\n'],
+    ['spaceless import', 'mods/demo/main.js', 'import{quoteSelectionIntoTerminal}from"../df-menu/quote.js";\nexport const ok = true;\n'],
+    ['comment-separated import', 'mods/demo/main.js', 'import { thing } from /* helper */ "../other/x.js";\nexport const ok = true;\n'],
+    ['dynamic import', 'mods/demo/main.js', 'export const load = () => import(/* c */ "../other/x.js");\n'],
+    ['export from', 'mods/demo/main.js', 'export { thing } from "../other/x.js";\n'],
+    ['regex character class with block-comment opener', 'mods/demo/main.js', 'const re = /[/*]/;\nimport { x } from "../other/x.js";\n'],
+    ['regex character class with line-comment opener', 'mods/demo/main.js', 'const re = /[//]/; import { x } from "../other/x.js";\n'],
+    ['regex containing double quote', 'mods/demo/main.js', 'const re = /"/;\nimport { x } from /* helper */ "../other/x.js";\n'],
+    ['regex inside template expression', 'mods/demo/main.js', 'const s = `${/[/*]/}`;\nimport { x } from "../other/x.js";\n'],
+    ['U+2028 terminates line comment', 'mods/demo/main.js', '// comment\u2028import { x } from "../other/x.js";\n'],
+    ['U+2029 terminates line comment', 'mods/demo/main.js', '// comment\u2029import { x } from "../other/x.js";\n'],
+    ['single-quoted parent import', 'mods/demo/main.js', "import { x } from '../other/x.js';\nexport const ok = true;\n"],
+    ['backtick dynamic import', 'mods/demo/main.js', 'export const load = () => import(`../other/x.js`);\n'],
+    ['nested mod helper file', 'mods/demo/sub/helper.mjs', 'import { x } from "../other/x.js";\n'],
   ];
-  for (const [label, source] of parentCases) {
-    await writeFile(join(app, "mods/demo/main.js"), source);
-    await assert.rejects(plan(), endsWithMain, `planAppDeploy must reject ${label}`);
-    await assert.rejects(checkStaticModTree(app), endsWithMain, `static scan must reject ${label}`);
+  for (const [label, relPath, source] of parentCases) {
+    await writeFile(join(app, "mods/demo/main.js"), "export const ok = true;\n");
+    await mkdir(dirname(join(app, relPath)), { recursive: true });
+    await writeFile(join(app, relPath), source);
+    const reject = endsWithPath(relPath);
+    await assert.rejects(plan(), reject, `planAppDeploy must reject ${label}`);
+    await assert.rejects(checkStaticModTree(app), reject, `static scan must reject ${label}`);
   }
 
   // keys.json mod-colon command rejected by both deploy plan and static scan.
+  await rm(join(app, "mods/demo/sub"), { recursive: true, force: true });
   await writeFile(join(app, "mods/demo/main.js"), "export const ok = true;\n");
   await mkdir(join(app, "mods/df-status"), { recursive: true });
   await writeFile(join(app, "mods/df-status/main.js"), "export const ok = true;\n");
