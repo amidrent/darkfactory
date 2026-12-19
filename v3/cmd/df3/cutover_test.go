@@ -3397,6 +3397,16 @@ func TestCutoverLegoToggleFleetEnabledRoles(t *testing.T) {
 				if err != nil || seat != opus {
 					t.Fatalf("Stage 3 flash-disabled seat = %+v err=%v, want Opus", seat, err)
 				}
+			case "single_boolean_enables_pro":
+				seat, err := specreview.SelectSeat(site.engine.Seats, site.engine.RoleProviders, q, []string{"openai"}, false)
+				if err != nil || seat != flash {
+					t.Fatalf("Stage 3 pro-enabled seat = %+v err=%v, want Flash", seat, err)
+				}
+			case "single_boolean_enables_devin":
+				seat, err := specreview.SelectSeat(site.engine.Seats, site.engine.RoleProviders, q, []string{"openai"}, false)
+				if err != nil || seat != devin {
+					t.Fatalf("Stage 3 devin-enabled seat = %+v err=%v, want Devin", seat, err)
+				}
 			default:
 				if _, err := specreview.SelectSeat(site.engine.Seats, site.engine.RoleProviders, q, []string{"openai"}, false); err != nil {
 					t.Fatalf("%s Stage 3 SelectSeat failed: %v", tc.name, err)
@@ -3480,6 +3490,101 @@ func TestCutoverLegoToggleFleetEnabledRoles(t *testing.T) {
 				seatByModel(cfg, "pi", "deepseek-v4-pro")["roles"] = []string{"worker", "pilot"}
 			},
 			wantSub: "invalid role",
+		},
+		{
+			name: "unknown_role_providers_key",
+			mutate: func(cfg map[string]any) {
+				cfg["role_providers"].(map[string]any)["workers"] = []string{"codex"}
+			},
+			wantSub: "unknown role_providers key",
+		},
+		{
+			name: "role_providers_null",
+			mutate: func(cfg map[string]any) {
+				cfg["role_providers"] = nil
+			},
+			wantSub: "role_providers must be a JSON object",
+		},
+		{
+			name: "role_providers_list",
+			mutate: func(cfg map[string]any) {
+				cfg["role_providers"] = []any{}
+			},
+			wantSub: "role_providers must be a JSON object",
+		},
+		{
+			name: "role_providers_false",
+			mutate: func(cfg map[string]any) {
+				cfg["role_providers"] = false
+			},
+			wantSub: "role_providers must be a JSON object",
+		},
+		{
+			name: "role_providers_zero",
+			mutate: func(cfg map[string]any) {
+				cfg["role_providers"] = 0
+			},
+			wantSub: "role_providers must be a JSON object",
+		},
+		{
+			name: "role_providers_empty_string",
+			mutate: func(cfg map[string]any) {
+				cfg["role_providers"] = ""
+			},
+			wantSub: "role_providers must be a JSON object",
+		},
+		{
+			name: "unknown_seat_key_enable",
+			mutate: func(cfg map[string]any) {
+				seatByModel(cfg, "pi", "deepseek-v4.1-flash")["enable"] = false
+			},
+			wantSub: "unknown seat key",
+		},
+		{
+			name: "unknown_seat_key_role_typo",
+			mutate: func(cfg map[string]any) {
+				seatByModel(cfg, "pi", "deepseek-v4.1-flash")["role"] = []string{"worker"}
+			},
+			wantSub: "unknown seat key",
+		},
+		{
+			name: "non_string_seat_provider",
+			mutate: func(cfg map[string]any) {
+				seatByModel(cfg, "pi", "deepseek-v4.1-flash")["provider"] = 7
+			},
+			wantSub: "invalid or retired seat",
+		},
+		{
+			name: "non_string_seat_family",
+			mutate: func(cfg map[string]any) {
+				seatByModel(cfg, "pi", "deepseek-v4.1-flash")["family"] = nil
+			},
+			wantSub: "invalid or retired seat",
+		},
+		{
+			name: "non_string_seat_model",
+			mutate: func(cfg map[string]any) {
+				seatByModel(cfg, "pi", "deepseek-v4.1-flash")["model"] = []any{"deepseek-v4.1-flash"}
+			},
+			wantSub: "invalid or retired seat",
+		},
+		{
+			name: "empty_string_seat_model",
+			mutate: func(cfg map[string]any) {
+				seatByModel(cfg, "pi", "deepseek-v4.1-flash")["model"] = ""
+			},
+			wantSub: "invalid or retired seat",
+		},
+		{
+			name: "duplicate_provider_model_seat",
+			mutate: func(cfg map[string]any) {
+				cfg["seats"] = append(cfg["seats"].([]any), map[string]any{
+					"provider": "agy",
+					"family":   "anthropic",
+					"model":    "claude-opus-5.5",
+				})
+			},
+			wantSub: "duplicate seat",
 		},
 	} {
 		t.Run("fail_closed_"+tc.name, func(t *testing.T) {

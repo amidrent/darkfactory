@@ -203,6 +203,7 @@ if slots < 1 or slot_mib < 256 or not machine:
 
 VALID_SEAT_ROLES = {"teamlead", "worker", "spec_critic", "critic", "spec_review", "arbiter"}
 SEAT_ROLE_ORDER = ["teamlead", "worker", "critic", "spec_critic", "spec_review", "arbiter"]
+SEAT_KEYS = {"provider", "family", "model", "enabled", "roles"}
 seats = cfg.get("seats") or []
 if not isinstance(seats, list) or not seats:
     sys.exit("FATAL: seats must be non-empty")
@@ -211,14 +212,30 @@ seat_providers = set()
 seat_families = set()
 seat_keys = set()
 seat_role_merges = []
+seen_seat_ids = set()
 for s in seats:
     if not isinstance(s, dict):
         sys.exit(f"FATAL: invalid seat entry: {s}")
-    prov = s.get("provider", "")
-    fam = s.get("family", "")
-    model = s.get("model", "")
-    if not prov or not fam or not model or RETIRED_RE.search(model):
+    for key in s:
+        if key not in SEAT_KEYS:
+            sys.exit(f"FATAL: unknown seat key {key!r} in seat entry: {s}")
+    prov = s.get("provider")
+    fam = s.get("family")
+    model = s.get("model")
+    if (
+        not isinstance(prov, str)
+        or not isinstance(fam, str)
+        or not isinstance(model, str)
+        or not prov
+        or not fam
+        or not model
+        or RETIRED_RE.search(model)
+    ):
         sys.exit(f"FATAL: invalid or retired seat: {s}")
+    seat_id = f"{prov}/{model}"
+    if seat_id in seen_seat_ids:
+        sys.exit(f"FATAL: duplicate seat {seat_id}")
+    seen_seat_ids.add(seat_id)
     if "enabled" in s:
         enabled = s["enabled"]
         if not isinstance(enabled, bool):
@@ -248,17 +265,23 @@ for s in seats:
     active_seats.append(s)
     seat_providers.add(prov)
     seat_families.add(fam)
-    seat_keys.add(f"{prov}/{model}")
+    seat_keys.add(seat_id)
     if roles:
-        seat_role_merges.append((f"{prov}/{model}", roles))
+        seat_role_merges.append((seat_id, roles))
 if not active_seats:
     sys.exit("FATAL: seats must contain at least one enabled seat")
 if len(seat_families) < 2:
     sys.exit("FATAL: fleet seats must provide at least 2 independent model families for blind cross-family L2")
 
-role_providers = cfg.get("role_providers") or {}
+if "role_providers" in cfg:
+    role_providers = cfg["role_providers"]
+else:
+    role_providers = {}
 if not isinstance(role_providers, dict):
     sys.exit("FATAL: role_providers must be a JSON object")
+for role in role_providers:
+    if not isinstance(role, str) or role not in VALID_SEAT_ROLES:
+        sys.exit(f"FATAL: unknown role_providers key {role!r}")
 for role, provs in role_providers.items():
     if not isinstance(provs, list) or not provs:
         sys.exit(f"FATAL: role_providers[{role}] must be a non-empty list")
