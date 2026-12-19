@@ -1,14 +1,14 @@
 {
-  "plan_id": "wave2-a2-skills-helium-herdr-v2",
+  "plan_id": "wave2-a2-skills-helium-herdr-v3",
   "project": "darkfactory",
   "profile": "feature",
-  "outcome": "Inject single-catalog review skills into dfc Stage 3 & Stage 5 prompts, mount verified RO catalog skills in ops/bin/pi-runner for both bwrap-ro and bwrap-rw, enforce programmatic MaxSpecReviewRounds=3 cap in dfc spec-review (D-142), adopt agy/gemini-helium & pi/gemini-helium in dfc + fleet-prod.json + pi-gemini-ultra-telemetry.mjs (D-145), fix ops/herdr for herdr-app 0.1.21 (self-contained df-status & new-menu with zero ../ imports, df-status.quote dot-notation, fail-closed deploy & test gates), and record D-146 in Wave 2 backlog.",
+  "outcome": "Inject verified canonical single-catalog review skills into dfc Stage 3 & Stage 5 prompts, mount verified release-only RO catalog skills in ops/bin/pi-runner for both bwrap-ro and bwrap-rw, enforce hard MaxSpecReviewRounds=3 cap with delta R2/R3 and ROUND_CAP owner handoff in dfc spec-review (D-142), adopt agy/gemini-helium & pi/gemini-helium in dfc + fleet-prod.json + pi-gemini-ultra-telemetry.mjs (D-145), fix ops/herdr for herdr-app 0.1.21 in two D-103-compliant tickets (self-contained df-status & new-menu with zero ../ imports, df-status.quote dot-notation, comment-aware fail-closed deploy & test gates), and record D-146 in Wave 2 backlog.",
   "spec_path": "docs/specs/wave2-a2-skills-helium-herdr-spec.md",
   "tickets": [
     {
       "id_ref": "W2A2-01",
-      "title": "W2A2-01: Stage 3/5 review skills, bwrap-ro catalog skill mounts in pi-runner & programmatic MaxSpecReviewRounds=3 cap (D-142)",
-      "dod": "Per docs/specs/wave2-a2-skills-helium-herdr-spec.md (W2A2-01, closing SR-W2A2-01, SR-W2A2-02, SR-W2A2-04): (1) In ops/bin/pi-runner, mount verified RO catalog skills (/tmp/sandbox-home/.agents/skills/{review,spec-review,code-quality} from $CATALOG_ROOT_REAL/current/library/ops/* requiring current to be a symlink resolving strictly inside $CATALOG_ROOT_REAL/releases/, plus verified host active routers) for BOTH bwrap-ro AND bwrap-rw; (2) In v3/internal/specreview/controller.go, export MaxSpecReviewRounds=3, reject openCount==0 && out.Status!=\"pass\" in ValidateFindings with SPEC_REVIEW_NO_OPEN_FINDINGS, enforce programmatic round cap in ResolveCaseRound/ResolveCaseRoundAt and Run atomic Tx (failing closed with SPEC_REVIEW_ROUND_CAP on Round 4+ except 1 post-decision sign-off Round 4 when every open R3 finding is 'User decision needed' with a verified active owner Decision; NEVER Round 5+), and update BuildReviewPrompt with mounted reviewer.md checklist, 5 categories, P2 non-blocking rule, R2 delta rule, and R3 convergence rule; (3) In v3/internal/specreview/sandbox.go, add ResolveCatalogReviewerDoc (requiring current symlink inside releases/), SandboxSpec.StagedReviewerDoc RO mount in BuildSandboxArgv for both pi-runner and controller bwrap, and canonical AGENT_CATALOG_ROOT + StagedReviewerDoc forwarding in HerdrExecutor.Execute; (4) In v3/internal/runtime/cli.go, reference BOTH ~/.agents/skills/... AND $AGENT_CATALOG_ROOT/current/library/ops/... Stage 5 review/behavior/tests-and-standards/code-quality skill checklists and P2 non-blocking rule in spec_critic, critic, and arbiter prompts; (5) Add unit & Linux bwrap tests in specreview_test.go, cli_test.go, and bwrap_linux_test.go; (6) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/specreview/... ./internal/runtime/... && go test -race -count=1 -tags=bwrap ./internal/runtime/... passes with 0 hygiene hits.",
+      "title": "W2A2-01: Verified Stage 3/5 review skills, release-only bwrap-ro skill mounts & hard MaxSpecReviewRounds=3 cap (D-142)",
+      "dod": "Per docs/specs/wave2-a2-skills-helium-herdr-spec.md (W2A2-01, closing W2A2-R1-01, W2A2-R1-03): (1) In ops/bin/pi-runner, resolve current ONLY when -L and strictly inside $CATALOG_ROOT_REAL/releases/, bind ONLY the verified release dir (never parent catalog root or non-symlink current dir), and mirror verified RO skills (/tmp/sandbox-home/.agents/skills/{review,spec-review,code-quality} + verified host active routers) for BOTH bwrap-ro AND bwrap-rw; (2) In v3/internal/specreview/controller.go, export MaxSpecReviewRounds=3, reject openCount==0 && out.Status!=\"pass\" in ValidateFindings (SPEC_REVIEW_NO_OPEN_FINDINGS), enforce hard cap <=3 in ResolveCaseRound/ResolveCaseRoundAt and Run atomic Tx (ALWAYS rejecting Round 4+ with SPEC_REVIEW_ROUND_CAP even with owner decisions), permit fresh CaseID after capped non-pass R3 ONLY when active verified owner Decision Ref==\"ROUND_CAP\" exists (preserving pass requirement for enqueue), and update BuildReviewPrompt with verified mounted checklist path, 5 categories, P2 non-blocking rule, delta-only scope on BOTH R2 and R3, and R3 convergence; (3) In v3/internal/specreview/sandbox.go, add ResolveCatalogReviewerDoc returning canonical release path (failing closed SPEC_REVIEW_SKILL_INVALID when configured catalog root has missing/non-symlink current or escaping file), mount StagedReviewerDoc RO in BuildSandboxArgv for pi-runner and controller bwrap, and forward canonical AGENT_CATALOG_ROOT + StagedReviewerDoc in HerdrExecutor.Execute; (4) In v3/internal/runtime/cli.go, add ResolveCatalogSkillFile and cite verified readable Stage 5 checklist paths (never unverified $AGENT_CATALOG_ROOT/current) + P2 non-blocking rule in spec_critic, critic, and arbiter prompts; (5) Add unit & Linux bwrap tests in specreview_test.go, cli_test.go, and bwrap_linux_test.go proving actual readability of mounted checklists, EROFS on write, and rejection of non-symlink current dirs; (6) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/specreview/... ./internal/runtime/... && go test -race -count=1 -tags=bwrap ./internal/runtime/... passes with 0 hygiene hits.",
       "allowed_paths": [
         "v3/internal/specreview/controller.go",
         "v3/internal/specreview/sandbox.go",
@@ -21,6 +21,7 @@
       "priority": 1,
       "stack": "go",
       "field": "bluefield",
+      "preferred_model": "codex/gpt-6.3-astra",
       "review_mode": "dual"
     },
     {
@@ -36,36 +37,60 @@
         "v3/cmd/df3/cutover_test.go",
         "v3/internal/engine/quota_test.go"
       ],
+      "deps": [
+        "W2A2-01"
+      ],
       "priority": 1,
       "stack": "go",
       "field": "bluefield",
+      "preferred_model": "codex/gpt-6.3-astra",
       "review_mode": "dual"
     },
     {
-      "id_ref": "W2A2-03",
-      "title": "W2A2-03: ops/herdr 0.1.21 self-contained mods (zero ../ imports), df-status.quote, mechanical gate & gemini-helium telemetry (D-145)",
-      "dod": "Per docs/specs/wave2-a2-skills-helium-herdr-spec.md (W2A2-03, closing SR-W2A2-03): (1) Make ops/herdr/app/mods/df-status/ and ops/herdr/app/mods/new-menu/ 100% self-contained by copying canonical helpers (df-status/{quote.js,df3-model.js,df3-view.js}, new-menu/roles.js) and replacing all ../ imports in df-status/main.js and new-menu/main.js with ./ imports; (2) Replace df-status:quote with df-status.quote in ops/herdr/app/keys.json and ops/herdr/app/mods/df-menu/main.js; (3) Add gemini-helium to PILOT_MODELS in ops/herdr/pi-gemini-ultra-telemetry.mjs and PI_ULTRA_MODELS in ops/herdr/app/mods/factory-map/main.js; (4) Enforce fail-closed checks in ops/herdr/deploy-herdr.mjs (rejecting ANY ../ ESM specifier matching /(?:\\b(?:from|import)\\s*|\\bimport\\s*\\(\\s*)[\"'`]\\.\\.\\// in mods/*/ including side-effect import \"../...\" and spaceless from\"../...\", and any <modDir>:<cmd> colon action in keys.json) and expand ops/herdr/herdr-df3-panel.test.mjs to scan ALL mods/*/, check byte-for-byte sync of self-contained copies, check keys.json mod commands, and verify deploy-herdr.mjs rejects all counterexamples; (5) Update instant-quote.test.mjs, quote-comment.test.mjs, herdr-ops.test.mjs, and herdr-map-v4.test.mjs; (6) Verify node --test ops/herdr/*.test.mjs passes 100% with 0 hygiene hits.",
+      "id_ref": "W2A2-03a",
+      "title": "W2A2-03a: ops/herdr 0.1.21 self-contained mods (df-status & new-menu, zero ../ imports) and df-status.quote dot-notation",
+      "dod": "Per docs/specs/wave2-a2-skills-helium-herdr-spec.md (W2A2-03a, closing W2A2-R1-02 split 1/2): (1) Copy canonical helpers verbatim into consuming mod dirs (ops/herdr/app/mods/df-status/{quote.js,df3-model.js,df3-view.js}, ops/herdr/app/mods/new-menu/roles.js) and replace all ../ imports in df-status/main.js and new-menu/main.js with ./ imports; (2) Replace df-status:quote with df-status.quote in ops/herdr/app/keys.json and ops/herdr/app/mods/df-menu/main.js; (3) Update instant-quote.test.mjs, quote-comment.test.mjs, herdr-ops.test.mjs, and herdr-map-v4.test.mjs for df-status.quote; (4) Verify node --test ops/herdr/*.test.mjs passes 100% with 0 hygiene hits.",
       "allowed_paths": [
         "ops/herdr/app/mods/df-status/main.js",
+        "ops/herdr/app/mods/new-menu/main.js",
+        "ops/herdr/app/mods/df-menu/main.js",
+        "ops/herdr/app/keys.json",
         "ops/herdr/app/mods/df-status/quote.js",
         "ops/herdr/app/mods/df-status/df3-model.js",
         "ops/herdr/app/mods/df-status/df3-view.js",
-        "ops/herdr/app/mods/new-menu/main.js",
         "ops/herdr/app/mods/new-menu/roles.js",
-        "ops/herdr/app/keys.json",
-        "ops/herdr/app/mods/df-menu/main.js",
-        "ops/herdr/pi-gemini-ultra-telemetry.mjs",
-        "ops/herdr/app/mods/factory-map/main.js",
-        "ops/herdr/deploy-herdr.mjs",
-        "ops/herdr/herdr-df3-panel.test.mjs",
-        "ops/herdr/herdr-ops.test.mjs",
         "ops/herdr/instant-quote.test.mjs",
         "ops/herdr/quote-comment.test.mjs",
+        "ops/herdr/herdr-ops.test.mjs",
         "ops/herdr/herdr-map-v4.test.mjs"
+      ],
+      "deps": [
+        "W2A2-02"
       ],
       "priority": 1,
       "stack": "node",
       "field": "brownfield",
+      "preferred_model": "codex/gpt-6.3-astra",
+      "review_mode": "dual"
+    },
+    {
+      "id_ref": "W2A2-03b",
+      "title": "W2A2-03b: Comment-aware ops/herdr 0.1.21 mechanical deploy/test gates and gemini-helium telemetry (D-145)",
+      "dod": "Per docs/specs/wave2-a2-skills-helium-herdr-spec.md (W2A2-03b, closing W2A2-R1-02 split 2/2 & W2A2-R1-04): (1) Add gemini-helium to PILOT_MODELS in ops/herdr/pi-gemini-ultra-telemetry.mjs and PI_ULTRA_MODELS in ops/herdr/app/mods/factory-map/main.js, updating herdr-ops.test.mjs; (2) In ops/herdr/deploy-herdr.mjs, add deterministic JS comment-stripping (preserving strings/templates) before checking parent relative ESM specifiers /(?:\\b(?:from|import)\\s*|\\bimport\\s*\\(\\s*)[\"'`]\\.\\.\\// in mods/*/ (throwing mod_parent_import:<name>, catching comment-separated import {x} from /* helper */ \"../other/x.js\";, side-effect import \"../...\", spaceless from\"../...\", and dynamic import(\"../...\")) and reject <modDir>:<cmd> colons in keys.json (throwing mod_colon_command:<action>); (3) Expand ops/herdr/herdr-df3-panel.test.mjs to scan ALL mods/*/ with the comment-aware check, assert byte-for-byte parity of df-status/{quote,df3-model,df3-view}.js and new-menu/roles.js, check keys.json mod commands, and add negative tests for every counterexample including comment-separated import in both deploy and static tests; (4) Verify node --test ops/herdr/*.test.mjs passes 100% with 0 hygiene hits.",
+      "allowed_paths": [
+        "ops/herdr/deploy-herdr.mjs",
+        "ops/herdr/pi-gemini-ultra-telemetry.mjs",
+        "ops/herdr/app/mods/factory-map/main.js",
+        "ops/herdr/herdr-df3-panel.test.mjs",
+        "ops/herdr/herdr-ops.test.mjs"
+      ],
+      "deps": [
+        "W2A2-03a"
+      ],
+      "priority": 1,
+      "stack": "node",
+      "field": "brownfield",
+      "preferred_model": "codex/gpt-6.3-astra",
       "review_mode": "dual"
     }
   ]
