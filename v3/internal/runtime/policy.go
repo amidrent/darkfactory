@@ -32,6 +32,8 @@ var pool = []Seat{
 	{"pi", "deepseek", "deepseek-v4.1-flash-free"},
 	{"pi", "deepseek", "deepseek-v4.1-flash"},
 	{"pi", "deepseek", "deepseek-v4-pro"},
+	{"agy", "google", "gemini-helium"},
+	{"pi", "google", "gemini-helium"},
 }
 
 // MatchesRoleEntry reports whether s matches a role_providers entry specified

@@ -272,17 +272,18 @@ func TestDarkfactoryFleetPiPersistentConfigAndHardenedGuard(t *testing.T) {
 	}
 	wantSeats := []runtime.Seat{
 		{Provider: "agy", Family: "anthropic", Model: "claude-opus-5.5"},
-		{Provider: "agy", Family: "google", Model: "gemini-4-neon"},
 		{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"},
+		{Provider: "agy", Family: "google", Model: "gemini-4-neon"},
 		{Provider: "pi", Family: "deepseek", Model: "deepseek-v4.1-flash"},
+		{Provider: "agy", Family: "google", Model: "gemini-helium"},
 	}
 	wantProviders := map[string][]string{
 		"teamlead":    {"agy/gemini-4-neon"},
-		"worker":      {"codex", "pi/deepseek-v4.1-flash"},
-		"critic":      {"agy/claude-opus-5.5", "pi/deepseek-v4.1-flash"},
-		"spec_critic": {"agy/claude-opus-5.5", "pi/deepseek-v4.1-flash"},
-		"spec_review": {"agy/claude-opus-5.5", "codex", "pi/deepseek-v4.1-flash"},
-		"arbiter":     {"agy/claude-opus-5.5", "codex"},
+		"worker":      {"codex", "pi/deepseek-v4.1-flash", "agy/gemini-helium"},
+		"critic":      {"agy/claude-opus-5.5", "pi/deepseek-v4.1-flash", "agy/gemini-helium"},
+		"spec_critic": {"agy/claude-opus-5.5", "pi/deepseek-v4.1-flash", "agy/gemini-helium"},
+		"spec_review": {"agy/claude-opus-5.5", "codex", "pi/deepseek-v4.1-flash", "agy/gemini-helium"},
+		"arbiter":     {"agy/claude-opus-5.5", "codex", "agy/gemini-4-neon"},
 	}
 	wantAgy := filepath.Join(fakeHome, ".local", "bin", "agy-persistent")
 	byID := map[string]enrollment{}

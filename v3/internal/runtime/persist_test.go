@@ -1494,6 +1494,40 @@ func TestSeatCatalogMatchesRoleEntryAndEligibility(t *testing.T) {
 	}
 }
 
+func TestGeminiHeliumSeatPolicyAndCLIMapping(t *testing.T) {
+	const model = "gemini-helium"
+	for _, provider := range []string{"agy", "pi"} {
+		helium := Seat{provider, "google", model}
+		hydrogen := Seat{provider, "google", "gemini-4-hydrogen"}
+		if !helium.Valid() || !helium.Interactive() {
+			t.Fatalf("expected interactive Helium seat: %+v", helium)
+		}
+		if !MatchesRoleEntry(helium, provider) || !MatchesRoleEntry(helium, provider+"/"+model) ||
+			MatchesRoleEntry(helium, provider+"/gemini-4-neon") || MatchesRoleEntry(helium, "google/"+model) {
+			t.Errorf("unexpected role matching for %+v", helium)
+		}
+		for _, role := range []string{"check", "worker", "critic", "spec_critic", "spec_review", "arbiter", "teamlead"} {
+			if !helium.Eligible(role) {
+				t.Errorf("%s/%s must be eligible for %s", provider, model, role)
+			}
+			if hydrogen.Eligible(role) != (role == "check") {
+				t.Errorf("%s/%s must remain check-only, role=%s", provider, hydrogen.Model, role)
+			}
+		}
+		if got := PiModelSpec(helium); got != "google/gemini-helium" {
+			t.Errorf("PiModelSpec(%+v) = %q, want google/gemini-helium", helium, got)
+		}
+	}
+	if got := AgyCLIModel(model); got != model {
+		t.Errorf("AgyCLIModel(%q) = %q, want unchanged model", model, got)
+	}
+	for _, effort := range []string{"low", "medium", "high", "xhigh", "persistent"} {
+		if got := AgyCLIEffort(model, effort); got != effort {
+			t.Errorf("AgyCLIEffort(%q, %q) = %q, want unchanged effort", model, effort, got)
+		}
+	}
+}
+
 func TestAgyOpusCLIMappingAndLaunch(t *testing.T) {
 	if got := AgyCLIModel("claude-opus-5.5"); got != "claude-opus-5-5" {
 		t.Fatalf("AgyCLIModel(claude-opus-5.5) = %q, want claude-opus-5-5", got)

@@ -391,14 +391,15 @@ func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 	if len(doc.Projects) != 10 || doc.Slots < 1 || doc.SlotMiB < 256 || doc.Stage3CutoverAt <= 0 {
 		t.Fatalf("unexpected fleet summary: projects=%d slots=%d mib=%d stage3_cutover_at=%d", len(doc.Projects), doc.Slots, doc.SlotMiB, doc.Stage3CutoverAt)
 	}
-	if len(doc.Seats) != 6 {
-		t.Fatalf("fleet-prod.json seats = %+v, want 6 declared seats (4 enabled + 2 parked)", doc.Seats)
+	if len(doc.Seats) != 7 {
+		t.Fatalf("fleet-prod.json seats = %+v, want 7 declared seats (5 enabled + 2 parked)", doc.Seats)
 	}
 	wantSeatEnabled := map[string]bool{
 		"agy/claude-opus-5.5":    true,
 		"agy/gemini-4-neon":      true,
 		"codex/gpt-6.3-astra":    true,
 		"pi/deepseek-v4.1-flash": true,
+		"agy/gemini-helium":      true,
 		"pi/deepseek-v4-pro":     false,
 		"devin/swe-2.1":          false,
 	}
@@ -408,7 +409,13 @@ func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 		id := s.Provider + "/" + s.Model
 		wantEnabled, ok := wantSeatEnabled[id]
 		if !ok {
-			t.Fatalf("fleet-prod.json unexpected declared seat: %+v", s)
+			t.Fatalf("fleet-prod.json unexpected or duplicate seat: %+v", s)
+		}
+		delete(wantSeatEnabled, id)
+		if id == "agy/gemini-helium" || id == "pi/deepseek-v4.1-flash" {
+			if s.Enabled == nil || !slices.Equal(s.Roles, []string{"worker", "spec_critic", "critic", "spec_review"}) {
+				t.Fatalf("expected explicit enabled flag and four seat-local roles for %s: %+v", id, s)
+			}
 		}
 		enabled := true
 		if s.Enabled != nil {
@@ -3136,7 +3143,7 @@ func TestProvisionCLIHomesCodexConfigAndOAuthRefresh(t *testing.T) {
 		}
 		rp := prodFleet["role_providers"].(map[string]any)
 		rp["spec_critic"] = []string{"agy/claude-opus-5.5", "codex"}
-		rp["spec_review"] = []string{"agy/gemini-4-neon"}
+		rp["spec_review"] = []string{"codex"}
 		modBytes, err := json.Marshal(prodFleet)
 		if err != nil {
 			t.Fatal(err)
@@ -3155,8 +3162,8 @@ func TestProvisionCLIHomesCodexConfigAndOAuthRefresh(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(string(rendered), `spec_critic: ["agy/claude-opus-5.5", "codex", "pi/deepseek-v4.1-flash"]`) ||
-			!strings.Contains(string(rendered), `spec_review: ["agy/gemini-4-neon", "pi/deepseek-v4.1-flash"]`) {
+		if !strings.Contains(string(rendered), `spec_critic: ["agy/claude-opus-5.5", "codex", "pi/deepseek-v4.1-flash", "agy/gemini-helium"]`) ||
+			!strings.Contains(string(rendered), `spec_review: ["codex", "pi/deepseek-v4.1-flash", "agy/gemini-helium"]`) {
 			t.Fatalf("generated YAML missing merged optional spec_critic/spec_review role_providers:\n%s", rendered)
 		}
 		var m manifest
@@ -3165,8 +3172,8 @@ func TestProvisionCLIHomesCodexConfigAndOAuthRefresh(t *testing.T) {
 		}
 		for _, c := range m.Projects {
 			p := c.policy()
-			if !reflect.DeepEqual(p.RoleProviders["spec_critic"], []string{"agy/claude-opus-5.5", "codex", "pi/deepseek-v4.1-flash"}) ||
-				!reflect.DeepEqual(p.RoleProviders["spec_review"], []string{"agy/gemini-4-neon", "pi/deepseek-v4.1-flash"}) {
+			if !reflect.DeepEqual(p.RoleProviders["spec_critic"], []string{"agy/claude-opus-5.5", "codex", "pi/deepseek-v4.1-flash", "agy/gemini-helium"}) ||
+				!reflect.DeepEqual(p.RoleProviders["spec_review"], []string{"codex", "pi/deepseek-v4.1-flash", "agy/gemini-helium"}) {
 				t.Fatalf("%s decoded optional spec role_providers = %+v", p.Project, p.RoleProviders)
 			}
 		}
@@ -3261,25 +3268,18 @@ func TestCutoverLegoToggleFleetEnabledRoles(t *testing.T) {
 	neon := runtime.Seat{Provider: "agy", Family: "google", Model: "gemini-4-neon"}
 	codexSeat := runtime.Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}
 	flash := runtime.Seat{Provider: "pi", Family: "deepseek", Model: "deepseek-v4.1-flash"}
+	helium := runtime.Seat{Provider: "agy", Family: "google", Model: "gemini-helium"}
 	pro := runtime.Seat{Provider: "pi", Family: "deepseek", Model: "deepseek-v4-pro"}
 	devin := runtime.Seat{Provider: "devin", Family: "devin", Model: "swe-2.1"}
 
-	defaultSeats := []runtime.Seat{opus, neon, codexSeat, flash}
-	defaultRoles := map[string][]string{
-		"teamlead":    {"agy/gemini-4-neon"},
-		"worker":      {"codex", "pi/deepseek-v4.1-flash"},
-		"critic":      {"agy/claude-opus-5.5", "pi/deepseek-v4.1-flash"},
-		"spec_critic": {"agy/claude-opus-5.5", "pi/deepseek-v4.1-flash"},
-		"spec_review": {"agy/claude-opus-5.5", "codex", "pi/deepseek-v4.1-flash"},
-		"arbiter":     {"agy/claude-opus-5.5", "codex"},
-	}
+	defaultSeats := []runtime.Seat{opus, codexSeat, neon, flash, helium}
 	baseRoles := map[string][]string{
 		"teamlead":    {"agy/gemini-4-neon"},
 		"worker":      {"codex"},
 		"critic":      {"agy/claude-opus-5.5"},
 		"spec_critic": {"agy/claude-opus-5.5"},
 		"spec_review": {"agy/claude-opus-5.5", "codex"},
-		"arbiter":     {"agy/claude-opus-5.5", "codex"},
+		"arbiter":     {"agy/claude-opus-5.5", "codex", "agy/gemini-4-neon"},
 	}
 	withSeatKey := func(base map[string][]string, roles []string, seatKey string) map[string][]string {
 		out := make(map[string][]string, len(base))
@@ -3291,42 +3291,59 @@ func TestCutoverLegoToggleFleetEnabledRoles(t *testing.T) {
 		}
 		return out
 	}
+	workerReviewRoles := []string{"worker", "spec_critic", "critic", "spec_review"}
+	flashRoles := withSeatKey(baseRoles, workerReviewRoles, "pi/deepseek-v4.1-flash")
+	defaultRoles := withSeatKey(flashRoles, workerReviewRoles, "agy/gemini-helium")
 
 	for _, tc := range []struct {
-		name      string
-		mutate    func(map[string]any)
-		wantSeats []runtime.Seat
-		wantRoles map[string][]string
+		name       string
+		mutate     func(map[string]any)
+		wantSeats  []runtime.Seat
+		wantRoles  map[string][]string
+		wantStage3 runtime.Seat
 	}{
 		{
-			name:      "default_enabled_flash_only",
-			mutate:    func(map[string]any) {},
-			wantSeats: defaultSeats,
-			wantRoles: defaultRoles,
+			name:       "default_enabled_flash_and_helium",
+			mutate:     func(map[string]any) {},
+			wantSeats:  defaultSeats,
+			wantRoles:  defaultRoles,
+			wantStage3: flash,
+		},
+		{
+			name: "single_boolean_disables_helium",
+			mutate: func(cfg map[string]any) {
+				seatByModel(cfg, "agy", "gemini-helium")["enabled"] = false
+			},
+			wantSeats:  []runtime.Seat{opus, codexSeat, neon, flash},
+			wantRoles:  flashRoles,
+			wantStage3: flash,
 		},
 		{
 			name: "single_boolean_disables_flash",
 			mutate: func(cfg map[string]any) {
 				seatByModel(cfg, "pi", "deepseek-v4.1-flash")["enabled"] = false
 			},
-			wantSeats: []runtime.Seat{opus, neon, codexSeat},
-			wantRoles: baseRoles,
+			wantSeats:  []runtime.Seat{opus, codexSeat, neon, helium},
+			wantRoles:  withSeatKey(baseRoles, workerReviewRoles, "agy/gemini-helium"),
+			wantStage3: helium,
 		},
 		{
 			name: "single_boolean_enables_pro",
 			mutate: func(cfg map[string]any) {
 				seatByModel(cfg, "pi", "deepseek-v4-pro")["enabled"] = true
 			},
-			wantSeats: []runtime.Seat{opus, neon, codexSeat, flash, pro},
-			wantRoles: withSeatKey(defaultRoles, []string{"worker", "critic", "spec_review"}, "pi/deepseek-v4-pro"),
+			wantSeats:  []runtime.Seat{opus, codexSeat, neon, flash, helium, pro},
+			wantRoles:  withSeatKey(defaultRoles, []string{"worker", "critic", "spec_review"}, "pi/deepseek-v4-pro"),
+			wantStage3: flash,
 		},
 		{
 			name: "single_boolean_enables_devin",
 			mutate: func(cfg map[string]any) {
 				seatByModel(cfg, "devin", "swe-2.1")["enabled"] = true
 			},
-			wantSeats: []runtime.Seat{opus, neon, codexSeat, flash, devin},
-			wantRoles: withSeatKey(defaultRoles, []string{"worker", "critic", "spec_review"}, "devin/swe-2.1"),
+			wantSeats:  []runtime.Seat{opus, codexSeat, neon, flash, helium, devin},
+			wantRoles:  withSeatKey(defaultRoles, []string{"worker", "critic", "spec_review"}, "devin/swe-2.1"),
+			wantStage3: devin,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -3375,42 +3392,9 @@ func TestCutoverLegoToggleFleetEnabledRoles(t *testing.T) {
 			for _, seat := range site.engine.Seats {
 				q[seat.Provider+"/"+seat.Model] = 85
 			}
-			switch tc.name {
-			case "default_enabled_flash_only":
-				for role, entries := range site.engine.RoleProviders {
-					if role == "teamlead" {
-						if !slices.Equal(entries, []string{"agy/gemini-4-neon"}) {
-							t.Fatalf("teamlead providers = %v, want Neon only", entries)
-						}
-						continue
-					}
-					if slices.Contains(entries, "agy/gemini-4-neon") || slices.Contains(entries, "agy") {
-						t.Fatalf("Neon leaked into %s role_providers: %v", role, entries)
-					}
-				}
-				seat, err := specreview.SelectSeat(site.engine.Seats, site.engine.RoleProviders, q, []string{"openai"}, false)
-				if err != nil || seat != flash {
-					t.Fatalf("Stage 3 default seat = %+v err=%v, want Flash", seat, err)
-				}
-			case "single_boolean_disables_flash":
-				seat, err := specreview.SelectSeat(site.engine.Seats, site.engine.RoleProviders, q, []string{"openai"}, false)
-				if err != nil || seat != opus {
-					t.Fatalf("Stage 3 flash-disabled seat = %+v err=%v, want Opus", seat, err)
-				}
-			case "single_boolean_enables_pro":
-				seat, err := specreview.SelectSeat(site.engine.Seats, site.engine.RoleProviders, q, []string{"openai"}, false)
-				if err != nil || seat != flash {
-					t.Fatalf("Stage 3 pro-enabled seat = %+v err=%v, want Flash", seat, err)
-				}
-			case "single_boolean_enables_devin":
-				seat, err := specreview.SelectSeat(site.engine.Seats, site.engine.RoleProviders, q, []string{"openai"}, false)
-				if err != nil || seat != devin {
-					t.Fatalf("Stage 3 devin-enabled seat = %+v err=%v, want Devin", seat, err)
-				}
-			default:
-				if _, err := specreview.SelectSeat(site.engine.Seats, site.engine.RoleProviders, q, []string{"openai"}, false); err != nil {
-					t.Fatalf("%s Stage 3 SelectSeat failed: %v", tc.name, err)
-				}
+			seat, err := specreview.SelectSeat(site.engine.Seats, site.engine.RoleProviders, q, []string{"openai"}, false)
+			if err != nil || seat != tc.wantStage3 {
+				t.Fatalf("Stage 3 seat = %+v err=%v, want %+v", seat, err, tc.wantStage3)
 			}
 		})
 	}
@@ -3434,6 +3418,14 @@ func TestCutoverLegoToggleFleetEnabledRoles(t *testing.T) {
 				cfg["role_providers"].(map[string]any)["worker"] = []string{"codex", "pi/deepseek-v4.1-flash"}
 			},
 			wantSub: "references unenrolled provider or seat pi/deepseek-v4.1-flash",
+		},
+		{
+			name: "dangling_disabled_helium_after_toggle",
+			mutate: func(cfg map[string]any) {
+				seatByModel(cfg, "agy", "gemini-helium")["enabled"] = false
+				cfg["role_providers"].(map[string]any)["critic"] = []string{"agy/gemini-helium"}
+			},
+			wantSub: "references unenrolled provider or seat agy/gemini-helium",
 		},
 		{
 			name: "dangling_disabled_devin_provider",

@@ -650,7 +650,7 @@ func TestD88RoutingExcludesOpenAIAndFailsClosed(t *testing.T) {
 func TestProductionFleetD19Routing(t *testing.T) {
 	// Explicit pre-D-144 three-seat topology retained to exercise Neon/Opus reserve
 	// rules. Default fleet-prod.json routing is tested through generate-fleet.sh in
-	// TestProductionFleetGeneratedDefaultD144Routing and TestGeneratedProductionFleetLegoToggles.
+	// TestProductionFleetGeneratedDefaultD145Routing and TestGeneratedProductionFleetLegoToggles.
 	wantSeats := []runtime.Seat{agyOpusSeat, agyNeonSeat, codexAstra}
 	wantRoles := map[string][]string{
 		"teamlead":    {key(agyNeonSeat)},
@@ -1038,19 +1038,21 @@ func mutateFleetSeatForTest(t *testing.T, cfg map[string]any, provider, model st
 	t.Fatalf("seat %s/%s not found in fleet config", provider, model)
 }
 
-func TestProductionFleetGeneratedDefaultD144Routing(t *testing.T) {
+var agyHeliumSeat = runtime.Seat{Provider: "agy", Family: "google", Model: "gemini-helium"}
+
+func TestProductionFleetGeneratedDefaultD145Routing(t *testing.T) {
 	seats, roles := generateFleetPolicyForTest(t, nil)
-	wantSeats := []runtime.Seat{agyOpusSeat, agyNeonSeat, codexAstra, piFlashSeat}
+	wantSeats := []runtime.Seat{agyOpusSeat, codexAstra, agyNeonSeat, piFlashSeat, agyHeliumSeat}
 	if !slices.Equal(seats, wantSeats) {
 		t.Fatalf("default generated seats = %+v, want %+v", seats, wantSeats)
 	}
 	wantRoles := map[string][]string{
 		"teamlead":    {"agy/gemini-4-neon"},
-		"worker":      {"codex", "pi/deepseek-v4.1-flash"},
-		"critic":      {"agy/claude-opus-5.5", "pi/deepseek-v4.1-flash"},
-		"spec_critic": {"agy/claude-opus-5.5", "pi/deepseek-v4.1-flash"},
-		"spec_review": {"agy/claude-opus-5.5", "codex", "pi/deepseek-v4.1-flash"},
-		"arbiter":     {"agy/claude-opus-5.5", "codex"},
+		"worker":      {"codex", key(piFlashSeat), key(agyHeliumSeat)},
+		"critic":      {key(agyOpusSeat), key(piFlashSeat), key(agyHeliumSeat)},
+		"spec_critic": {key(agyOpusSeat), key(piFlashSeat), key(agyHeliumSeat)},
+		"spec_review": {key(agyOpusSeat), "codex", key(piFlashSeat), key(agyHeliumSeat)},
+		"arbiter":     {key(agyOpusSeat), "codex", key(agyNeonSeat)},
 	}
 	if !maps.EqualFunc(roles, wantRoles, slices.Equal[[]string]) {
 		t.Fatalf("default generated roles = %v, want %v", roles, wantRoles)
@@ -1059,17 +1061,19 @@ func TestProductionFleetGeneratedDefaultD144Routing(t *testing.T) {
 	if pool := eng.pool("teamlead"); !slices.Equal(pool, []runtime.Seat{agyNeonSeat}) {
 		t.Fatalf("teamlead pool = %+v, want Neon only", pool)
 	}
-	for _, role := range []string{"worker", "critic", "spec_critic", "spec_review", "arbiter"} {
-		if slices.Contains(eng.pool(role), agyNeonSeat) {
-			t.Fatalf("Neon leaked into %s pool", role)
+	for _, role := range []string{"worker", "critic", "spec_critic", "spec_review"} {
+		pool := eng.pool(role)
+		if slices.Contains(pool, agyNeonSeat) || !slices.Contains(pool, agyHeliumSeat) {
+			t.Fatalf("%s primary pool must include Helium but not Neon: %+v", role, pool)
 		}
 	}
 
 	fullQ := map[string]int{
-		key(agyOpusSeat): 90,
-		key(agyNeonSeat): 90,
-		key(codexAstra):  80,
-		key(piFlashSeat): 90,
+		key(agyOpusSeat):   90,
+		key(agyNeonSeat):   90,
+		key(codexAstra):    80,
+		key(piFlashSeat):   90,
+		key(agyHeliumSeat): 85,
 	}
 	if seat, err := eng.routeWorkerForTask(book.Task{Profile: book.ProfileQuick}, fullQ, nil); err != nil || seat != piFlashSeat {
 		t.Fatalf("quick worker = %+v err=%v, want Flash", seat, err)
@@ -1077,6 +1081,17 @@ func TestProductionFleetGeneratedDefaultD144Routing(t *testing.T) {
 	feature := book.Task{Profile: book.ProfileFeature, RequireSpecReview: true, Stage3Required: true}
 	if seat, err := eng.routeWorkerForTask(feature, fullQ, nil); err != nil || seat != codexAstra {
 		t.Fatalf("funded feature worker = %+v err=%v, want Codex", seat, err)
+	}
+	// The engine filters seats in declaration order, not role_providers order.
+	arbiterQ := maps.Clone(fullQ)
+	for _, want := range []runtime.Seat{agyOpusSeat, codexAstra, agyNeonSeat} {
+		if seat, err := eng.routeReviewForTask("arbiter", feature, "", arbiterQ); err != nil || seat != want {
+			t.Fatalf("arbiter with quota %v = %+v err=%v, want %+v", arbiterQ, seat, err, want)
+		}
+		delete(arbiterQ, key(want))
+	}
+	if _, err := eng.routeReviewForTask("arbiter", feature, "", arbiterQ); err != errQuota {
+		t.Fatalf("only Flash and Helium funded: arbiter err=%v, want errQuota", err)
 	}
 	lowCodex := maps.Clone(fullQ)
 	lowCodex[key(codexAstra)] = 7
@@ -1094,29 +1109,63 @@ func TestProductionFleetGeneratedDefaultD144Routing(t *testing.T) {
 }
 
 func TestGeneratedProductionFleetLegoToggles(t *testing.T) {
+	t.Run("disable_and_enable_helium", func(t *testing.T) {
+		for _, enabled := range []bool{false, true} {
+			seats, roles := generateFleetPolicyForTest(t, func(cfg map[string]any) {
+				mutateFleetSeatForTest(t, cfg, "agy", "gemini-helium", func(s map[string]any) {
+					s["enabled"] = enabled
+				})
+			})
+			eng := &Engine{Policy: Policy{Seats: seats, RoleProviders: roles}}
+			for _, role := range []string{"worker", "critic", "spec_critic", "spec_review"} {
+				if slices.Contains(eng.pool(role), agyHeliumSeat) != enabled {
+					t.Fatalf("Helium enabled=%v: unexpected %s pool: %+v", enabled, role, eng.pool(role))
+				}
+			}
+			feature := book.Task{Profile: book.ProfileFeature, Preferred: key(agyHeliumSeat)}
+			q := map[string]int{key(agyHeliumSeat): 85, key(agyOpusSeat): 90}
+			worker, err := eng.routeWorkerForTask(feature, q, nil)
+			if !enabled {
+				if err != errQuota || worker != (runtime.Seat{}) {
+					t.Fatalf("disabled Helium worker = %+v err=%v, want errQuota", worker, err)
+				}
+				continue
+			}
+			if err != nil || worker != agyHeliumSeat {
+				t.Fatalf("enabled Helium worker = %+v err=%v", worker, err)
+			}
+			delete(q, key(agyOpusSeat))
+			for _, role := range []string{"critic", "spec_critic"} {
+				if seat, err := eng.routeReviewForTask(role, feature, "", q, codexAstra.Family); err != nil || seat != agyHeliumSeat {
+					t.Fatalf("%s = %+v err=%v, want Helium", role, seat, err)
+				}
+			}
+		}
+	})
+
 	t.Run("disable_flash_only_routes_codex_opus", func(t *testing.T) {
 		seats, roles := generateFleetPolicyForTest(t, func(cfg map[string]any) {
 			mutateFleetSeatForTest(t, cfg, "pi", "deepseek-v4.1-flash", func(s map[string]any) {
 				s["enabled"] = false
 			})
 		})
-		wantSeats := []runtime.Seat{agyOpusSeat, agyNeonSeat, codexAstra}
+		wantSeats := []runtime.Seat{agyOpusSeat, codexAstra, agyNeonSeat, agyHeliumSeat}
 		if !slices.Equal(seats, wantSeats) {
 			t.Fatalf("flash-disabled seats = %+v, want %+v", seats, wantSeats)
 		}
 		wantRoles := map[string][]string{
 			"teamlead":    {"agy/gemini-4-neon"},
-			"worker":      {"codex"},
-			"critic":      {"agy/claude-opus-5.5"},
-			"spec_critic": {"agy/claude-opus-5.5"},
-			"spec_review": {"agy/claude-opus-5.5", "codex"},
-			"arbiter":     {"agy/claude-opus-5.5", "codex"},
+			"worker":      {"codex", key(agyHeliumSeat)},
+			"critic":      {key(agyOpusSeat), key(agyHeliumSeat)},
+			"spec_critic": {key(agyOpusSeat), key(agyHeliumSeat)},
+			"spec_review": {key(agyOpusSeat), "codex", key(agyHeliumSeat)},
+			"arbiter":     {key(agyOpusSeat), "codex", key(agyNeonSeat)},
 		}
 		if !maps.EqualFunc(roles, wantRoles, slices.Equal[[]string]) {
 			t.Fatalf("flash-disabled roles = %v, want %v", roles, wantRoles)
 		}
 		eng := &Engine{Policy: Policy{Seats: seats, RoleProviders: roles}}
-		q := map[string]int{key(agyOpusSeat): 90, key(agyNeonSeat): 90, key(codexAstra): 80}
+		q := map[string]int{key(agyOpusSeat): 90, key(agyNeonSeat): 90, key(codexAstra): 80, key(agyHeliumSeat): 85}
 		feature := book.Task{Profile: book.ProfileFeature, RequireSpecReview: true, Stage3Required: true}
 		if seat, err := eng.routeWorkerForTask(feature, q, nil); err != nil || seat != codexAstra {
 			t.Fatalf("feature worker = %+v err=%v, want Codex", seat, err)
@@ -1135,7 +1184,7 @@ func TestGeneratedProductionFleetLegoToggles(t *testing.T) {
 				s["enabled"] = true
 			})
 		})
-		wantSeats := []runtime.Seat{agyOpusSeat, agyNeonSeat, codexAstra, piFlashSeat, piProSeat}
+		wantSeats := []runtime.Seat{agyOpusSeat, codexAstra, agyNeonSeat, piFlashSeat, agyHeliumSeat, piProSeat}
 		if !slices.Equal(seats, wantSeats) {
 			t.Fatalf("pro-enabled seats = %+v, want %+v", seats, wantSeats)
 		}
@@ -1167,7 +1216,7 @@ func TestGeneratedProductionFleetLegoToggles(t *testing.T) {
 				s["enabled"] = true
 			})
 		})
-		wantSeats := []runtime.Seat{agyOpusSeat, agyNeonSeat, codexAstra, piFlashSeat, devinSweSeat}
+		wantSeats := []runtime.Seat{agyOpusSeat, codexAstra, agyNeonSeat, piFlashSeat, agyHeliumSeat, devinSweSeat}
 		if !slices.Equal(seats, wantSeats) {
 			t.Fatalf("devin-enabled seats = %+v, want %+v", seats, wantSeats)
 		}
