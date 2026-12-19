@@ -324,6 +324,198 @@ print("SESSION_OK")
 	}
 }
 
+func TestPiRunnerCatalogMounts(t *testing.T) {
+	wrapper := piRunnerWrapperPath(t)
+	setupLaunchEnvHC(t)
+	for _, mode := range []string{"bwrap-ro", "bwrap-rw"} {
+		t.Run(mode, func(t *testing.T) {
+			home, root := t.TempDir(), t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("AGENT_CATALOG_ROOT", root)
+			wt, _, _, sha := setupRealWorktree(t, home)
+			release := makeStage5Catalog(t, root)
+			current := filepath.Join(root, "current")
+			ops := filepath.Join(release, "library/ops")
+			const specDoc = "spec-review/vendor/skills/engineering/spec-review/references/reviewer.md"
+			writeCatalogFile(t, filepath.Join(ops, specDoc), specDoc)
+			writeCatalogFile(t, filepath.Join(root, "private"), "not part of the release")
+			older := filepath.Join(root, "releases", strings.Repeat("b", 40))
+			writeCatalogFile(t, filepath.Join(older, "private"), "not part of the router")
+			links := filepath.Join(home, ".agents/skills")
+			if err := os.MkdirAll(links, 0700); err != nil {
+				t.Fatal(err)
+			}
+			for _, router := range []string{"catalog-router", "design-router", "sdlc-router"} {
+				target := filepath.Join(older, "active", router)
+				switch router {
+				case "catalog-router":
+					target = filepath.Join(release, "active", router)
+				case "design-router":
+					target = filepath.Join(root, "releases-decoy", router)
+				}
+				writeCatalogFile(t, filepath.Join(target, "SKILL.md"), router)
+				if err := os.Symlink(target, filepath.Join(links, router)); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Only Pi is replaced: the real runner, mounts and kernel errno are exercised.
+			fakePi := filepath.Join(t.TempDir(), "probe")
+			docs, err := json.Marshal(append(slices.Clone(stage5TestDocs), specDoc))
+			if err != nil {
+				t.Fatal(err)
+			}
+			probe := `#!/usr/bin/python3
+import errno, os, sys
+from pathlib import Path
+root = Path(os.environ["AGENT_CATALOG_ROOT"])
+release = Path(` + jsonString(release) + `)
+older = Path(` + jsonString(older) + `)
+skills = Path.home() / ".agents/skills"
+assert skills == Path("/tmp/sandbox-home/.agents/skills")
+assert root == release.parent.parent
+
+def hidden(path):
+    assert not path.is_symlink(), path
+    try:
+        path.read_bytes()
+    except FileNotFoundError:
+        return
+    raise AssertionError(f"unexpectedly readable: {path}")
+
+def check(path, target, body):
+    assert path.resolve(strict=True) == target, path
+    assert path.read_text() == body, path
+    try:
+        path.open("a").close()
+    except OSError as e:
+        assert e.errno == errno.EROFS, (path, e)
+    else:
+        raise AssertionError(f"writable: {path}")
+
+hidden(root / "private")
+hidden(older / "private")
+hidden(root / "releases-decoy/design-router/SKILL.md")
+assert not os.path.lexists(skills / "design-router")
+for router, parent in (("catalog-router", release), ("sdlc-router", older)):
+    if parent == release and sys.argv[-1] == "invalid-current":
+        assert not os.path.lexists(skills / router)
+        continue
+    assert (skills / router).is_symlink()
+    check(skills / router / "SKILL.md", parent / "active" / router / "SKILL.md", router)
+
+assert not os.path.lexists(root / "current")
+for rel in ` + string(docs) + `:
+    skill = skills / Path(rel).parts[0]
+    target = release / "library/ops" / rel
+    hidden(root / "current/library/ops" / rel)
+    if sys.argv[-1] == "invalid-current":
+        assert not os.path.lexists(skill), skill
+        hidden(skills / rel)
+        hidden(target)
+        hidden(root / "releases-other/library/ops" / rel)
+    elif sys.argv[-1] == "escaped-skill" and rel.startswith("spec-review/"):
+        assert not os.path.lexists(skill), skill
+    else:
+        assert skill.is_symlink(), skill
+        check(skills / rel, target, rel)
+print("CATALOG_OK")
+`
+			if err := os.WriteFile(fakePi, []byte(probe), 0700); err != nil {
+				t.Fatal(err)
+			}
+			cfg := Interactive{Home: home, PiRunnerBin: wrapper}
+			j := Job{Task: "T5", Seat: Seat{"pi", "openai", "gpt-6.3-astra"}, Tree: wt, SHA: sha, Role: "worker", Profile: book.ProfileQuick, Effort: "high"}
+			if mode == "bwrap-ro" {
+				j.Role, j.ReadOnly = "critic", true
+			}
+			l, err := newLaunch(j, cfg)
+			if err != nil || !hasArgSeq(l.Argv, "--sandbox", mode) {
+				t.Fatalf("newLaunch: %+v, %v", l, err)
+			}
+			env, err := launchEnv(t.Context(), cfg, j, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			params := (ticket{Job: j, Terminal: l}).command(env)
+			cmd := exec.CommandContext(t.Context(), l.Argv[0], l.Argv[1:]...)
+			cmd.Env = []string{"PI_BIN=" + fakePi}
+			for key, value := range params["env"].(map[string]string) {
+				cmd.Env = append(cmd.Env, key+"="+value)
+			}
+			if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "CATALOG_OK") {
+				t.Fatalf("verified launch: %v\n%s", err, out)
+			}
+
+			// A writable Stage 3 output bind must not overlay the release mount.
+			if mode == "bwrap-ro" {
+				overlap := exec.CommandContext(t.Context(), wrapper, "--sandbox", mode, "--cwd", wt, "--rw-bind-out", ops, "--", "probe")
+				overlap.Env = cmd.Env
+				if out, err := overlap.CombinedOutput(); err == nil || !strings.Contains(string(out), "must not overlap the read-only catalog") {
+					t.Fatalf("catalog overlay not rejected: %v\n%s", err, out)
+				}
+			}
+
+			// Probe invalid inputs directly: the controller would reject them before spawn.
+			run := func(kind string) {
+				t.Helper()
+				c := exec.CommandContext(t.Context(), wrapper, "--sandbox", mode, "--cwd", wt, "--", kind)
+				c.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "PI_BIN=" + fakePi, "DF_BASE_SHA=" + sha, "AGENT_CATALOG_ROOT=" + root}
+				if out, err := c.CombinedOutput(); err != nil || !strings.Contains(string(out), "CATALOG_OK") {
+					t.Fatalf("%s: %v\n%s", kind, err, out)
+				}
+			}
+			spec := filepath.Join(ops, "spec-review")
+			if err := os.Rename(spec, ops+"-other"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(ops+"-other", spec); err != nil {
+				t.Fatal(err)
+			}
+			run("escaped-skill")
+			if err := os.Remove(spec); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(ops+"-other", spec); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(current); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(release, current); err != nil {
+				t.Fatal(err)
+			}
+			for _, rel := range stage5TestDocs {
+				if data, err := os.ReadFile(filepath.Join(current, "library/ops", rel)); err != nil || string(data) != rel {
+					t.Fatalf("non-symlink current fixture %q: %v", rel, err)
+				}
+			}
+			run("invalid-current")
+			if err := os.Rename(current, filepath.Join(root, "releases-other")); err != nil {
+				t.Fatal(err)
+			}
+			run("invalid-current") // missing
+			if err := os.Symlink("releases-other", current); err != nil {
+				t.Fatal(err)
+			}
+			run("invalid-current") // escapes releases/
+			if mode == "bwrap-ro" {
+				if err := os.Remove(current); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(older, current); err != nil {
+					t.Fatal(err)
+				}
+				changed := exec.CommandContext(t.Context(), l.Argv[0], l.Argv[1:]...)
+				changed.Env = cmd.Env
+				if out, err := changed.CombinedOutput(); err == nil || !strings.Contains(string(out), "CATALOG_SKILL_INVALID") {
+					t.Fatalf("release switch after newLaunch was not rejected: %v\n%s", err, out)
+				}
+			}
+		})
+	}
+}
+
 func TestBwrapRoAgentDirStagingValidationAndExtras(t *testing.T) {
 	wrapper := piCodexWrapperPath(t)
 	rootDir := t.TempDir()

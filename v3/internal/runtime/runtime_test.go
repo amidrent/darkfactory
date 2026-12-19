@@ -1665,7 +1665,8 @@ esac
 	})
 }
 
-func TestLaunchEnvExportsBaseSHAAndAgentCatalogRoot(t *testing.T) {
+func setupLaunchEnvHC(t *testing.T) string {
+	t.Helper()
 	binDir := t.TempDir()
 	// Fake hc implementing JSON-RPC hello + machine.exec returning env var names + PATH.
 	fakeHC := filepath.Join(binDir, "hc")
@@ -1676,23 +1677,26 @@ for line in sys.stdin:
     if req["method"] == "hello":
         print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"ok": True}}), flush=True)
     elif req["method"] == "machine.exec":
-        out = base64.b64encode(b"SECRET_KEY\n/usr/bin:/bin\n").decode("ascii")
+        out = base64.b64encode(b"SECRET_KEY\nAGENT_CATALOG_ROOT\n/usr/bin:/bin\n").decode("ascii")
         print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"code": 0, "stdout": out, "truncated": False}}), flush=True)
 `
 	if err := os.WriteFile(fakeHC, []byte(hcScript), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	return binDir
+}
 
+func TestLaunchEnvExportsBaseSHAAndAgentCatalogRoot(t *testing.T) {
+	binDir := setupLaunchEnvHC(t)
+	t.Setenv("AGENT_CATALOG_ROOT", "")
 	hostHome, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", hostHome)
 	catalogDir := filepath.Join(hostHome, ".local", "share", "agent-catalog")
-	if err := os.MkdirAll(catalogDir, 0700); err != nil {
-		t.Fatal(err)
-	}
+	makeStage5Catalog(t, catalogDir)
 
 	cliHome := t.TempDir()
 	runnerDir := t.TempDir()
@@ -1703,7 +1707,7 @@ for line in sys.stdin:
 	}
 	j := Job{ID: "df3-envtest", Tree: t.TempDir(), SHA: strings.Repeat("a", 40), BaseBranch: "release/stable"}
 
-	// 1. Existing non-symlink host agent-catalog dir -> exported alongside DF_*/DF3_* env and PiRunnerBin PATH.
+	// The verified controller catalog is exported even though the seat has a different HOME.
 	env, err := launchEnv(t.Context(), cfg, j, "/tmp/test.sock")
 	if err != nil {
 		t.Fatalf("launchEnv failed: %v", err)
@@ -1730,20 +1734,77 @@ for line in sys.stdin:
 		t.Fatalf("unexpected inherited SECRET_KEY=%q", env["SECRET_KEY"])
 	}
 
-	// 2. Symlinked agent-catalog dir MUST NOT be exported.
-	if err := os.RemoveAll(catalogDir); err != nil {
+	// Even a symlink to the same valid catalog is not a trusted root.
+	if err := os.Rename(catalogDir, catalogDir+"-real"); err != nil {
 		t.Fatal(err)
 	}
-	realTarget := t.TempDir()
-	if err := os.Symlink(realTarget, catalogDir); err != nil {
+	if err := os.Symlink(catalogDir+"-real", catalogDir); err != nil {
 		t.Fatal(err)
 	}
-	envSym, err := launchEnv(t.Context(), cfg, j, "/tmp/test.sock")
-	if err != nil {
-		t.Fatalf("launchEnv(symlink) failed: %v", err)
+	if env, err := launchEnv(t.Context(), cfg, j, "/tmp/test.sock"); env != nil || !strings.HasPrefix(fault.Text(err, ""), "CATALOG_SKILL_INVALID · ") {
+		t.Fatalf("launchEnv accepted a symlinked catalog root: %v", err)
 	}
-	if got := envSym["AGENT_CATALOG_ROOT"]; got != "" {
-		t.Fatalf("symlinked agent-catalog must not be exported, got %q", got)
+}
+
+func TestStage5CatalogRootSelection(t *testing.T) {
+	setupLaunchEnvHC(t)
+	cfg := Interactive{Home: t.TempDir()}
+	j := Job{Task: "T5", Role: "spec_critic", Seat: pool[1], Tree: t.TempDir(), ReadOnly: true, Effort: "high"}
+	home, badHome := t.TempDir(), t.TempDir()
+	defaultRoot := filepath.Join(home, ".local/share/agent-catalog")
+	defaultRelease := makeStage5Catalog(t, defaultRoot)
+	badRoot := filepath.Join(badHome, ".local/share/agent-catalog")
+	if err := os.MkdirAll(filepath.Join(badRoot, "current"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	parent := t.TempDir()
+	override := filepath.Join(parent, "store")
+	release := makeStage5Catalog(t, override)
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(parent, alias); err != nil {
+		t.Fatal(err)
+	}
+	viaAlias := filepath.Join(alias, "store")
+	for _, tc := range []struct {
+		name, home, override, wantRoot, wantRelease string
+		invalid                                     bool
+	}{
+		{"override_beats_invalid_home", badHome, viaAlias, override, release, false},
+		{"override_beats_valid_home", home, viaAlias, override, release, false},
+		{"invalid_override_no_fallback", home, badRoot, "", "", true},
+		{"missing_override_no_fallback", home, filepath.Join(parent, "missing"), "", "", true},
+		{"invalid_default", badHome, "", "", "", true},
+		{"valid_default", home, "", defaultRoot, defaultRelease, false},
+		{"absent", t.TempDir(), "", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", tc.home)
+			t.Setenv("AGENT_CATALOG_ROOT", tc.override)
+			l, launchErr := newLaunch(j, cfg)
+			env, envErr := launchEnv(t.Context(), cfg, j, "/tmp/test.sock")
+			if tc.invalid {
+				if l != nil || env != nil || !strings.HasPrefix(fault.Text(launchErr, ""), "CATALOG_SKILL_INVALID · ") ||
+					!strings.HasPrefix(fault.Text(envErr, ""), "CATALOG_SKILL_INVALID · ") {
+					t.Fatalf("expected both launches to fail closed: newLaunch=%v, launchEnv=%v", launchErr, envErr)
+				}
+				return
+			}
+			if launchErr != nil || envErr != nil {
+				t.Fatalf("newLaunch=%v, launchEnv=%v", launchErr, envErr)
+			}
+			prompt := l.Argv[len(l.Argv)-1]
+			root, present := env["AGENT_CATALOG_ROOT"]
+			if root != tc.wantRoot || present != (tc.wantRoot != "") {
+				t.Fatalf("launchEnv root=%q present=%t, want %q", root, present, tc.wantRoot)
+			}
+			if !present {
+				if root, release, configured, err := ResolveVerifiedCatalog(); err != nil || configured || root != "" || release != "" || strings.Contains(prompt, "SKILL.md") {
+					t.Fatalf("absent catalog: (%q, %q, %t, %v), prompt=%s", root, release, configured, err, prompt)
+				}
+			} else if !strings.Contains(prompt, filepath.Join(tc.wantRelease, "library/ops/review/SKILL.md")) || strings.Contains(prompt, "/current/") {
+				t.Fatalf("prompt did not use the verified release of %s: %s", root, prompt)
+			}
+		})
 	}
 }
 

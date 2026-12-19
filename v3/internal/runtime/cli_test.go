@@ -38,6 +38,168 @@ func cliJob(t *testing.T, seat Seat, role string) (Gateway, Job) {
 	j := Job{Seat: seat, Pool: fourAgents(), Role: role, Task: "T11", Profile: book.ProfileQuick, Effort: "persistent", ID: "df3-" + strings.ToLower(rand.Text()), Tree: tree, SHA: sha, Main: sha, BaseBranch: "main", Branch: "df3/T11", ReadOnly: role != "worker", Scope: g.Scope, DataOnly: "Private intake text"}
 	return g, j
 }
+
+var stage5TestDocs = []string{
+	"review/SKILL.md",
+	"review/vendor/skills/engineering/review/references/behavior.md",
+	"review/vendor/skills/engineering/review/references/tests-and-standards.md",
+	"code-quality/SKILL.md",
+}
+
+func writeCatalogFile(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func makeStage5Catalog(t *testing.T, root string) string {
+	t.Helper()
+	target := filepath.Join("releases", strings.Repeat("a", 40))
+	release := filepath.Join(root, target)
+	for _, rel := range stage5TestDocs {
+		writeCatalogFile(t, filepath.Join(release, "library/ops", rel), rel)
+	}
+	if err := os.Symlink(target, filepath.Join(root, "current")); err != nil {
+		t.Fatal(err)
+	}
+	return release
+}
+
+func TestStage5ReviewPrompts(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("AGENT_CATALOG_ROOT", "")
+	root := t.TempDir()
+	release := makeStage5Catalog(t, root)
+	runner := filepath.Join(t.TempDir(), "pi-runner")
+	if err := os.WriteFile(runner, []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	j := Job{Task: "T5", Tree: t.TempDir(), ReadOnly: true, Effort: "high", Seat: pool[1]}
+	const rule = "P2 nits NEVER block APPROVE"
+	for _, role := range []string{"spec_critic", "critic", "arbiter"} {
+		j.Role = role
+		l, err := newLaunch(j, Interactive{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		prompt := l.Argv[len(l.Argv)-1]
+		if !strings.Contains(prompt, rule) || strings.Contains(prompt, ".md") || strings.Contains(prompt, "AGENT_CATALOG_ROOT") {
+			t.Fatalf("%s without catalog: %s", role, prompt)
+		}
+	}
+
+	t.Setenv("AGENT_CATALOG_ROOT", root)
+	pi := Seat{"pi", "openai", "gpt-6.3-astra"}
+	for _, tc := range []struct {
+		name     string
+		seat     Seat
+		cfg      Interactive
+		confined bool
+	}{
+		{"agy", pool[1], Interactive{}, false},
+		{"native_codex", pool[0], Interactive{}, false},
+		{"pi", pi, Interactive{PiRunnerBin: runner}, true},
+		{"codex_via_pi", pool[0], Interactive{CodexBackend: CodexBackendPi, PiRunnerBin: runner}, true},
+		{"external_read_only", pi, Interactive{Machine: "remote", ExternalSandbox: true, PiRunnerBin: runner}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := j
+			job.Seat = tc.seat
+			if tc.cfg.ExternalSandbox {
+				job.Profile = book.ProfileHardened
+			}
+			base := filepath.Join(release, "library/ops")
+			if tc.confined {
+				base = "~/.agents/skills"
+			}
+			for _, role := range []string{"spec_critic", "critic", "arbiter"} {
+				job.Role = role
+				l, err := newLaunch(job, tc.cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				prompt := l.Argv[len(l.Argv)-1]
+				if hasArgSeq(l.Argv, "--sandbox", "bwrap-ro") != tc.confined || !strings.Contains(prompt, rule) ||
+					strings.Contains(prompt, "AGENT_CATALOG_ROOT") || strings.Contains(prompt, "/current/") || (tc.confined && strings.Contains(prompt, root)) {
+					t.Fatalf("%s: unexpected review launch: %v", role, l.Argv)
+				}
+				for i, rel := range stage5TestDocs {
+					path := filepath.Join(base, rel)
+					want := (role == "spec_critic") == (i < 2)
+					if strings.Contains(prompt, path) != want {
+						t.Fatalf("%s: expected %q present=%v in %s", role, path, want, prompt)
+					}
+					if want && !tc.confined {
+						if data, err := os.ReadFile(path); err != nil || string(data) != rel {
+							t.Fatalf("%s: read %s: %q, %v", role, path, data, err)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestResolveVerifiedCatalogRejectsInvalid(t *testing.T) {
+	invalid := []string{"missing_current", "directory_current", "releases_itself", "escape_current", "escape_skill", "escape_file", "directory_file"}
+	for _, kind := range append(invalid, stage5TestDocs...) {
+		t.Run(kind, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("AGENT_CATALOG_ROOT", root)
+			release := makeStage5Catalog(t, root)
+			current := filepath.Join(root, "current")
+			ops := filepath.Join(release, "library/ops")
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch kind {
+			case "missing_current":
+				must(os.Remove(current))
+			case "directory_current":
+				must(os.Remove(current))
+				must(os.Rename(release, current))
+			case "releases_itself":
+				must(os.Remove(current))
+				must(os.Rename(filepath.Join(release, "library"), filepath.Join(root, "releases/library")))
+				must(os.Symlink("releases", current))
+			case "escape_current":
+				must(os.Remove(current))
+				must(os.Rename(release, filepath.Join(root, "releases-other")))
+				must(os.Symlink("releases-other", current))
+			case "escape_skill":
+				// The file resolves back into ops, but its parent cannot be mirrored.
+				skill := filepath.Join(ops, "code-quality")
+				must(os.Rename(skill, ops+"-other"))
+				must(os.Symlink(ops+"-other", skill))
+				doc := filepath.Join(skill, "SKILL.md")
+				must(os.Rename(doc, filepath.Join(ops, "quality.md")))
+				must(os.Symlink(filepath.Join(ops, "quality.md"), doc))
+			case "escape_file":
+				doc := filepath.Join(ops, stage5TestDocs[1])
+				must(os.Rename(doc, ops+"-other"))
+				must(os.Symlink(ops+"-other", doc))
+			case "directory_file":
+				doc := filepath.Join(ops, stage5TestDocs[2])
+				must(os.Remove(doc))
+				must(os.Mkdir(doc, 0700))
+			default:
+				must(os.Remove(filepath.Join(ops, kind)))
+			}
+			gotRoot, gotRelease, configured, err := ResolveVerifiedCatalog()
+			if !configured || gotRoot != "" || gotRelease != "" || err == nil || !strings.HasPrefix(err.Error(), "CATALOG_SKILL_INVALID · ") {
+				t.Fatalf("invalid catalog returned (%q, %q, %t, %v)", gotRoot, gotRelease, configured, err)
+			}
+		})
+	}
+}
+
 func TestDirectPTY(t *testing.T) {
 	fakeBinDir := t.TempDir()
 	fakePiRunner := filepath.Join(fakeBinDir, "pi-runner")

@@ -3,11 +3,14 @@ package runtime
 import (
 	"crypto/sha256"
 	"df3/internal/book"
+	"df3/internal/fault"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
+	"syscall"
 	"time"
 )
 
@@ -52,6 +55,77 @@ func inside(dir, path string) bool {
 	return err == nil && filepath.IsLocal(rel)
 }
 
+const (
+	reviewGuide     = "review/SKILL.md"
+	reviewRefs      = "review/vendor/skills/engineering/review/references/"
+	reviewBehavior  = reviewRefs + "behavior.md"
+	reviewStandards = reviewRefs + "tests-and-standards.md"
+	qualityGuide    = "code-quality/SKILL.md"
+)
+
+// ResolveVerifiedCatalog selects the controller's catalog, never the CLI seat's
+// HOME. An explicit override is authoritative even when it is broken.
+func ResolveVerifiedCatalog() (canonicalRoot, canonicalRelease string, configured bool, err error) {
+	root := os.Getenv("AGENT_CATALOG_ROOT")
+	if root == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return "", "", false, nil
+		}
+		root = filepath.Join(home, ".local", "share", "agent-catalog")
+		if _, err := os.Lstat(root); err != nil {
+			return "", "", false, nil
+		}
+	}
+	invalid := fault.New("CATALOG_SKILL_INVALID", "Expected a real catalog root, a current symlink into releases/ and readable Stage 5 checklists under library/ops/")
+	if !filepath.IsAbs(root) || strings.Contains(root+"/", "/../") || strings.ContainsAny(root, "\r\n") {
+		return "", "", true, invalid
+	}
+	root = filepath.Clean(root)
+	if st, err := os.Lstat(root); err != nil || !st.IsDir() {
+		return "", "", true, invalid
+	}
+	canonicalRoot, err = filepath.EvalSymlinks(root)
+	if err != nil || canonicalRoot == "/" {
+		return "", "", true, invalid
+	}
+	current := filepath.Join(canonicalRoot, "current")
+	if st, err := os.Lstat(current); err != nil || st.Mode()&os.ModeSymlink == 0 {
+		return "", "", true, invalid
+	}
+	canonicalRelease, err = filepath.EvalSymlinks(current)
+	releases := filepath.Join(canonicalRoot, "releases")
+	if err != nil || canonicalRelease == releases || !inside(releases, canonicalRelease) || strings.ContainsAny(canonicalRelease, "\r\n") {
+		return "", "", true, invalid
+	}
+	if st, err := os.Lstat(canonicalRelease); err != nil || !st.IsDir() {
+		return "", "", true, invalid
+	}
+	ops := filepath.Join(canonicalRelease, "library", "ops")
+	// pi-runner mirrors the skill directories, not just the leaf files. A
+	// directory outside ops cannot be mirrored even if its files link back in.
+	for _, skill := range []string{filepath.Dir(reviewGuide), filepath.Dir(qualityGuide)} {
+		dir, err := filepath.EvalSymlinks(filepath.Join(ops, skill))
+		if err != nil || dir == ops || !inside(ops, dir) {
+			return "", "", true, invalid
+		}
+	}
+	for _, rel := range []string{reviewGuide, reviewBehavior, reviewStandards, qualityGuide} {
+		doc, err := filepath.EvalSymlinks(filepath.Join(ops, rel))
+		if err != nil || doc == ops || !inside(ops, doc) {
+			return "", "", true, invalid
+		}
+		if st, err := os.Lstat(doc); err != nil || !st.Mode().IsRegular() {
+			return "", "", true, invalid
+		}
+		f, err := os.OpenFile(doc, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		if err != nil || f.Close() != nil {
+			return "", "", true, invalid
+		}
+	}
+	return canonicalRoot, canonicalRelease, true, nil
+}
+
 // PiModelSpec formats a Seat as the `<provider>/<model>` spec expected by the
 // `pi` CLI and `pi-runner` wrapper.
 func PiModelSpec(s Seat) string {
@@ -93,6 +167,7 @@ type launch struct {
 	Argv                          []string
 	ConfinedGit                   bool `json:",omitempty"`
 	Created                       int64
+	catalogRelease                string // launch-time pin for confined Stage 5 reviewers
 }
 
 func (l launch) target(name string) string {
@@ -271,8 +346,31 @@ func newLaunch(j Job, cfg Interactive) (*launch, error) {
 			argv = buildAgyInteractiveArgv(j, effort, prompt)
 		}
 	}
+	// All review routes put the prompt last. Use the actual sandbox flag, not
+	// the provider: both Codex and Pi can launch with or without bubblewrap.
+	var catalogRelease string
+	if j.Role == "spec_critic" || j.Role == "critic" || j.Role == "arbiter" {
+		_, release, configured, err := ResolveVerifiedCatalog()
+		if err != nil {
+			return nil, err
+		}
+		prompt += " P2 nits NEVER block APPROVE."
+		if configured {
+			base := filepath.Join(release, "library", "ops")
+			if i := slices.Index(argv, "--sandbox"); i >= 0 && argv[i+1] == "bwrap-ro" {
+				base = "~/.agents/skills"
+				catalogRelease = release
+			}
+			first, second := reviewStandards, qualityGuide
+			if j.Role == "spec_critic" {
+				first, second = reviewGuide, reviewBehavior
+			}
+			prompt += " Before issuing a verdict, read both checklists in full:\n" + filepath.Join(base, first) + "\n" + filepath.Join(base, second)
+		}
+		argv[len(argv)-1] = prompt
+	}
 	return &launch{
-		Machine: cfg.Machine, Root: cfg.Root, Dir: j.Tree,
+		Machine: cfg.Machine, Root: cfg.Root, Dir: j.Tree, catalogRelease: catalogRelease,
 		Tab: j.Task + " · " + agent + " · " + role, Mode: launchMode, Argv: argv,
 		ConfinedGit: !j.ReadOnly && !cfg.ExternalSandbox && (launchMode == CodexModePiPersistent ||
 			(j.Seat.Provider == "pi" && launchMode == CodexModePiRunner)),

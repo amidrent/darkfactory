@@ -658,6 +658,10 @@ validate_rw_bind_out() {
     echo "${PROG_NAME}: --rw-bind-out must not overlap or contain --cwd '${CWD_REAL}': '${out_real}'" >&2
     exit 2
   fi
+  if paths_overlap "${out_real}" "${CATALOG_ROOT_REAL}"; then
+    echo "${PROG_NAME}: --rw-bind-out must not overlap the read-only catalog" >&2
+    exit 2
+  fi
   local _sys_forbid
   for _sys_forbid in /etc /usr /bin /lib /lib64 /sbin /proc /sys /dev /boot /root \
     /tmp/sandbox-home /tmp/pi-agent /tmp/pi-agent-ro /tmp/go-cache /tmp/go-modcache /tmp/go-tmp /tmp/df-git-objects /tmp/df3-git-objects; do
@@ -1847,20 +1851,46 @@ if [ "${SANDBOX_MODE}" = "bwrap-rw" ]; then
   fi
 fi
 
-# Mount verified AGENT_CATALOG_ROOT RO and mirror verified active router links into /tmp/sandbox-home/.agents/skills.
-if [ -n "${CATALOG_ROOT_REAL}" ]; then
-  add_ro_bind "${CATALOG_ROOT_REAL}" "${CATALOG_ROOT_REAL}"
-  if [ "${SANDBOX_MODE}" = "bwrap-rw" ] && [ -n "${HOME:-}" ] && [ -d "${HOME}/.agents/skills" ]; then
-    for _router in catalog-router design-router sdlc-router; do
-      _rpath="${HOME}/.agents/skills/${_router}"
-      if [ -L "${_rpath}" ] && [ -d "${_rpath}" ]; then
-        _rreal="$(realpath -e -- "${_rpath}" 2>/dev/null || true)"
-        if [[ -n "${_rreal}" && "${_rreal}" == "${CATALOG_ROOT_REAL}/releases/"* ]]; then
-          add_symlink "${_rreal}" "/tmp/sandbox-home/.agents/skills/${_router}"
-        fi
-      fi
-    done
+# Check identity too: command substitution strips trailing newlines from realpath.
+catalog_dir_inside() {
+  local source="$1" real="$2" parent="$3"
+  [[ "${real}" == "${parent}/"* && -d "${real}" && "${source}" -ef "${real}" ]]
+}
+
+# Both sandboxes see only the resolved release, never the catalog store or current.
+CATALOG_RELEASE_REAL=""
+if [ -n "${CATALOG_ROOT_REAL}" ] && [ -L "${CATALOG_ROOT_REAL}/current" ]; then
+  if ! CATALOG_RELEASE_REAL="$(realpath -e -- "${CATALOG_ROOT_REAL}/current" 2>/dev/null)" ||
+     ! catalog_dir_inside "${CATALOG_ROOT_REAL}/current" "${CATALOG_RELEASE_REAL}" "${CATALOG_ROOT_REAL}/releases"; then
+    CATALOG_RELEASE_REAL=""
   fi
+fi
+if [ -n "${DF_CATALOG_RELEASE:-}" ] && [ "${DF_CATALOG_RELEASE}" != "${CATALOG_RELEASE_REAL}" ]; then
+  echo "${PROG_NAME}: CATALOG_SKILL_INVALID: verified catalog release changed before launch" >&2
+  exit 2
+fi
+if [ -n "${CATALOG_RELEASE_REAL}" ]; then
+  add_ro_bind "${CATALOG_RELEASE_REAL}" "${CATALOG_RELEASE_REAL}"
+  _ops="${CATALOG_RELEASE_REAL}/library/ops"
+  for _skill in review spec-review code-quality; do
+    _skill_real="$(realpath -e -- "${_ops}/${_skill}" 2>/dev/null)" || continue
+    if catalog_dir_inside "${_ops}/${_skill}" "${_skill_real}" "${_ops}"; then
+      add_symlink "${_skill_real}" "/tmp/sandbox-home/.agents/skills/${_skill}"
+    fi
+  done
+fi
+
+# Active routers can be pinned independently of current. Expose just their directories.
+if [ -n "${CATALOG_ROOT_REAL}" ] && [ -n "${HOME:-}" ] && [ -d "${HOME}/.agents/skills" ]; then
+  for _router in catalog-router design-router sdlc-router; do
+    _rpath="${HOME}/.agents/skills/${_router}"
+    [ -L "${_rpath}" ] || continue
+    _rreal="$(realpath -e -- "${_rpath}" 2>/dev/null)" || continue
+    if catalog_dir_inside "${_rpath}" "${_rreal}" "${CATALOG_ROOT_REAL}/releases"; then
+      add_ro_bind "${_rreal}" "${_rreal}"
+      add_symlink "${_rreal}" "/tmp/sandbox-home/.agents/skills/${_router}"
+    fi
+  done
 fi
 
 # Mount realpath binaries outside /usr RO (resolved from PI_BIN / PATH, never $HOME-relative).

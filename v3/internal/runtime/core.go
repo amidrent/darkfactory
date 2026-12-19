@@ -131,11 +131,14 @@ func launchEnv(ctx context.Context, cfg Interactive, j Job, socket string) (map[
 	env["DF3_RUN_RECEIPT"] = socket
 	env["DF3_BASE_SHA"] = j.SHA
 	env["DF3_BASE_BRANCH"] = j.BaseBranch
-	if hostHome, err := os.UserHomeDir(); err == nil && hostHome != "" && filepath.IsAbs(hostHome) {
-		catalogRoot := filepath.Join(hostHome, ".local", "share", "agent-catalog")
-		if st, err := os.Lstat(catalogRoot); err == nil && st.Mode()&os.ModeSymlink == 0 && st.IsDir() {
-			env["AGENT_CATALOG_ROOT"] = catalogRoot
-		}
+	catalogRoot, _, configured, err := ResolveVerifiedCatalog()
+	if err != nil {
+		return nil, err
+	}
+	if configured {
+		env["AGENT_CATALOG_ROOT"] = catalogRoot
+	} else {
+		delete(env, "AGENT_CATALOG_ROOT")
 	}
 	env["GIT_ASKPASS"] = ""
 	env["GIT_CONFIG_NOSYSTEM"] = "1"
@@ -156,6 +159,10 @@ func launchEnv(ctx context.Context, cfg Interactive, j Job, socket string) (map[
 
 func (t ticket) command(env map[string]string) map[string]any {
 	l := t.Terminal
+	if l.catalogRelease != "" {
+		// Reject a current switch between prompt construction and the RO bind.
+		env["DF_CATALOG_RELEASE"] = l.catalogRelease
+	}
 	params := map[string]any{"cwd": l.Dir, "argv": l.Argv, "env": env, "name": t.Job.ID, "no_parent": true, "no_notify": true, "labels": t.labels(), "keep": true}
 	if l.Machine != "" {
 		params["on"] = l.Machine
