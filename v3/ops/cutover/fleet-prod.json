@@ -36,6 +36,27 @@
       "provider": "codex",
       "family": "openai",
       "model": "gpt-6.3-astra"
+    },
+    {
+      "provider": "pi",
+      "family": "deepseek",
+      "model": "deepseek-v4.1-flash",
+      "enabled": true,
+      "roles": ["worker", "spec_critic", "critic", "spec_review"]
+    },
+    {
+      "provider": "pi",
+      "family": "deepseek",
+      "model": "deepseek-v4-pro",
+      "enabled": false,
+      "roles": ["worker", "critic", "spec_review"]
+    },
+    {
+      "provider": "devin",
+      "family": "devin",
+      "model": "swe-2.1",
+      "enabled": false,
+      "roles": ["worker", "critic", "spec_review"]
     }
   ],
   "role_providers": {
@@ -44,6 +65,9 @@
     ],
     "worker": [
       "codex"
+    ],
+    "spec_critic": [
+      "agy/claude-opus-5.5"
     ],
     "critic": [
       "agy/claude-opus-5.5"

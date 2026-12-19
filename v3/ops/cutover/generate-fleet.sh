@@ -201,31 +201,83 @@ machine = str(cfg.get("machine", "")).strip()
 if slots < 1 or slot_mib < 256 or not machine:
     sys.exit("FATAL: invalid global slots, memory_per_slot_mib, or machine")
 
+VALID_SEAT_ROLES = {"teamlead", "worker", "spec_critic", "critic", "spec_review", "arbiter"}
+SEAT_ROLE_ORDER = ["teamlead", "worker", "critic", "spec_critic", "spec_review", "arbiter"]
 seats = cfg.get("seats") or []
-if not seats:
+if not isinstance(seats, list) or not seats:
     sys.exit("FATAL: seats must be non-empty")
+active_seats = []
 seat_providers = set()
 seat_families = set()
 seat_keys = set()
+seat_role_merges = []
 for s in seats:
+    if not isinstance(s, dict):
+        sys.exit(f"FATAL: invalid seat entry: {s}")
     prov = s.get("provider", "")
     fam = s.get("family", "")
     model = s.get("model", "")
     if not prov or not fam or not model or RETIRED_RE.search(model):
         sys.exit(f"FATAL: invalid or retired seat: {s}")
+    if "enabled" in s:
+        enabled = s["enabled"]
+        if not isinstance(enabled, bool):
+            sys.exit(
+                f"FATAL: seat {prov}/{model} field 'enabled' must be JSON boolean, "
+                f"got {type(enabled).__name__} ({enabled!r})"
+            )
+    else:
+        enabled = True
+    roles = []
+    if "roles" in s:
+        raw_roles = s["roles"]
+        if not isinstance(raw_roles, list):
+            sys.exit(
+                f"FATAL: seat {prov}/{model} field 'roles' must be JSON list, "
+                f"got {type(raw_roles).__name__} ({raw_roles!r})"
+            )
+        seen_roles = set()
+        for role in raw_roles:
+            if not isinstance(role, str) or role not in VALID_SEAT_ROLES:
+                sys.exit(f"FATAL: seat {prov}/{model} has invalid role {role!r}")
+            if role not in seen_roles:
+                seen_roles.add(role)
+                roles.append(role)
+    if not enabled:
+        continue
+    active_seats.append(s)
     seat_providers.add(prov)
     seat_families.add(fam)
     seat_keys.add(f"{prov}/{model}")
+    if roles:
+        seat_role_merges.append((f"{prov}/{model}", roles))
+if not active_seats:
+    sys.exit("FATAL: seats must contain at least one enabled seat")
 if len(seat_families) < 2:
     sys.exit("FATAL: fleet seats must provide at least 2 independent model families for blind cross-family L2")
 
 role_providers = cfg.get("role_providers") or {}
+if not isinstance(role_providers, dict):
+    sys.exit("FATAL: role_providers must be a JSON object")
 for role, provs in role_providers.items():
     if not isinstance(provs, list) or not provs:
         sys.exit(f"FATAL: role_providers[{role}] must be a non-empty list")
     for p in provs:
         if not isinstance(p, str) or (p not in seat_providers and p not in seat_keys):
             sys.exit(f"FATAL: role_providers[{role}] references unenrolled provider or seat {p}")
+
+effective_role_providers = {}
+for role, provs in role_providers.items():
+    merged = []
+    for p in provs:
+        if p not in merged:
+            merged.append(p)
+    effective_role_providers[role] = merged
+for seat_key, roles in seat_role_merges:
+    for role in roles:
+        merged = effective_role_providers.setdefault(role, [])
+        if seat_key not in merged:
+            merged.append(seat_key)
 
 projects = cfg.get("projects") or []
 seen_ids = set()
@@ -831,14 +883,14 @@ if output_path and not validate_only:
             proj_lines.append(f"    image: {yq(sandbox_image)}")
         proj_lines.append("    seats:")
         lines.extend(proj_lines)
-        for s in seats:
+        for s in active_seats:
             lines.append(
                 f"      - {{provider: {yq(s['provider'])}, family: {yq(s['family'])}, model: {yq(s['model'])}}}"
             )
         lines.append("    role_providers:")
-        for role in ["teamlead", "worker", "critic", "spec_critic", "spec_review", "arbiter"]:
-            if role in role_providers:
-                items = ", ".join(yq(x) for x in role_providers[role])
+        for role in SEAT_ROLE_ORDER:
+            if role in effective_role_providers:
+                items = ", ".join(yq(x) for x in effective_role_providers[role])
                 lines.append(f"      {role}: [{items}]")
         lines.extend([
             "    defaults: false",

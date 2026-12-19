@@ -8,6 +8,7 @@ import (
 	"df3/internal/fault"
 	"df3/internal/runtime"
 	"df3/internal/scheduler"
+	"df3/internal/specreview"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -367,9 +369,11 @@ func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 		SlotMiB         int   `json:"memory_per_slot_mib"`
 		Stage3CutoverAt int64 `json:"stage3_cutover_at"`
 		Seats           []struct {
-			Provider string `json:"provider"`
-			Family   string `json:"family"`
-			Model    string `json:"model"`
+			Provider string   `json:"provider"`
+			Family   string   `json:"family"`
+			Model    string   `json:"model"`
+			Enabled  *bool    `json:"enabled"`
+			Roles    []string `json:"roles"`
 		} `json:"seats"`
 		Projects []struct {
 			Project        string `json:"project"`
@@ -387,25 +391,42 @@ func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 	if len(doc.Projects) != 10 || doc.Slots < 1 || doc.SlotMiB < 256 || doc.Stage3CutoverAt <= 0 {
 		t.Fatalf("unexpected fleet summary: projects=%d slots=%d mib=%d stage3_cutover_at=%d", len(doc.Projects), doc.Slots, doc.SlotMiB, doc.Stage3CutoverAt)
 	}
-	if len(doc.Seats) != 3 {
-		t.Fatalf("fleet-prod.json seats = %+v, want 3 operational seats", doc.Seats)
+	if len(doc.Seats) != 6 {
+		t.Fatalf("fleet-prod.json seats = %+v, want 6 declared seats (4 enabled + 2 parked)", doc.Seats)
+	}
+	wantSeatEnabled := map[string]bool{
+		"agy/claude-opus-5.5":    true,
+		"agy/gemini-4-neon":      true,
+		"codex/gpt-6.3-astra":    true,
+		"pi/deepseek-v4.1-flash": true,
+		"pi/deepseek-v4-pro":     false,
+		"devin/swe-2.1":          false,
 	}
 	hasOpusSeat := false
-	families := map[string]bool{}
+	activeFamilies := map[string]bool{}
 	for _, s := range doc.Seats {
-		if s.Provider == "devin" {
-			t.Fatalf("fleet-prod.json must not enroll retired devin seat: %+v", s)
+		id := s.Provider + "/" + s.Model
+		wantEnabled, ok := wantSeatEnabled[id]
+		if !ok {
+			t.Fatalf("fleet-prod.json unexpected declared seat: %+v", s)
 		}
-		if s.Provider == "pi" {
-			t.Fatalf("fleet-prod.json must not enroll unready pi seat before credentials and canary: %+v", s)
+		enabled := true
+		if s.Enabled != nil {
+			enabled = *s.Enabled
 		}
-		families[s.Family] = true
+		if enabled != wantEnabled {
+			t.Fatalf("fleet-prod.json seat %s enabled=%v, want %v", id, enabled, wantEnabled)
+		}
+		if !enabled {
+			continue
+		}
+		activeFamilies[s.Family] = true
 		if s.Provider == "agy" && s.Family == "anthropic" && s.Model == "claude-opus-5.5" {
 			hasOpusSeat = true
 		}
 	}
-	if !hasOpusSeat || len(families) != 3 {
-		t.Fatalf("fleet-prod.json missing agy/anthropic/claude-opus-5.5 or 3 independent families: %+v", doc.Seats)
+	if !hasOpusSeat || len(activeFamilies) != 4 {
+		t.Fatalf("fleet-prod.json missing agy/anthropic/claude-opus-5.5 or 4 active families: %+v", doc.Seats)
 	}
 	wantDefaults := map[string]string{}
 	wantSpaces := map[string]string{
@@ -3134,9 +3155,9 @@ func TestProvisionCLIHomesCodexConfigAndOAuthRefresh(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(string(rendered), `spec_critic: ["agy/claude-opus-5.5", "codex"]`) ||
-			!strings.Contains(string(rendered), `spec_review: ["agy/gemini-4-neon"]`) {
-			t.Fatalf("generated YAML missing optional spec_critic/spec_review role_providers:\n%s", rendered)
+		if !strings.Contains(string(rendered), `spec_critic: ["agy/claude-opus-5.5", "codex", "pi/deepseek-v4.1-flash"]`) ||
+			!strings.Contains(string(rendered), `spec_review: ["agy/gemini-4-neon", "pi/deepseek-v4.1-flash"]`) {
+			t.Fatalf("generated YAML missing merged optional spec_critic/spec_review role_providers:\n%s", rendered)
 		}
 		var m manifest
 		if err := readPolicy(outYAML, &m); err != nil {
@@ -3144,8 +3165,8 @@ func TestProvisionCLIHomesCodexConfigAndOAuthRefresh(t *testing.T) {
 		}
 		for _, c := range m.Projects {
 			p := c.policy()
-			if !reflect.DeepEqual(p.RoleProviders["spec_critic"], []string{"agy/claude-opus-5.5", "codex"}) ||
-				!reflect.DeepEqual(p.RoleProviders["spec_review"], []string{"agy/gemini-4-neon"}) {
+			if !reflect.DeepEqual(p.RoleProviders["spec_critic"], []string{"agy/claude-opus-5.5", "codex", "pi/deepseek-v4.1-flash"}) ||
+				!reflect.DeepEqual(p.RoleProviders["spec_review"], []string{"agy/gemini-4-neon", "pi/deepseek-v4.1-flash"}) {
 				t.Fatalf("%s decoded optional spec role_providers = %+v", p.Project, p.RoleProviders)
 			}
 		}
@@ -3196,6 +3217,412 @@ func TestProvisionCLIHomesCodexConfigAndOAuthRefresh(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestCutoverLegoToggleFleetEnabledRoles(t *testing.T) {
+	t.Parallel()
+	_, fleetJSONPath, fakeHome, regPath := cutoverFixture(t, true)
+	rawFleet, err := os.ReadFile(fleetJSONPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	seatByModel := func(cfg map[string]any, provider, model string) map[string]any {
+		for _, item := range cfg["seats"].([]any) {
+			s := item.(map[string]any)
+			if s["provider"] == provider && s["model"] == model {
+				return s
+			}
+		}
+		t.Fatalf("seat %s/%s not found in fleet config", provider, model)
+		return nil
+	}
+
+	writeCase := func(t *testing.T, mutate func(map[string]any)) (string, string) {
+		t.Helper()
+		dir := t.TempDir()
+		var cfg map[string]any
+		if err := json.Unmarshal(rawFleet, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		mutate(cfg)
+		modBytes, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inPath := filepath.Join(dir, "fleet.json")
+		if err := os.WriteFile(inPath, modBytes, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return inPath, filepath.Join(dir, "fleet.yaml")
+	}
+
+	opus := runtime.Seat{Provider: "agy", Family: "anthropic", Model: "claude-opus-5.5"}
+	neon := runtime.Seat{Provider: "agy", Family: "google", Model: "gemini-4-neon"}
+	codexSeat := runtime.Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}
+	flash := runtime.Seat{Provider: "pi", Family: "deepseek", Model: "deepseek-v4.1-flash"}
+	pro := runtime.Seat{Provider: "pi", Family: "deepseek", Model: "deepseek-v4-pro"}
+	devin := runtime.Seat{Provider: "devin", Family: "devin", Model: "swe-2.1"}
+
+	defaultSeats := []runtime.Seat{opus, neon, codexSeat, flash}
+	defaultRoles := map[string][]string{
+		"teamlead":    {"agy/gemini-4-neon"},
+		"worker":      {"codex", "pi/deepseek-v4.1-flash"},
+		"critic":      {"agy/claude-opus-5.5", "pi/deepseek-v4.1-flash"},
+		"spec_critic": {"agy/claude-opus-5.5", "pi/deepseek-v4.1-flash"},
+		"spec_review": {"agy/claude-opus-5.5", "codex", "pi/deepseek-v4.1-flash"},
+		"arbiter":     {"agy/claude-opus-5.5", "codex"},
+	}
+	baseRoles := map[string][]string{
+		"teamlead":    {"agy/gemini-4-neon"},
+		"worker":      {"codex"},
+		"critic":      {"agy/claude-opus-5.5"},
+		"spec_critic": {"agy/claude-opus-5.5"},
+		"spec_review": {"agy/claude-opus-5.5", "codex"},
+		"arbiter":     {"agy/claude-opus-5.5", "codex"},
+	}
+	withSeatKey := func(base map[string][]string, roles []string, seatKey string) map[string][]string {
+		out := make(map[string][]string, len(base))
+		for k, v := range base {
+			out[k] = slices.Clone(v)
+		}
+		for _, role := range roles {
+			out[role] = append(out[role], seatKey)
+		}
+		return out
+	}
+
+	for _, tc := range []struct {
+		name      string
+		mutate    func(map[string]any)
+		wantSeats []runtime.Seat
+		wantRoles map[string][]string
+	}{
+		{
+			name:      "default_enabled_flash_only",
+			mutate:    func(map[string]any) {},
+			wantSeats: defaultSeats,
+			wantRoles: defaultRoles,
+		},
+		{
+			name: "single_boolean_disables_flash",
+			mutate: func(cfg map[string]any) {
+				seatByModel(cfg, "pi", "deepseek-v4.1-flash")["enabled"] = false
+			},
+			wantSeats: []runtime.Seat{opus, neon, codexSeat},
+			wantRoles: baseRoles,
+		},
+		{
+			name: "single_boolean_enables_pro",
+			mutate: func(cfg map[string]any) {
+				seatByModel(cfg, "pi", "deepseek-v4-pro")["enabled"] = true
+			},
+			wantSeats: []runtime.Seat{opus, neon, codexSeat, flash, pro},
+			wantRoles: withSeatKey(defaultRoles, []string{"worker", "critic", "spec_review"}, "pi/deepseek-v4-pro"),
+		},
+		{
+			name: "single_boolean_enables_devin",
+			mutate: func(cfg map[string]any) {
+				seatByModel(cfg, "devin", "swe-2.1")["enabled"] = true
+			},
+			wantSeats: []runtime.Seat{opus, neon, codexSeat, flash, devin},
+			wantRoles: withSeatKey(defaultRoles, []string{"worker", "critic", "spec_review"}, "devin/swe-2.1"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inPath, outYAML := writeCase(t, tc.mutate)
+			mustGenerateFleet(t, "--input", inPath, "--home", fakeHome, "--mkdirs", "--output", outYAML)
+			var m manifest
+			if err := readPolicy(outYAML, &m); err != nil {
+				t.Fatalf("readPolicy failed: %v", err)
+			}
+			var df enrollment
+			found := false
+			for _, c := range m.Projects {
+				p := c.policy()
+				if !reflect.DeepEqual(p.Seats, tc.wantSeats) {
+					t.Errorf("%s seats = %+v, want %+v", p.Project, p.Seats, tc.wantSeats)
+				}
+				if !reflect.DeepEqual(p.RoleProviders, tc.wantRoles) {
+					t.Errorf("%s role_providers = %v, want %v", p.Project, p.RoleProviders, tc.wantRoles)
+				}
+				if p.Project == "darkfactory" {
+					df = c
+					found = true
+				}
+			}
+			if !found {
+				t.Fatal("generated manifest missing darkfactory")
+			}
+			b, err := book.Open(filepath.Join(t.TempDir(), "private", "book.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer b.Close()
+			df.Policy = df.policy()
+			df.Policy.Limits.Slots = m.Slots
+			df.Policy.Limits.SlotMiB = m.SlotMiB
+			site, err := openSite("portfolio", b, df, regPath)
+			if err != nil {
+				t.Fatalf("openSite(%s) failed: %v", tc.name, err)
+			}
+			defer site.lock.Close()
+			if !reflect.DeepEqual(site.engine.Seats, tc.wantSeats) || !reflect.DeepEqual(site.engine.RoleProviders, tc.wantRoles) {
+				t.Fatalf("Engine policy mismatch: seats=%+v roles=%v", site.engine.Seats, site.engine.RoleProviders)
+			}
+
+			q := map[string]int{}
+			for _, seat := range site.engine.Seats {
+				q[seat.Provider+"/"+seat.Model] = 85
+			}
+			switch tc.name {
+			case "default_enabled_flash_only":
+				for role, entries := range site.engine.RoleProviders {
+					if role == "teamlead" {
+						if !slices.Equal(entries, []string{"agy/gemini-4-neon"}) {
+							t.Fatalf("teamlead providers = %v, want Neon only", entries)
+						}
+						continue
+					}
+					if slices.Contains(entries, "agy/gemini-4-neon") || slices.Contains(entries, "agy") {
+						t.Fatalf("Neon leaked into %s role_providers: %v", role, entries)
+					}
+				}
+				seat, err := specreview.SelectSeat(site.engine.Seats, site.engine.RoleProviders, q, []string{"openai"}, false)
+				if err != nil || seat != flash {
+					t.Fatalf("Stage 3 default seat = %+v err=%v, want Flash", seat, err)
+				}
+			case "single_boolean_disables_flash":
+				seat, err := specreview.SelectSeat(site.engine.Seats, site.engine.RoleProviders, q, []string{"openai"}, false)
+				if err != nil || seat != opus {
+					t.Fatalf("Stage 3 flash-disabled seat = %+v err=%v, want Opus", seat, err)
+				}
+			default:
+				if _, err := specreview.SelectSeat(site.engine.Seats, site.engine.RoleProviders, q, []string{"openai"}, false); err != nil {
+					t.Fatalf("%s Stage 3 SelectSeat failed: %v", tc.name, err)
+				}
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name    string
+		mutate  func(map[string]any)
+		wantSub string
+	}{
+		{
+			name: "dangling_disabled_pro_seat",
+			mutate: func(cfg map[string]any) {
+				cfg["role_providers"].(map[string]any)["worker"] = []string{"codex", "pi/deepseek-v4-pro"}
+			},
+			wantSub: "references unenrolled provider or seat pi/deepseek-v4-pro",
+		},
+		{
+			name: "dangling_disabled_flash_after_toggle",
+			mutate: func(cfg map[string]any) {
+				seatByModel(cfg, "pi", "deepseek-v4.1-flash")["enabled"] = false
+				cfg["role_providers"].(map[string]any)["worker"] = []string{"codex", "pi/deepseek-v4.1-flash"}
+			},
+			wantSub: "references unenrolled provider or seat pi/deepseek-v4.1-flash",
+		},
+		{
+			name: "dangling_disabled_devin_provider",
+			mutate: func(cfg map[string]any) {
+				cfg["role_providers"].(map[string]any)["arbiter"] = []string{"devin"}
+			},
+			wantSub: "references unenrolled provider or seat devin",
+		},
+		{
+			name: "non_boolean_enabled_string",
+			mutate: func(cfg map[string]any) {
+				seatByModel(cfg, "pi", "deepseek-v4.1-flash")["enabled"] = "true"
+			},
+			wantSub: "must be JSON boolean",
+		},
+		{
+			name: "non_boolean_enabled_number",
+			mutate: func(cfg map[string]any) {
+				seatByModel(cfg, "pi", "deepseek-v4-pro")["enabled"] = 1
+			},
+			wantSub: "must be JSON boolean",
+		},
+		{
+			name: "non_boolean_enabled_null",
+			mutate: func(cfg map[string]any) {
+				seatByModel(cfg, "devin", "swe-2.1")["enabled"] = nil
+			},
+			wantSub: "must be JSON boolean",
+		},
+		{
+			name: "non_list_roles",
+			mutate: func(cfg map[string]any) {
+				seatByModel(cfg, "pi", "deepseek-v4.1-flash")["roles"] = "worker"
+			},
+			wantSub: "must be JSON list",
+		},
+		{
+			name: "unknown_role",
+			mutate: func(cfg map[string]any) {
+				seatByModel(cfg, "pi", "deepseek-v4.1-flash")["roles"] = []string{"worker", "pilot"}
+			},
+			wantSub: "invalid role",
+		},
+		{
+			name: "non_string_role_item",
+			mutate: func(cfg map[string]any) {
+				seatByModel(cfg, "pi", "deepseek-v4.1-flash")["roles"] = []any{"worker", 7}
+			},
+			wantSub: "invalid role",
+		},
+		{
+			name: "disabled_seat_invalid_roles_still_fail_closed",
+			mutate: func(cfg map[string]any) {
+				seatByModel(cfg, "pi", "deepseek-v4-pro")["roles"] = []string{"worker", "pilot"}
+			},
+			wantSub: "invalid role",
+		},
+	} {
+		t.Run("fail_closed_"+tc.name, func(t *testing.T) {
+			inPath, _ := writeCase(t, tc.mutate)
+			out, err := runFleetGenerator(t, "--validate-only", "--input", inPath)
+			if err == nil || !strings.Contains(out, tc.wantSub) {
+				t.Fatalf("expected fail-closed rejection containing %q, got err=%v out=%s", tc.wantSub, err, out)
+			}
+		})
+	}
+}
+
+type quickDispatchRecorder struct {
+	mu   sync.Mutex
+	jobs []runtime.Job
+}
+
+func (r *quickDispatchRecorder) Call(_ context.Context, j runtime.Job) (runtime.Result, error) {
+	r.mu.Lock()
+	r.jobs = append(r.jobs, j)
+	r.mu.Unlock()
+	return runtime.Result{ID: j.ID, SHA: j.SHA, Verdict: "ERROR"}, nil
+}
+
+func TestCutoverLegoFleetEngineTickDispatch(t *testing.T) {
+	t.Parallel()
+	flash := runtime.Seat{Provider: "pi", Family: "deepseek", Model: "deepseek-v4.1-flash"}
+	codexSeat := runtime.Seat{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}
+	for _, tc := range []struct {
+		name   string
+		mutate func(map[string]any)
+		want   runtime.Seat
+	}{
+		{
+			name:   "default_quick_routes_flash",
+			mutate: func(map[string]any) {},
+			want:   flash,
+		},
+		{
+			name: "flash_disabled_quick_routes_codex",
+			mutate: func(cfg map[string]any) {
+				for _, item := range cfg["seats"].([]any) {
+					s := item.(map[string]any)
+					if s["provider"] == "pi" && s["model"] == "deepseek-v4.1-flash" {
+						s["enabled"] = false
+						return
+					}
+				}
+				t.Fatal("flash seat not found")
+			},
+			want: codexSeat,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, fleetJSONPath, fakeHome, regPath := cutoverFixture(t, true)
+			rawFleet, err := os.ReadFile(fleetJSONPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cfg map[string]any
+			if err := json.Unmarshal(rawFleet, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			tc.mutate(cfg)
+			modBytes, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			caseDir := t.TempDir()
+			inPath := filepath.Join(caseDir, "fleet.json")
+			if err := os.WriteFile(inPath, modBytes, 0600); err != nil {
+				t.Fatal(err)
+			}
+			outYAML := filepath.Join(caseDir, "fleet.yaml")
+			mustGenerateFleet(t, "--input", inPath, "--home", fakeHome, "--mkdirs", "--output", outYAML)
+			var m manifest
+			if err := readPolicy(outYAML, &m); err != nil {
+				t.Fatalf("readPolicy failed: %v", err)
+			}
+			var df enrollment
+			found := false
+			for _, c := range m.Projects {
+				if c.policy().Project == "darkfactory" {
+					df = c
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatal("generated manifest missing darkfactory")
+			}
+			b, err := book.Open(filepath.Join(caseDir, "private", "book.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer b.Close()
+			df.Policy = df.policy()
+			df.Policy.Limits.Slots = m.Slots
+			df.Policy.Limits.SlotMiB = m.SlotMiB
+			st, err := openSite("portfolio", b, df, regPath)
+			if err != nil {
+				t.Fatalf("openSite(%s) failed: %v", tc.name, err)
+			}
+			defer st.lock.Close()
+			rec := &quickDispatchRecorder{}
+			st.engine.Adapter = rec
+			st.engine.Stage3CutoverAt = 0
+			st.engine.Limits.FreeMiB = st.engine.Limits.Slots * st.engine.Limits.SlotMiB
+			q := map[string]int{}
+			for _, seat := range st.engine.Seats {
+				q[seat.Provider+"/"+seat.Model] = 90
+			}
+			st.engine.Limits.Quota = q
+			if err := enroll(b, []*site{st}); err != nil {
+				t.Fatalf("enroll failed: %v", err)
+			}
+			if err := b.Change(0, "seed_quick", func(x *book.Tx) error {
+				_, err := x.IntakeWithProfile("darkfactory", "Quick route dispatch probe", "Done", "", book.ProfileQuick, 2)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.engine.Tick(t.Context()); err != nil {
+				t.Fatalf("Engine.Tick failed: %v", err)
+			}
+			rec.mu.Lock()
+			jobs := slices.Clone(rec.jobs)
+			rec.mu.Unlock()
+			workerSeen := false
+			for _, j := range jobs {
+				if j.Role != "worker" {
+					continue
+				}
+				workerSeen = true
+				if j.Seat != tc.want {
+					t.Fatalf("dispatched quick worker seat = %+v, want %+v", j.Seat, tc.want)
+				}
+			}
+			if !workerSeen {
+				t.Fatalf("Engine.Tick dispatched no worker job; captured jobs=%+v", jobs)
+			}
+		})
+	}
 }
 
 func TestStage3CutoverPolicyRoundTrip(t *testing.T) {

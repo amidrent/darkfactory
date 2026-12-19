@@ -9,8 +9,10 @@ import (
 	"df3/internal/specreview"
 	"encoding/json"
 	"fmt"
+	"gopkg.in/yaml.v3"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -646,17 +648,9 @@ func TestD88RoutingExcludesOpenAIAndFailsClosed(t *testing.T) {
 }
 
 func TestProductionFleetD19Routing(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "ops", "cutover", "fleet-prod.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var fleet struct {
-		Seats         []runtime.Seat      `json:"seats"`
-		RoleProviders map[string][]string `json:"role_providers"`
-	}
-	if err := json.Unmarshal(raw, &fleet); err != nil {
-		t.Fatal(err)
-	}
+	// Explicit pre-D-144 three-seat topology retained to exercise Neon/Opus reserve
+	// rules. Default fleet-prod.json routing is tested through generate-fleet.sh in
+	// TestProductionFleetGeneratedDefaultD144Routing and TestGeneratedProductionFleetLegoToggles.
 	wantSeats := []runtime.Seat{agyOpusSeat, agyNeonSeat, codexAstra}
 	wantRoles := map[string][]string{
 		"teamlead":    {key(agyNeonSeat)},
@@ -665,10 +659,7 @@ func TestProductionFleetD19Routing(t *testing.T) {
 		"spec_review": {key(agyOpusSeat), "codex"},
 		"arbiter":     {key(agyOpusSeat), "codex"},
 	}
-	if !slices.Equal(fleet.Seats, wantSeats) || !maps.EqualFunc(fleet.RoleProviders, wantRoles, slices.Equal[[]string]) {
-		t.Fatalf("unexpected D-143 fleet: seats=%+v role_providers=%v", fleet.Seats, fleet.RoleProviders)
-	}
-	eng := Engine{Policy: Policy{Seats: fleet.Seats, RoleProviders: fleet.RoleProviders}}
+	eng := Engine{Policy: Policy{Seats: wantSeats, RoleProviders: wantRoles}}
 	funded := map[string]int{key(codexAstra): 80, key(agyNeonSeat): 100, key(agyOpusSeat): 90}
 	lowNeon := maps.Clone(funded)
 	lowNeon[key(agyNeonSeat)] = 4
@@ -975,6 +966,230 @@ func TestThreeFamilyOpusReserveRoutingAndDeadlock(t *testing.T) {
 		}
 		if _, err := eng.routeReviewForTask("arbiter", book.Task{Profile: book.ProfileFeature}, "", q, astra.Family, neon.Family); err != errQuota {
 			t.Fatalf("expected immediate errQuota on DEADLOCK after AGY subscription Ref=0, got %v", err)
+		}
+	})
+}
+
+func generateFleetPolicyForTest(t *testing.T, mutate func(map[string]any)) ([]runtime.Seat, map[string][]string) {
+	t.Helper()
+	cutoverDir := filepath.Join("..", "..", "ops", "cutover")
+	raw, err := os.ReadFile(filepath.Join(cutoverDir, "fleet-prod.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if mutate != nil {
+		mutate(cfg)
+	}
+	modBytes, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	inPath := filepath.Join(dir, "fleet.json")
+	if err := os.WriteFile(inPath, modBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	outYAML := filepath.Join(dir, "fleet.yaml")
+	cmd := exec.CommandContext(t.Context(), "bash", filepath.Join(cutoverDir, "generate-fleet.sh"),
+		"--input", inPath, "--home", t.TempDir(), "--output", outYAML)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("generate-fleet.sh failed: %v\n%s", err, out)
+	}
+	rendered, err := os.ReadFile(outYAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Projects []struct {
+			Project       string              `yaml:"project"`
+			Seats         []runtime.Seat      `yaml:"seats"`
+			RoleProviders map[string][]string `yaml:"role_providers"`
+		} `yaml:"projects"`
+	}
+	if err := yaml.Unmarshal(rendered, &doc); err != nil {
+		t.Fatalf("parse generated fleet YAML: %v", err)
+	}
+	if len(doc.Projects) == 0 {
+		t.Fatal("generated fleet has no projects")
+	}
+	seats := doc.Projects[0].Seats
+	roles := doc.Projects[0].RoleProviders
+	for _, p := range doc.Projects[1:] {
+		if !slices.Equal(p.Seats, seats) || !maps.EqualFunc(p.RoleProviders, roles, slices.Equal[[]string]) {
+			t.Fatalf("project %s fleet policy differs from %s", p.Project, doc.Projects[0].Project)
+		}
+	}
+	return seats, roles
+}
+
+func mutateFleetSeatForTest(t *testing.T, cfg map[string]any, provider, model string, apply func(map[string]any)) {
+	t.Helper()
+	for _, item := range cfg["seats"].([]any) {
+		s := item.(map[string]any)
+		if s["provider"] == provider && s["model"] == model {
+			apply(s)
+			return
+		}
+	}
+	t.Fatalf("seat %s/%s not found in fleet config", provider, model)
+}
+
+func TestProductionFleetGeneratedDefaultD144Routing(t *testing.T) {
+	seats, roles := generateFleetPolicyForTest(t, nil)
+	wantSeats := []runtime.Seat{agyOpusSeat, agyNeonSeat, codexAstra, piFlashSeat}
+	if !slices.Equal(seats, wantSeats) {
+		t.Fatalf("default generated seats = %+v, want %+v", seats, wantSeats)
+	}
+	wantRoles := map[string][]string{
+		"teamlead":    {"agy/gemini-4-neon"},
+		"worker":      {"codex", "pi/deepseek-v4.1-flash"},
+		"critic":      {"agy/claude-opus-5.5", "pi/deepseek-v4.1-flash"},
+		"spec_critic": {"agy/claude-opus-5.5", "pi/deepseek-v4.1-flash"},
+		"spec_review": {"agy/claude-opus-5.5", "codex", "pi/deepseek-v4.1-flash"},
+		"arbiter":     {"agy/claude-opus-5.5", "codex"},
+	}
+	if !maps.EqualFunc(roles, wantRoles, slices.Equal[[]string]) {
+		t.Fatalf("default generated roles = %v, want %v", roles, wantRoles)
+	}
+	eng := &Engine{Policy: Policy{Seats: seats, RoleProviders: roles}}
+	if pool := eng.pool("teamlead"); !slices.Equal(pool, []runtime.Seat{agyNeonSeat}) {
+		t.Fatalf("teamlead pool = %+v, want Neon only", pool)
+	}
+	for _, role := range []string{"worker", "critic", "spec_critic", "spec_review", "arbiter"} {
+		if slices.Contains(eng.pool(role), agyNeonSeat) {
+			t.Fatalf("Neon leaked into %s pool", role)
+		}
+	}
+
+	fullQ := map[string]int{
+		key(agyOpusSeat): 90,
+		key(agyNeonSeat): 90,
+		key(codexAstra):  80,
+		key(piFlashSeat): 90,
+	}
+	if seat, err := eng.routeWorkerForTask(book.Task{Profile: book.ProfileQuick}, fullQ, nil); err != nil || seat != piFlashSeat {
+		t.Fatalf("quick worker = %+v err=%v, want Flash", seat, err)
+	}
+	feature := book.Task{Profile: book.ProfileFeature, RequireSpecReview: true, Stage3Required: true}
+	if seat, err := eng.routeWorkerForTask(feature, fullQ, nil); err != nil || seat != codexAstra {
+		t.Fatalf("funded feature worker = %+v err=%v, want Codex", seat, err)
+	}
+	lowCodex := maps.Clone(fullQ)
+	lowCodex[key(codexAstra)] = 7
+	if seat, err := eng.routeWorkerForTask(feature, lowCodex, nil); err != nil || seat != piFlashSeat {
+		t.Fatalf("low-codex feature worker = %+v err=%v, want Flash", seat, err)
+	}
+	c5A, err := eng.routeReviewWithPreference("spec_critic", feature, "", fullQ, []string{agyOpusSeat.Family}, codexAstra.Family)
+	if err != nil || c5A != piFlashSeat {
+		t.Fatalf("5A spec_critic = %+v err=%v, want Flash", c5A, err)
+	}
+	c5B, err := eng.routeReviewForTask("critic", feature, "", fullQ, codexAstra.Family)
+	if err != nil || c5B != agyOpusSeat {
+		t.Fatalf("5B critic = %+v err=%v, want Opus", c5B, err)
+	}
+}
+
+func TestGeneratedProductionFleetLegoToggles(t *testing.T) {
+	t.Run("disable_flash_only_routes_codex_opus", func(t *testing.T) {
+		seats, roles := generateFleetPolicyForTest(t, func(cfg map[string]any) {
+			mutateFleetSeatForTest(t, cfg, "pi", "deepseek-v4.1-flash", func(s map[string]any) {
+				s["enabled"] = false
+			})
+		})
+		wantSeats := []runtime.Seat{agyOpusSeat, agyNeonSeat, codexAstra}
+		if !slices.Equal(seats, wantSeats) {
+			t.Fatalf("flash-disabled seats = %+v, want %+v", seats, wantSeats)
+		}
+		wantRoles := map[string][]string{
+			"teamlead":    {"agy/gemini-4-neon"},
+			"worker":      {"codex"},
+			"critic":      {"agy/claude-opus-5.5"},
+			"spec_critic": {"agy/claude-opus-5.5"},
+			"spec_review": {"agy/claude-opus-5.5", "codex"},
+			"arbiter":     {"agy/claude-opus-5.5", "codex"},
+		}
+		if !maps.EqualFunc(roles, wantRoles, slices.Equal[[]string]) {
+			t.Fatalf("flash-disabled roles = %v, want %v", roles, wantRoles)
+		}
+		eng := &Engine{Policy: Policy{Seats: seats, RoleProviders: roles}}
+		q := map[string]int{key(agyOpusSeat): 90, key(agyNeonSeat): 90, key(codexAstra): 80}
+		feature := book.Task{Profile: book.ProfileFeature, RequireSpecReview: true, Stage3Required: true}
+		if seat, err := eng.routeWorkerForTask(feature, q, nil); err != nil || seat != codexAstra {
+			t.Fatalf("feature worker = %+v err=%v, want Codex", seat, err)
+		}
+		if seat, err := eng.routeReviewForTask("critic", feature, "", q, codexAstra.Family); err != nil || seat != agyOpusSeat {
+			t.Fatalf("5B critic = %+v err=%v, want Opus", seat, err)
+		}
+		if seat, err := eng.routeReviewForTask("spec_critic", feature, "", q, codexAstra.Family); err != nil || seat != agyOpusSeat {
+			t.Fatalf("5A spec_critic = %+v err=%v, want Opus", seat, err)
+		}
+	})
+
+	t.Run("enable_pro_only_adds_seat_roles_and_routable", func(t *testing.T) {
+		seats, roles := generateFleetPolicyForTest(t, func(cfg map[string]any) {
+			mutateFleetSeatForTest(t, cfg, "pi", "deepseek-v4-pro", func(s map[string]any) {
+				s["enabled"] = true
+			})
+		})
+		wantSeats := []runtime.Seat{agyOpusSeat, agyNeonSeat, codexAstra, piFlashSeat, piProSeat}
+		if !slices.Equal(seats, wantSeats) {
+			t.Fatalf("pro-enabled seats = %+v, want %+v", seats, wantSeats)
+		}
+		for _, role := range []string{"worker", "critic", "spec_review"} {
+			if !slices.Contains(roles[role], key(piProSeat)) {
+				t.Fatalf("pro-enabled %s roles = %v, want %s", role, roles[role], key(piProSeat))
+			}
+		}
+		for _, role := range []string{"teamlead", "spec_critic", "arbiter"} {
+			if slices.Contains(roles[role], key(piProSeat)) {
+				t.Fatalf("pro-enabled %s roles = %v, must not include Pro", role, roles[role])
+			}
+		}
+		eng := &Engine{Policy: Policy{Seats: seats, RoleProviders: roles}}
+		q := map[string]int{key(agyOpusSeat): 90, key(agyNeonSeat): 90, key(codexAstra): 80, key(piFlashSeat): 90, key(piProSeat): 85}
+		proTask := book.Task{Profile: book.ProfileFeature, Preferred: key(piProSeat)}
+		if seat, err := eng.routeWorkerForTask(proTask, q, nil); err != nil || seat != piProSeat {
+			t.Fatalf("pro-enabled worker route = %+v err=%v, want Pro", seat, err)
+		}
+		proOnlyQ := map[string]int{key(piProSeat): 85}
+		if seat, err := eng.routeReviewForTask("critic", book.Task{Profile: book.ProfileFeature}, "", proOnlyQ, "openai", "anthropic"); err != nil || seat != piProSeat {
+			t.Fatalf("pro-enabled critic route = %+v err=%v, want Pro", seat, err)
+		}
+	})
+
+	t.Run("enable_devin_only_adds_seat_roles_and_routable", func(t *testing.T) {
+		seats, roles := generateFleetPolicyForTest(t, func(cfg map[string]any) {
+			mutateFleetSeatForTest(t, cfg, "devin", "swe-2.1", func(s map[string]any) {
+				s["enabled"] = true
+			})
+		})
+		wantSeats := []runtime.Seat{agyOpusSeat, agyNeonSeat, codexAstra, piFlashSeat, devinSweSeat}
+		if !slices.Equal(seats, wantSeats) {
+			t.Fatalf("devin-enabled seats = %+v, want %+v", seats, wantSeats)
+		}
+		for _, role := range []string{"worker", "critic", "spec_review"} {
+			if !slices.Contains(roles[role], key(devinSweSeat)) {
+				t.Fatalf("devin-enabled %s roles = %v, want %s", role, roles[role], key(devinSweSeat))
+			}
+		}
+		for _, role := range []string{"teamlead", "spec_critic", "arbiter"} {
+			if slices.Contains(roles[role], key(devinSweSeat)) {
+				t.Fatalf("devin-enabled %s roles = %v, must not include Devin", role, roles[role])
+			}
+		}
+		eng := &Engine{Policy: Policy{Seats: seats, RoleProviders: roles}}
+		q := map[string]int{key(agyOpusSeat): 90, key(agyNeonSeat): 90, key(codexAstra): 80, key(piFlashSeat): 90, key(devinSweSeat): 85}
+		devinTask := book.Task{Profile: book.ProfileFeature, Preferred: key(devinSweSeat)}
+		if seat, err := eng.routeWorkerForTask(devinTask, q, nil); err != nil || seat != devinSweSeat {
+			t.Fatalf("devin-enabled worker route = %+v err=%v, want Devin", seat, err)
+		}
+		devinOnlyQ := map[string]int{key(devinSweSeat): 85}
+		if seat, err := eng.routeReviewForTask("critic", book.Task{Profile: book.ProfileFeature}, "", devinOnlyQ, "openai", "anthropic"); err != nil || seat != devinSweSeat {
+			t.Fatalf("devin-enabled critic route = %+v err=%v, want Devin", seat, err)
 		}
 	})
 }

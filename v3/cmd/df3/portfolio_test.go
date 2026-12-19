@@ -4,15 +4,18 @@ import (
 	"bytes"
 	"database/sql"
 	"df3/internal/book"
+	"df3/internal/engine"
 	"df3/internal/fault"
 	"df3/internal/runtime"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestStatusReadOnly(t *testing.T) {
@@ -271,12 +274,14 @@ func TestDarkfactoryFleetPiPersistentConfigAndHardenedGuard(t *testing.T) {
 		{Provider: "agy", Family: "anthropic", Model: "claude-opus-5.5"},
 		{Provider: "agy", Family: "google", Model: "gemini-4-neon"},
 		{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"},
+		{Provider: "pi", Family: "deepseek", Model: "deepseek-v4.1-flash"},
 	}
 	wantProviders := map[string][]string{
 		"teamlead":    {"agy/gemini-4-neon"},
-		"worker":      {"codex"},
-		"critic":      {"agy/claude-opus-5.5"},
-		"spec_review": {"agy/claude-opus-5.5", "codex"},
+		"worker":      {"codex", "pi/deepseek-v4.1-flash"},
+		"critic":      {"agy/claude-opus-5.5", "pi/deepseek-v4.1-flash"},
+		"spec_critic": {"agy/claude-opus-5.5", "pi/deepseek-v4.1-flash"},
+		"spec_review": {"agy/claude-opus-5.5", "codex", "pi/deepseek-v4.1-flash"},
 		"arbiter":     {"agy/claude-opus-5.5", "codex"},
 	}
 	wantAgy := filepath.Join(fakeHome, ".local", "bin", "agy-persistent")
@@ -351,5 +356,99 @@ func TestDarkfactoryFleetPiPersistentConfigAndHardenedGuard(t *testing.T) {
 	badCmd := exec.CommandContext(t.Context(), "bash", genScript, "--validate-only", "--input", badFleetPath)
 	if out, err := badCmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "hardened project hilbert-agent") {
 		t.Fatalf("expected generate-fleet.sh to reject hardened pi-persistent without external_sandbox, got err=%v out=%s", err, out)
+	}
+}
+
+func TestDaemonManifestOpenCodeQuotaCollectorRefresh(t *testing.T) {
+	dir := t.TempDir()
+	feedPath := filepath.Join(dir, "opencode-usage.json")
+	manifestPath := filepath.Join(dir, "fleet-prod.yaml")
+	yamlBody := fmt.Sprintf("slots: 1\nmemory_per_slot_mib: 256\nquota:\n  opencode:\n    file: %s\nprojects: []\n", feedPath)
+	if err := os.WriteFile(manifestPath, []byte(yamlBody), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var m manifest
+	if err := readPolicy(manifestPath, &m); err != nil {
+		t.Fatalf("readPolicy failed: %v", err)
+	}
+	probe, ok := m.Quota["opencode"]
+	if !ok || probe.File != feedPath {
+		t.Fatalf("manifest quota.opencode probe = %+v, want file %q", m.Quota, feedPath)
+	}
+
+	b, err := book.Open(filepath.Join(dir, "private", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	seats := []runtime.Seat{
+		{Provider: "pi", Family: "deepseek", Model: "deepseek-v4.1-flash"},
+		{Provider: "pi", Family: "deepseek", Model: "deepseek-v4-pro"},
+	}
+	c := engine.Collector{Book: b, Probes: m.Quota, Seats: seats}
+
+	writeFeed := func(body string, modTime time.Time) {
+		t.Helper()
+		if err := os.WriteFile(feedPath, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if !modTime.IsZero() {
+			if err := os.Chtimes(feedPath, modTime, modTime); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	completeBody := func(at time.Time) string {
+		return fmt.Sprintf(`{"at":%d,"usage":{"rolling":{"percent":12},"weekly":{"percent":28},"monthly":{"percent":40}}}`, at.UnixMilli())
+	}
+	checkSignals := func(want string) {
+		t.Helper()
+		if err := c.Refresh(t.Context()); err != nil {
+			t.Fatalf("Refresh failed: %v", err)
+		}
+		st, err := b.View(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, seat := range seats {
+			id := "subscription:" + seat.Provider + "/" + seat.Model
+			sig, exists := st.Signals[id]
+			if !exists || sig.Kind != "subscription" || sig.Ref != want {
+				t.Fatalf("%s = %+v (exists=%v), want Ref=%q", id, sig, exists, want)
+			}
+		}
+	}
+
+	// Complete non-100% three-window feed: min(100-12, 100-28, 100-40) = 60.
+	writeFeed(completeBody(time.Now()), time.Time{})
+	checkSignals("60")
+
+	// Each partial/stale/corrupt feed must invalidate both paid seats to "0".
+	for _, tc := range []struct {
+		name  string
+		write func()
+	}{
+		{"partial_rolling_only", func() {
+			writeFeed(fmt.Sprintf(`{"at":%d,"usage":{"rolling":{"percent":12}}}`, time.Now().UnixMilli()), time.Time{})
+		}},
+		{"stale_body", func() {
+			writeFeed(completeBody(time.Now().Add(-10*time.Minute)), time.Time{})
+		}},
+		{"stale_mtime", func() {
+			old := time.Now().Add(-10 * time.Minute)
+			writeFeed(completeBody(time.Now()), old)
+		}},
+		{"corrupt_json", func() {
+			writeFeed(`{"at":`, time.Time{})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeFeed(completeBody(time.Now()), time.Now())
+			checkSignals("60")
+			tc.write()
+			checkSignals("0")
+		})
 	}
 }
