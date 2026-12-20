@@ -1,0 +1,8 @@
+[Unit]
+Description=Tidy host-owned Darkfactory lessons
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/df-memory-tidy tidy-all --json
+UMask=0077
+NoNewPrivileges=true

@@ -1,0 +1,11 @@
+[Unit]
+Description=Tidy Darkfactory lessons daily at 03:30 UTC
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 UTC
+AccuracySec=1s
+Persistent=true
+Unit=df-memory-tidy.service
+
+[Install]
+WantedBy=timers.target
