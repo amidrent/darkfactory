@@ -1,3 +1,18 @@
+## Текущий базлайн v3 Go (dfc + book.db + Herdr)
+
+- **Wave A-1** (`024cb377`) и **Wave A-2** (`69c4c9c1`) развёрнуты на `cloud-worker` и `laptop`. Маршрутизация OpenCode Go — `[AWAITING_LIVE_OPENCODE_USAGE_FEED]`: на `cloud-worker` нет `opencode-usage.json`, поэтому демон `dfc` не назначает задачи OpenCode Go.
+- **Glass-Box** [docs/ARCHITECTURE.md](ARCHITECTURE.md) (`7d6ad7cc`) и **Wave B** (`ec083386`) развёрнуты на `cloud-worker`. Для Wave B: `slots: 4/8` (проект/флот), `local_merge: true` для `darkfactory`, автоперебазирование и Worktree GC.
+
+**Приёмка Wave B по `D-118` — `[PARTIAL — AWAITING_LIVE_OPENCODE_USAGE_FEED]`.** Условие запуска `D-146` не выполнено. Для приёмки нужны одновременно:
+
+1. На `cloud-worker` — `~/.local/state/darkfactory/opencode-usage.json` не старше 5 минут с тремя окнами: `rolling`, `weekly`, `monthly`.
+2. В `book.db` — ID завершённых боевых запусков `worker` и ревью `5A`/`5B` на `pi/deepseek-v4.1-flash`.
+3. Все остальные проверки `D-118` из [реестра развёртывания и приёмки](specs/wave2-b-live-proof-ledger.md).
+
+**`D-148` — мораторий на новые функции `dfc` после Wave B.** Следующий шаг — подключить к `dfc` не менее двух внешних проектов, провести через него реальные задачи и слить изменения в собственные ветки каждого проекта.
+
+---
+
 # Статус Darkfactory v1.2.0: Board + Herdr (`--runtime hc`) — декабрь 2026
 
 **Состояние кода v1.2.0 (декабрь 2026):** фабрика работает на Herdr Core без BB. Сборка кандидата не меняет установленный runtime, конфигурацию Board или состояние слотов; приёмка SHA и решение о живом выпуске независимы. Каждый срез ниже помечен явно: `[LIVE]` — подсистема работает в эксплуатации флота; `[CODE ONLY]` — модуль реализован и покрыт юнит-тестами в репозитории, но является opt-in и не включён по умолчанию на всех флотах.
