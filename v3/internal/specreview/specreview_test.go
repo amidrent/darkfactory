@@ -183,6 +183,46 @@ func (f *testFixture) baseConfig(exec Executor) Config {
 	}
 }
 
+func TestRunDraftHygieneBeforePanel(t *testing.T) {
+	private := strings.Join([]string{"contact", "example.invalid"}, "@")
+	retired := strings.Join([]string{"claude", "sonnet"}, "-")
+	for _, tc := range []struct {
+		name, spec, plan, tickets, want string
+	}{
+		{"spec", "# Spec\n" + private, "", "", "docs/spec.md:2:private"},
+		{"plan", "", "{\n\"outcome\":\"" + retired + "\"}", "", "docs/plan.json:2:retired_model"},
+		{"tickets", "", "", "# T\n\n" + strings.Join([]string{"sk", "fixture123456789"}, "-"), "docs/tickets.md:3:private"},
+		{"binary_plan", "", "{\x00}", "", "docs/plan.json:0:binary"},
+		{"clean", "", "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := setupFixture(t, tc.plan, tc.spec, tc.tickets)
+			exec := &stubExecutor{fn: func(_ context.Context, req ExecuteRequest) (ReviewOutput, string, error) {
+				return ReviewOutput{Status: "pass", Summary: "Ready"}, req.RunID, nil
+			}}
+			req := f.reviewRequest("A")
+			req.TicketsPath = f.tickRel
+			for _, write := range []bool{false, true} {
+				req.Write = write
+				res, err := Run(t.Context(), f.baseConfig(exec), req)
+				if tc.want == "" {
+					if err != nil || res.DryRun == write || write && exec.callCount == 0 {
+						t.Fatalf("clean draft write=%v calls=%d: %v", write, exec.callCount, err)
+					}
+					continue
+				}
+				assertFaultCode(t, err, "HYGIENE_SPEC_DRAFT")
+				if err.Error() != "HYGIENE_SPEC_DRAFT · "+tc.want || exec.callCount != 0 {
+					t.Fatalf("unsafe diagnostic or runner called: write=%v calls=%d", write, exec.callCount)
+				}
+				if n, err := f.book.Count(); err != nil || n != 1 {
+					t.Fatalf("rejected draft changed Book: count=%d err=%v", n, err)
+				}
+			}
+		})
+	}
+}
+
 func TestSeatEligibleSpecReview(t *testing.T) {
 	for _, s := range testSeats() {
 		if !s.Eligible("spec_review") {

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -456,6 +457,57 @@ func TestEnqueueSimplifyPolicyAndReceipts(t *testing.T) {
 			_, err = Enqueue(env.cfg(), req)
 			assertFaultCode(t, err, "ENQUEUE_CONFLICT")
 		})
+	}
+}
+
+func TestEnqueueDraftHygieneBeforeAnyWrite(t *testing.T) {
+	e := newEnqueueTestEnv(t)
+	p := validNormalPlan()
+	const planPath = "docs/plan.json"
+	clean := map[string][]byte{planPath: marshalPlan(t, p), p.SpecPath: []byte("Spec"), p.TicketsPath: []byte("Tickets")}
+	for rel, data := range clean {
+		e.writeRepoFile(rel, data)
+	}
+	sr, _ := e.recordSpecReview(e.project, p.SpecPath, planPath, p.TicketsPath, p.Profile, "pass", 0, "", "", 1)
+	req := EnqueueRequest{PlanFile: planPath, SpecReviewID: sr.ID}
+	before, err := e.book.Count()
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(req EnqueueRequest, want string) {
+		t.Helper()
+		_, err := Enqueue(e.cfg(), req)
+		assertFaultCode(t, err, "HYGIENE_PLAN_DRAFT")
+		if err.Error() != "HYGIENE_PLAN_DRAFT · "+want {
+			t.Fatal("expected only relative draft path, line and kind")
+		}
+		if n, err := e.book.Count(); err != nil || n != before {
+			t.Fatalf("rejected draft changed Book: count=%d err=%v", n, err)
+		}
+	}
+	p.Outcome = strings.Join([]string{"contact", "example.invalid"}, "@")
+	for _, tc := range []struct {
+		path string
+		data []byte
+		want string
+	}{
+		{planPath, marshalPlan(t, p), ":5:private"},
+		{p.SpecPath, []byte("# Spec\n" + strings.Join([]string{"gpt", "6.2", "astra"}, "-")), ":2:retired_model"},
+		{p.TicketsPath, []byte(strings.Join([]string{"worker", "tail1", "ts", "net"}, ".")), ":1:magicdns"},
+		{p.SpecPath, []byte("spec\x00"), ":0:binary"},
+	} {
+		e.writeRepoFile(tc.path, tc.data)
+		check(req, tc.path+tc.want)
+		e.writeRepoFile(tc.path, clean[tc.path])
+	}
+	// External fast-track files have no manifest path; only expose their basename.
+	external := filepath.Join(e.dir, "quick.bundle")
+	if err := os.WriteFile(external, clean[planPath], 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(EnqueueRequest{PlanFile: external, FastTrack: true, FastTrackReason: "Small change"}, "quick.bundle:0:bundle")
+	if _, err := Enqueue(e.cfg(), req); err != nil {
+		t.Fatalf("restored clean packet: %v", err)
 	}
 }
 

@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"df3/internal/book"
 	"df3/internal/fault"
 	"df3/internal/runtime"
 	"encoding/json"
@@ -19,11 +18,7 @@ import (
 	"strings"
 )
 
-var (
-	cgnatPattern      = regexp.MustCompile(`\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b`)
-	magicDNSPattern   = regexp.MustCompile(`(?i)\b[a-z0-9-]+\.[a-z0-9-]+\.ts\.net\b`)
-	hunkHeaderPattern = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
-)
+var hunkHeaderPattern = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
 
 type hygieneFinding struct {
 	Path string `json:"path"`
@@ -227,7 +222,7 @@ func scanRange(repoTop, rangeSpec string) ([]hygieneFinding, error) {
 		}
 		for _, name := range strings.Split(names, "\n") {
 			name = strings.TrimSpace(name)
-			if name != "" && isBundlePath(name) {
+			if name != "" && runtime.IsBundlePath(name) {
 				findings = append(findings, hygieneFinding{Path: name, Line: 0, Kind: "bundle"})
 			}
 		}
@@ -250,7 +245,7 @@ func scanRange(repoTop, rangeSpec string) ([]hygieneFinding, error) {
 				short = short[:12]
 			}
 			for idx, line := range strings.Split(msg, "\n") {
-				for _, kind := range scanHygieneLine(line) {
+				for _, kind := range runtime.HygieneLine(line) {
 					findings = append(findings, hygieneFinding{
 						Path: "commit:" + short,
 						Line: idx + 1,
@@ -291,7 +286,7 @@ func scanWorktreeDelta(repoTop string) ([]hygieneFinding, error) {
 		}
 		for _, name := range strings.Split(names, "\n") {
 			name = strings.TrimSpace(name)
-			if name != "" && isBundlePath(name) {
+			if name != "" && runtime.IsBundlePath(name) {
 				findings = append(findings, hygieneFinding{Path: name, Line: 0, Kind: "bundle"})
 			}
 		}
@@ -314,7 +309,7 @@ func scanWorktreeDelta(repoTop string) ([]hygieneFinding, error) {
 		if rel == "" || rel == ".git" || strings.HasPrefix(rel, ".git/") {
 			continue
 		}
-		if isBundlePath(rel) {
+		if runtime.IsBundlePath(rel) {
 			findings = append(findings, hygieneFinding{Path: rel, Line: 0, Kind: "bundle"})
 		}
 		ff, err := scanHygieneFile(repoTop, rel)
@@ -337,7 +332,7 @@ func scanFullTree(repoTop string, allow *hygieneAllowlist) ([]hygieneFinding, in
 		if rel == "" {
 			continue
 		}
-		if isBundlePath(rel) {
+		if runtime.IsBundlePath(rel) {
 			f := hygieneFinding{Path: rel, Line: 0, Kind: "bundle"}
 			if allow.allows(f) {
 				allowlisted++
@@ -378,34 +373,15 @@ func scanHygieneFile(repoTop, rel string) ([]hygieneFinding, error) {
 	}
 	defer f.Close()
 
-	// Skip text regexes on binary blobs (NUL byte in initial 8 KiB).
-	probe := make([]byte, 8192)
-	n, err := f.Read(probe)
-	if err != nil && err != io.EOF {
-		return nil, fault.Wrap("HYGIENE_READ", "Failed to read repository file", err)
-	}
-	if bytes.IndexByte(probe[:n], 0) >= 0 {
-		return nil, nil
-	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return nil, fault.Wrap("HYGIENE_READ", "Failed to rewind repository file", err)
-	}
-
 	var findings []hygieneFinding
-	scan := bufio.NewScanner(f)
-	scan.Buffer(make([]byte, 64<<10), 16<<20)
-	lineNo := 0
-	for scan.Scan() {
-		lineNo++
-		for _, kind := range scanHygieneLine(scan.Text()) {
-			findings = append(findings, hygieneFinding{
-				Path: rel,
-				Line: lineNo,
-				Kind: kind,
-			})
+	err = runtime.ScanHygieneContent(f, func(line int, kind string) error {
+		// Tree scans skip binary blobs; Git diffs report binary changes.
+		if kind != "binary" {
+			findings = append(findings, hygieneFinding{Path: rel, Line: line, Kind: kind})
 		}
-	}
-	if err := scan.Err(); err != nil {
+		return nil
+	})
+	if err != nil {
 		return nil, fault.Wrap("HYGIENE_READ", "Failed while scanning repository file", err)
 	}
 	return findings, nil
@@ -467,7 +443,7 @@ func scanUnifiedDiff(diffText string) []hygieneFinding {
 		}
 		if strings.HasPrefix(line, "+") {
 			text := strings.TrimPrefix(line, "+")
-			for _, kind := range scanHygieneLine(text) {
+			for _, kind := range runtime.HygieneLine(text) {
 				findings = append(findings, hygieneFinding{
 					Path: currentFile,
 					Line: lineNo,
@@ -501,27 +477,6 @@ func parseBinaryDiffPath(line string) string {
 	}
 	rest := line[idx+len(marker):]
 	return strings.TrimSuffix(rest, " differ")
-}
-
-func scanHygieneLine(line string) []string {
-	var kinds []string
-	if book.Sensitive(line) {
-		kinds = append(kinds, "sensitive")
-	}
-	if runtime.RetiredModel(line) {
-		kinds = append(kinds, "retired_model")
-	}
-	if cgnatPattern.MatchString(line) {
-		kinds = append(kinds, "cgnat")
-	}
-	if magicDNSPattern.MatchString(line) {
-		kinds = append(kinds, "magicdns")
-	}
-	return kinds
-}
-
-func isBundlePath(path string) bool {
-	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(path)), ".bundle")
 }
 
 func inspectFaultKind(err error) string {

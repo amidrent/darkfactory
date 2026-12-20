@@ -11,6 +11,7 @@ import (
 	"df3/internal/fault"
 	"df3/internal/fleet"
 	"df3/internal/htmlsnap"
+	"df3/internal/notify"
 	"df3/internal/runtime"
 	"df3/internal/telemetry"
 	"df3/web"
@@ -27,6 +28,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -137,7 +139,7 @@ func runWithOut(ctx context.Context, args []string, out io.Writer) error {
 	case "help", "-h", "--help":
 		fmt.Fprintln(out, `Darkfactory
   dfc run --portfolio --fleet FLEET --book DB [--registry DOCS]
-  dfc status --book DB [--existing-only] --json
+  dfc status --book DB [--project ID] [--existing-only] --json
   dfc scorecard [--book DB] [--window 24h|7d|30d|all] [--json]
   dfc request --write --book DB [--existing-only] --project ID --text TEXT --outcome TEXT [--profile quick|feature|hardened|research]
   dfc decide --write --book DB --owner-key-file PATH [--expected-env-file PATH] --project ID --kind spec_finding|urgent_fast_track [--case-id CASE] --ref REF --outcome approved|rejected|selected_option [--choice TEXT] --reason TEXT [--ttl 24h] [--json]
@@ -231,6 +233,11 @@ From the assigned Herdr worktree
 	if *profile != "" && args[0] != "request" {
 		return fault.New("CLI_MODE", "Use --profile only with dfc request")
 	}
+	visited := map[string]bool{}
+	f.Visit(func(fl *flag.Flag) { visited[fl.Name] = true })
+	if visited["project"] && args[0] != "request" && args[0] != "status" {
+		return fault.New("CLI_MODE", "Use --project only with dfc request or dfc status")
+	}
 	if *existingOnly && args[0] != "request" && args[0] != "status" {
 		return fault.New("CLI_MODE", "Use --existing-only only with dfc request or dfc status")
 	}
@@ -321,10 +328,10 @@ From the assigned Herdr worktree
 		return fault.Wrap("BRIDGE_LISTEN", "Check loopback address and port availability", err)
 	}
 	if args[0] == "status" {
-		if !*asJSON || *write || *seed || *fleetMode || *db == "" {
-			return fault.New("STATUS_FLAGS", "Use dfc status --book PATH --json without --write")
+		if !*asJSON || *write || *seed || *fleetMode || *db == "" || visited["project"] && !book.Clean(*project) {
+			return fault.New("STATUS_FLAGS", "Use dfc status --book PATH [--project ID] --json without --write")
 		}
-		return status(ctx, *db, out)
+		return projectStatus(ctx, *db, *project, out)
 	}
 	if *asJSON || *fleetMode && (*manifest == "" || args[0] != "run" || *seed || *db == "" || *config != "") || !*fleetMode && *manifest != "" {
 		return fault.New("FLEET_FLAGS", "Use dfc run --portfolio --fleet PATH --book PATH")
@@ -442,8 +449,6 @@ From the assigned Herdr worktree
 		if e != nil || ip != "127.0.0.1" {
 			return fault.New("SERVE_LOOPBACK", "Use --addr 127.0.0.1:PORT")
 		}
-		visited := map[string]bool{}
-		f.Visit(func(fl *flag.Flag) { visited[fl.Name] = true })
 		envMiniOrigin, err := envCompatStrict("DF_MINI_ORIGIN", "DF3_MINI_ORIGIN")
 		if err != nil {
 			return err
@@ -508,8 +513,11 @@ From the assigned Herdr worktree
 			}
 		}
 		srv := http.Server{Addr: *addr, Handler: app, ReadHeaderTimeout: 4 * time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 16384}
-		go func() { <-ctx.Done(); srv.Close() }()
-		e = srv.ListenAndServe()
+		var projections serveProjections
+		if live != nil {
+			projections = live
+		}
+		e = serveWithWarmup(ctx, &srv, projections)
 		if e == http.ErrServerClosed {
 			return nil
 		}
@@ -520,4 +528,28 @@ From the assigned Herdr worktree
 		}
 		return controller(ctx, args[0], b, *config, *registry)
 	}
+}
+
+type serveProjections interface {
+	View(int64) (book.State, error)
+	EventsSinceContext(context.Context, int64, int, int) (notify.Response, error)
+}
+
+// Warm the independent projections without waiting for a first HTTP request,
+// whose deadline can be shorter than a cold replay.
+func serveWithWarmup(ctx context.Context, srv *http.Server, live serveProjections) error {
+	ctx, cancel := context.WithCancel(ctx)
+	var background sync.WaitGroup
+	defer background.Wait() // View has no context variant; drain it before Book.Close
+	defer cancel()          // also stop background work on bind failure
+	background.Go(func() { <-ctx.Done(); srv.Close() })
+	if live != nil {
+		background.Go(func() {
+			if ctx.Err() == nil {
+				_, _ = live.View(0)
+			}
+		})
+		background.Go(func() { _, _ = live.EventsSinceContext(ctx, 0, 0, 1) })
+	}
+	return srv.ListenAndServe()
 }

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"df3/internal/book"
 	"df3/internal/fault"
+	"df3/internal/runtime"
 	"df3/internal/strict"
 	"encoding/json"
 	"errors"
@@ -163,6 +164,9 @@ func readRepoFile(realRepo, relPath, code string) ([]byte, error) {
 	raw, err := io.ReadAll(io.LimitReader(f, maxPacketFileBytes+1))
 	if err != nil || int64(len(raw)) != fi.Size() {
 		return nil, fault.New(code, "Reviewed document changed during read")
+	}
+	if err := runtime.CheckDraftHygiene("HYGIENE_SPEC_DRAFT", relPath, raw); err != nil {
+		return nil, err
 	}
 	return raw, nil
 }

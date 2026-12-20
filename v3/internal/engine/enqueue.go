@@ -234,6 +234,11 @@ func Enqueue(cfg EnqueueConfig, req EnqueueRequest) (EnqueueResult, error) {
 	if err != nil {
 		return EnqueueResult{}, err
 	}
+	// External fast-track plans have no repository path. Never disclose their directory.
+	planLabel := cmp.Or(planRelPath, filepath.Base(reqPlanFile))
+	if err := runtime.CheckDraftHygiene("HYGIENE_PLAN_DRAFT", planLabel, planBytes); err != nil {
+		return EnqueueResult{}, err
+	}
 	plan, err := decodeStrictPlan(planBytes)
 	if err != nil {
 		return EnqueueResult{}, err
@@ -251,10 +256,16 @@ func Enqueue(cfg EnqueueConfig, req EnqueueRequest) (EnqueueResult, error) {
 		if err != nil {
 			return EnqueueResult{}, err
 		}
+		if err := runtime.CheckDraftHygiene("HYGIENE_PLAN_DRAFT", validated.specPath, specBytes); err != nil {
+			return EnqueueResult{}, err
+		}
 	}
 	if validated.ticketsPath != "" {
 		ticketsBytes, err = readConfinedRepoFile(realRepo, validated.ticketsPath, "TICKETS_READ")
 		if err != nil {
+			return EnqueueResult{}, err
+		}
+		if err := runtime.CheckDraftHygiene("HYGIENE_PLAN_DRAFT", validated.ticketsPath, ticketsBytes); err != nil {
 			return EnqueueResult{}, err
 		}
 	}
