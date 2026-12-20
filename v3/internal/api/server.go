@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"df3/internal/book"
 	"df3/internal/demo"
@@ -785,6 +786,8 @@ func (s Server) serveFactoryEvents(w http.ResponseWriter, r *http.Request, db *b
 	resp, err := db.EventsSinceContext(r.Context(), after.Seq, after.Idx, limit)
 	if err != nil {
 		switch {
+		case r.Context().Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)):
+			return
 		case errors.Is(err, notify.ErrInvalidCursor):
 			writeJSONError(w, http.StatusBadRequest, "INVALID_CURSOR")
 		case errors.Is(err, notify.ErrInvalidLimit):

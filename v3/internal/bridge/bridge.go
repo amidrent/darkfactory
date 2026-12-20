@@ -1710,6 +1710,10 @@ func decodeDeliveryState(ref string) (DeliveryState, error) {
 	return ds, nil
 }
 
+func eventsRequestCanceled(r *http.Request, err error) bool {
+	return r.Context().Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
+}
+
 func (s Server) handleFactoryEvents(w http.ResponseWriter, r *http.Request) {
 	q, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
@@ -1777,6 +1781,8 @@ func (s Server) handleFactoryEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		switch {
+		case eventsRequestCanceled(r, err):
+			return
 		case errors.Is(err, notify.ErrInvalidCursor):
 			writeError(w, http.StatusBadRequest, "INVALID_CURSOR")
 		case errors.Is(err, notify.ErrInvalidLimit):
@@ -1893,6 +1899,8 @@ func (s Server) handleFactoryEventsAck(w http.ResponseWriter, r *http.Request) {
 		headSeq, bootstrapCur, inspectErr := s.Book.InspectCursorContext(r.Context(), cur.Seq, cur.Idx)
 		if inspectErr != nil {
 			switch {
+			case eventsRequestCanceled(r, inspectErr):
+				return
 			case errors.Is(inspectErr, notify.ErrInvalidCursor):
 				writeError(w, http.StatusBadRequest, "INVALID_CURSOR")
 			case errors.Is(inspectErr, notify.ErrBookCorrupt):

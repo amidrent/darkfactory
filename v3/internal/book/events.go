@@ -3,13 +3,17 @@ package book
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"df3/internal/notify"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+
+	"modernc.org/sqlite"
 )
 
 // eventChain advances independently of decoded state during prefix verification.
@@ -39,9 +43,11 @@ func (b *Book) EventsSince(afterSeq int64, afterIdx int, limit int) (notify.Resp
 
 // EventsSinceContext allows cancellation while waiting for or scanning the Book.
 func (b *Book) EventsSinceContext(ctx context.Context, afterSeq int64, afterIdx int, limit int) (notify.Response, error) {
-	if b == nil || b.db == nil {
+	ctx, done := b.admitEventsScan(ctx)
+	if done == nil {
 		return notify.Response{}, ErrDenied
 	}
+	defer done()
 	if limit <= 0 {
 		return notify.Response{}, notify.ErrInvalidLimit
 	}
@@ -79,27 +85,196 @@ func EventsSinceFile(ctx context.Context, path string, afterSeq int64, afterIdx 
 	if err != nil {
 		return notify.Response{}, err
 	}
-	fi, err := os.Lstat(abs)
-	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0600 {
+	id, err := validateExistingFilePath(abs, nil)
+	if err != nil {
 		return notify.Response{}, errors.New("unsafe database")
 	}
-	db, err := openEventsDB(abs)
+	db, err := openEventsDB(abs, id)
 	if err != nil {
 		return notify.Response{}, err
 	}
+	acquireBookFDRef(id)
+	defer releaseBookFDRef(id)
 	defer db.Close()
-	return eventsSinceQuery(ctx, db, afterSeq, afterIdx, limit)
+	return eventsSinceQuery(ctx, db, abs, afterSeq, afterIdx, limit)
 }
 
-func openEventsDB(path string) (*sql.DB, error) {
-	uri := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)&vfs=unix"}
-	db, err := sql.Open("sqlite", uri.String())
+// Preserve modernc's optional interfaces, notably cancellation, read-only
+// BeginTx and session validation on return to the pool.
+type eventsSQLiteConn interface {
+	driver.Conn
+	driver.ConnBeginTx
+	driver.ConnPrepareContext
+	driver.ExecerContext
+	driver.QueryerContext
+	driver.Pinger
+	driver.SessionResetter
+	driver.Validator
+}
+
+// Only verified readers can own an idle WAL lock. Keep them distinct from
+// rejected connections and never park the wrapper (its Close takes the lock).
+type retiredEventsConn struct {
+	eventsSQLiteConn
+	reusePath string // only after the last checkout committed successfully
+	euid      int
+}
+
+type eventsDriverConn struct {
+	retiredEventsConn
+	id fileIdentity
+}
+
+func (c *eventsDriverConn) Unwrap() driver.Conn { return c.eventsSQLiteConn }
+
+func (c *eventsDriverConn) ResetSession(ctx context.Context) error {
+	c.reusePath = "" // a subsequent checkout may be canceled or discarded
+	return c.eventsSQLiteConn.ResetSession(ctx)
+}
+
+func markEventsReaderIdle(conn *sql.Conn, path string) {
+	if sqlite.OFDLockingEnabled() || path == "" {
+		return
+	}
+	_ = conn.Raw(func(raw any) error {
+		if dc, ok := raw.(*eventsDriverConn); ok {
+			dc.reusePath = path
+		}
+		return nil
+	})
+}
+
+// database/sql may discard a connection independently of DB.Close.
+func (c *eventsDriverConn) Close() error {
+	bookFDState.mu.Lock()
+	if bookFDState.eventsReaders[c.id]--; bookFDState.eventsReaders[c.id] == 0 {
+		delete(bookFDState.eventsReaders, c.id)
+	}
+	retireBookCloserLocked(c.retiredEventsConn, c.id)
+	bookFDState.mu.Unlock()
+	return nil
+}
+
+type eventsConnector struct {
+	driver.Connector
+	path string
+	id   fileIdentity
+}
+
+// Repeated file polls alongside a long-lived POSIX Book must not park a
+// new FD per poll. Transfer an already parked, healthy reader exclusively;
+// neither failed opens nor connections discarded by the pool are eligible.
+func (c eventsConnector) takeParkedReader() *eventsDriverConn {
+	bookFDState.mu.Lock()
+	defer bookFDState.mu.Unlock()
+	closers := bookFDState.deferredClosers[c.id]
+	for i, closer := range closers {
+		r, ok := closer.(retiredEventsConn)
+		if !ok || r.reusePath == "" || r.reusePath != c.path || r.euid != os.Geteuid() || !r.IsValid() {
+			continue
+		}
+		if len(closers) == 1 {
+			delete(bookFDState.deferredClosers, c.id)
+		} else {
+			bookFDState.deferredClosers[c.id] = slices.Delete(closers, i, i+1)
+		}
+		bookFDState.eventsReaders[c.id]++
+		r.reusePath = ""
+		return &eventsDriverConn{r, c.id}
+	}
+	return nil
+}
+
+func (c eventsConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if dc := c.takeParkedReader(); dc != nil {
+		_, _, err := verifyEventsConn(dc, c.id)
+		if _, pathErr := validateExistingFilePath(c.path, &c.id); err != nil || pathErr != nil {
+			_ = dc.Close()
+			return nil, ErrDenied
+		}
+		if err := dc.ResetSession(ctx); err != nil {
+			_ = dc.Close()
+			return nil, err
+		}
+		return dc, nil
+	}
+	if err := acquireBookOpenSlot(ctx, c.id); err != nil {
+		return nil, err
+	}
+	conn, err := c.Connector.Connect(ctx)
+	if err != nil {
+		releaseBookOpenSlot(c.id)
+		return nil, err
+	}
+	actual, known, err := verifyEventsConn(conn, c.id)
+	if !known {
+		retireUnknownBookCloserWithSlot(conn, c.id)
+		return nil, err
+	}
+	dc, ok := conn.(eventsSQLiteConn)
+	if _, pathErr := validateExistingFilePath(c.path, &c.id); err != nil || pathErr != nil || !ok {
+		retireBookCloserWithSlot(conn, actual, c.id)
+		return nil, ErrDenied
+	}
+	// DSN pragmas would run before we know which file SQLite opened.
+	for _, pragma := range []string{`PRAGMA query_only=1`, `PRAGMA busy_timeout=5000`} {
+		if _, err := dc.ExecContext(ctx, pragma, nil); err != nil {
+			retireBookCloserWithSlot(retiredEventsConn{eventsSQLiteConn: dc}, actual, c.id)
+			return nil, err
+		}
+	}
+	// Keep the inode/total budget reserved until driver.Close, but release
+	// the transient unknown-inode slot as soon as identity is established.
+	bookFDState.mu.Lock()
+	releaseBookOpenSlotLocked(c.id)
+	bookFDState.eventsReaders[actual]++
+	bookFDState.mu.Unlock()
+	return &eventsDriverConn{retiredEventsConn{eventsSQLiteConn: dc, euid: os.Geteuid()}, actual}, nil
+}
+
+func openEventsDB(path string, id fileIdentity) (*sql.DB, error) {
+	uri := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&vfs=unix"}
+	base, err := sqlite.NewConnector(uri.String())
 	if err != nil {
 		return nil, err
 	}
+	db := sql.OpenDB(eventsConnector{base, path, id})
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
+	db.SetConnMaxIdleTime(0)
+	db.SetConnMaxLifetime(0)
 	return db, nil
+}
+
+// Admit before waiting for the scan slot so Close cancels and drains both
+// queued and active readers. The caller releases admission after all defers
+// in syncEventsIndex (including rollback and returning the connection).
+func (b *Book) admitEventsScan(ctx context.Context) (context.Context, func()) {
+	if b == nil || b.db == nil {
+		return nil, nil
+	}
+	b.eventsDBMu.Lock()
+	if b.eventsClosed {
+		b.eventsDBMu.Unlock()
+		return nil, nil
+	}
+	if b.eventsCtx == nil {
+		b.eventsCtx, b.eventsCancel = context.WithCancel(context.Background())
+		b.eventsSem = make(chan struct{}, 1)
+	}
+	b.eventsWG.Add(1)
+	b.eventsDBMu.Unlock()
+
+	scanCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(b.eventsCtx, cancel)
+	return scanCtx, func() {
+		stop()
+		cancel()
+		b.eventsWG.Done()
+	}
 }
 
 func (b *Book) eventsReader() (*sql.DB, error) {
@@ -112,7 +287,7 @@ func (b *Book) eventsReader() (*sql.DB, error) {
 		return b.db, nil // Books constructed directly around an existing pool
 	}
 	if b.eventsDB == nil {
-		db, err := openEventsDB(b.path)
+		db, err := openEventsDB(b.path, b.fileID)
 		if err != nil {
 			return nil, err
 		}
@@ -136,8 +311,20 @@ func (b *Book) eventsConn(ctx context.Context) (*sql.Conn, error) {
 		return nil, err
 	}
 	if b.tracked {
-		if err := conn.Raw(b.verifyEventsConn); err != nil {
+		if err := conn.Raw(func(raw any) error {
+			dc, ok := raw.(driver.Conn)
+			if !ok {
+				return driver.ErrBadConn
+			}
+			if _, _, err := verifyEventsConn(dc, b.fileID); err != nil {
+				return driver.ErrBadConn // retire rather than repool a rejected reader
+			}
+			return nil
+		}); err != nil {
 			_ = conn.Close()
+			if errors.Is(err, driver.ErrBadConn) {
+				return nil, ErrDenied
+			}
 			return nil, err
 		}
 	}
@@ -152,9 +339,11 @@ func (b *Book) InspectCursor(seq int64, idx int) (headSeq int64, bootstrap notif
 
 // InspectCursorContext shares the cancellable scan and index with EventsSinceContext.
 func (b *Book) InspectCursorContext(ctx context.Context, seq int64, idx int) (headSeq int64, bootstrap notify.Cursor, err error) {
-	if b == nil || b.db == nil {
+	ctx, done := b.admitEventsScan(ctx)
+	if done == nil {
 		return 0, notify.Cursor{}, ErrDenied
 	}
+	defer done()
 	if !validCursorShape(seq, idx) {
 		return 0, notify.Cursor{}, notify.ErrInvalidCursor
 	}
@@ -176,7 +365,6 @@ func (b *Book) lockEventsIndex(ctx context.Context) (*eventsIndex, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	b.eventsInitOnce.Do(func() { b.eventsSem = make(chan struct{}, 1) })
 	select {
 	case b.eventsSem <- struct{}{}:
 	case <-ctx.Done():
@@ -252,6 +440,9 @@ func (b *Book) syncEventsIndex(ctx context.Context) error {
 		return err
 	}
 	defer tx.Rollback()
+	if b.beforeEventsScan != nil {
+		b.beforeEventsScan(ctx)
+	}
 	rows, err := b.eventTail(ctx, tx)
 	if err != nil {
 		return err
@@ -282,6 +473,7 @@ func (b *Book) syncEventsIndex(ctx context.Context) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	markEventsReaderIdle(conn, b.path)
 	b.events = idx
 	return nil
 }
@@ -369,7 +561,7 @@ func buildTxInput(seq int64, atMs int64, prevExisted map[string]bool, prevStatus
 	return in
 }
 
-func eventsSinceQuery(ctx context.Context, db *sql.DB, afterSeq int64, afterIdx int, limit int) (notify.Response, error) {
+func eventsSinceQuery(ctx context.Context, db *sql.DB, path string, afterSeq int64, afterIdx int, limit int) (notify.Response, error) {
 	if limit <= 0 {
 		return notify.Response{}, notify.ErrInvalidLimit
 	}
@@ -382,7 +574,12 @@ func eventsSinceQuery(ctx context.Context, db *sql.DB, afterSeq int64, afterIdx 
 	isBootstrap := afterSeq == 0 && afterIdx == 0
 	recentCap := min(limit, notify.MaxRecentEvents)
 
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return notify.Response{}, err
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return notify.Response{}, err
 	}
@@ -447,6 +644,7 @@ func eventsSinceQuery(ctx context.Context, db *sql.DB, afterSeq int64, afterIdx 
 		return notify.Response{}, err
 	}
 
+	markEventsReaderIdle(conn, path)
 	headSeq := int64(replay.s.Seq)
 	if isBootstrap {
 		return notify.BuildBootstrapResponse(headSeq, headSeqCount, recent), nil

@@ -938,19 +938,78 @@ func TestEventsSinceReaderLifecycle(t *testing.T) {
 
 func TestEventsSinceReaderRejectsDifferentBook(t *testing.T) {
 	b, _ := openTestEventsBook(t)
-	_, otherPath := openTestEventsBook(t)
+	other, otherPath := openTestEventsBook(t)
 	// Simulate a different SQLite handle at lazy open despite a matching path.
 	var err error
-	b.eventsDB, err = openEventsDB(otherPath)
+	b.eventsDB, err = openEventsDB(otherPath, other.fileID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := b.EventsSince(0, 0, 50); !errors.Is(err, ErrDenied) {
 		t.Fatalf("read through a mismatched Book connection: %v", err)
 	}
+	if b.eventsDB.Stats().OpenConnections != 0 {
+		t.Fatal("mismatched checkout returned to the idle pool")
+	}
 }
 
-// Signal when the waiter evaluates ctx.Done in the slot acquisition select.
+func TestEventsSinceReaderFailsClosedBeforePooling(t *testing.T) {
+	b, _ := openTestEventsBook(t)
+	probeFD, probeRO := inspectSQLiteConnMainFD, inspectSQLiteConnReadOnly
+	defer func() { inspectSQLiteConnMainFD, inspectSQLiteConnReadOnly = probeFD, probeRO }()
+	rejected := func() {
+		t.Helper()
+		if _, err := b.EventsSince(0, 0, 1); !errors.Is(err, ErrDenied) {
+			t.Fatalf("unverified physical reader: %v", err)
+		}
+		if b.eventsDB.Stats().OpenConnections != 0 {
+			t.Fatal("rejected reader entered the pool")
+		}
+	}
+	// A driver claiming read-only cannot make an O_RDWR descriptor safe.
+	inspectSQLiteConnReadOnly = func(driver.Conn) (bool, error) { return true, nil }
+	rw, err := b.db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = rw.Raw(func(raw any) error {
+		_, _, err := verifyEventsConn(raw.(driver.Conn), b.fileID)
+		return err
+	})
+	_ = rw.Close()
+	if !errors.Is(err, ErrDenied) {
+		t.Fatalf("O_RDWR passed verification: %v", err)
+	}
+	inspectSQLiteConnReadOnly = func(driver.Conn) (bool, error) { return false, nil }
+	rejected()
+	inspectSQLiteConnReadOnly = probeRO
+	inspectSQLiteConnMainFD = func(dc driver.Conn) (int, bool, error) {
+		fd, _, err := probeFD(dc)
+		return fd, true, err
+	}
+	rejected()
+	inspectSQLiteConnMainFD = nil
+	rejected()
+	bookFDState.mu.Lock()
+	unknown := len(bookFDState.unknownDeferredClosers)
+	bookFDState.mu.Unlock()
+	if unknown != 1 {
+		t.Fatalf("unknown reader was not parked: %d", unknown)
+	}
+	inspectSQLiteConnMainFD = probeFD
+	if _, _, err := b.InspectCursor(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	var timeout int
+	if err := b.eventsDB.QueryRow(`PRAGMA busy_timeout`).Scan(&timeout); err != nil || timeout != 5000 {
+		t.Fatalf("busy_timeout=%d: %v", timeout, err)
+	}
+	b.Close()
+	assertNoEventsBookFD(t, b.fileID)
+	assertCleanBookFDState(t, "rejected readers")
+}
+
+// Signal when a waiter starts deriving or waiting on its scan context.
 type eventsWaitContext struct {
 	context.Context
 	waiting func()
@@ -971,6 +1030,197 @@ func awaitEventsTest[T any](t *testing.T, ch <-chan T) T {
 		var zero T
 		return zero
 	}
+}
+
+func assertNoEventsBookFD(t *testing.T, id fileIdentity) {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		fd, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); errors.Is(err, unix.EBADF) {
+			continue // ReadDir's own descriptor
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if (fileIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino)}) == id {
+			t.Errorf("fd %d still open on book inode %+v", fd, id)
+		}
+	}
+}
+
+func TestEventsSinceCloseWaitsForActiveScan(t *testing.T) {
+	b, _ := openTestEventsBook(t)
+	paused, resume := make(chan context.Context, 1), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	b.beforeEventsScan = func(ctx context.Context) {
+		paused <- ctx
+		<-resume
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := b.EventsSinceContext(t.Context(), 0, 0, 1)
+		done <- err
+	}()
+	scan := awaitEventsTest(t, paused)
+	db := b.eventsDB
+	if db.Stats().InUse != 1 {
+		t.Fatal("expected a checked-out reader")
+	}
+	waiting, inspected := make(chan struct{}), make(chan error, 1)
+	go func() {
+		ctx := eventsWaitContext{t.Context(), sync.OnceFunc(func() { close(waiting) })}
+		_, _, err := b.InspectCursorContext(ctx, 0, 0)
+		inspected <- err
+	}()
+	awaitEventsTest(t, waiting)
+	closed := make(chan struct{})
+	go func() { b.Close(); close(closed) }()
+	awaitEventsTest(t, scan.Done())
+	if err := awaitEventsTest(t, inspected); !errors.Is(err, context.Canceled) {
+		t.Fatalf("queued inspection: %v", err)
+	}
+	select {
+	case <-closed:
+		t.Fatal("Close returned while the scan was paused")
+	case <-time.After(30 * time.Millisecond):
+	}
+	if b.db.Stats().OpenConnections != 1 || db.Stats().InUse != 1 {
+		t.Fatal("pool closed before the scan returned its connection")
+	}
+	if _, err := b.EventsSince(0, 0, 1); !errors.Is(err, ErrDenied) {
+		t.Fatalf("admission while closing: %v", err)
+	}
+	release()
+	awaitEventsTest(t, closed)
+	if err := awaitEventsTest(t, done); !errors.Is(err, context.Canceled) {
+		t.Fatalf("active scan: %v", err)
+	}
+	if _, _, err := b.InspectCursor(0, 0); !errors.Is(err, ErrDenied) {
+		t.Fatalf("admission after close: %v", err)
+	}
+	if db.Stats().OpenConnections != 0 {
+		t.Fatal("reader pool did not drain")
+	}
+	assertNoEventsBookFD(t, b.fileID)
+	assertCleanBookFDState(t, "closed scan")
+}
+
+func TestEventsSincePOSIXLockSurvivesClose(t *testing.T) {
+	if os.Getenv("MODERNC_SQLITE_OFD_LOCK") != "0" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestEventsSincePOSIXLockSurvivesClose$", "-test.v")
+		cmd.Env = append(os.Environ(), "MODERNC_SQLITE_OFD_LOCK=0")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("POSIX event reader: %v\n%s", err, out)
+		}
+		return
+	}
+	if sqlite.OFDLockingEnabled() {
+		t.Fatal("expected POSIX locks")
+	}
+	a, path := openTestEventsBook(t)
+	tx, err := a.db.BeginTx(t.Context(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var n int
+	if err := tx.QueryRow(`SELECT count(*) FROM book_events`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if held, known := processHoldsPOSIXLock(a.fileID); !known || !held {
+		t.Fatal("missing initial SQLite lock")
+	}
+	b, err := OpenExisting(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if _, err := b.EventsSince(0, 0, 1); err != nil {
+		t.Fatal(err)
+	}
+	// A discarded connection must take the same retirement path as pool shutdown.
+	conn, err := b.eventsDB.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.Raw(func(any) error { return driver.ErrBadConn }); !errors.Is(err, driver.ErrBadConn) {
+		t.Fatalf("forcing discard: %v", err)
+	}
+	_ = conn.Close()
+	if _, err := b.EventsSince(0, 0, 1); err != nil {
+		t.Fatal(err)
+	}
+	b.Close()
+	bookFDState.mu.Lock()
+	parked := len(bookFDState.deferredClosers[a.fileID])
+	bookFDState.mu.Unlock()
+	if parked != 2 {
+		t.Fatalf("parked readers = %d, want discard and shutdown", parked)
+	}
+	if held, known := processHoldsPOSIXLock(a.fileID); !known || !held {
+		t.Fatal("second Book's Close dropped the first Book's POSIX lock")
+	}
+	// File polls and short-lived Books may reuse the healthy reader, not the
+	// discarded one. A live handle must not exhaust the retirement budget.
+	for i := range maxDeferredBookFDsPerInode + 2 {
+		if i%2 == 0 {
+			if _, err := EventsSinceFile(t.Context(), path, 0, 0, 1); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		reader, err := OpenExisting(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = reader.InspectCursor(0, 0)
+		reader.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Simulate a path swap at physical open: park on the actual inode, not
+	// the expected one, before any PRAGMA or query runs on the wrong Book.
+	other, _ := openTestEventsBook(t)
+	wrong, err := openEventsDB(path, other.fileID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = wrong.PingContext(t.Context())
+	_ = wrong.Close()
+	if !errors.Is(err, ErrDenied) {
+		t.Fatalf("mismatched physical open: %v", err)
+	}
+	bookFDState.mu.Lock()
+	actual, expected := len(bookFDState.deferredClosers[a.fileID]), len(bookFDState.deferredClosers[other.fileID])
+	bookFDState.mu.Unlock()
+	if actual != 3 || expected != 0 {
+		t.Fatalf("parked readers: actual inode=%d, expected inode=%d", actual, expected)
+	}
+	other.Close()
+	if held, known := processHoldsPOSIXLock(a.fileID); !known || !held {
+		t.Fatal("reader reuse or rejection dropped the first Book's POSIX lock")
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestOpenExistingCrossProcessHelper$")
+	cmd.Env = append(os.Environ(), "DF_BOOK_DURABILITY_HELPER=try_lock_range", "DF_BOOK_DURABILITY_PATH="+path,
+		"DF_BOOK_DURABILITY_LOCK_START="+strconv.Itoa(0x40000000), "DF_BOOK_DURABILITY_LOCK_LEN=512")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("external write-lock probe: %v\n%s", err, out)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	a.Close()
+	assertNoEventsBookFD(t, a.fileID)
+	assertCleanBookFDState(t, "last POSIX close")
 }
 
 func TestEventsSinceScanIsolationAndCancellation(t *testing.T) {
@@ -1038,6 +1288,76 @@ func TestEventsSinceScanIsolationAndCancellation(t *testing.T) {
 	}
 }
 
+func TestEventsSinceCanceledHTTPRequests(t *testing.T) {
+	// Both HTTP packages import book. Compile the probe as an external test
+	// via an overlay, without introducing an import cycle in this package.
+	const probe = `package book_test
+
+import (
+	"context"
+	"crypto/rand"
+	"df3/internal/api"
+	"df3/internal/book"
+	"df3/internal/bridge"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestFactoryEventsRequestCanceled(t *testing.T) {
+	b, err := book.Open(filepath.Join(t.TempDir(), "store", "book.db"))
+	if err != nil { t.Fatal(err) }
+	defer b.Close()
+	key := rand.Text() + rand.Text()
+	apiServer := api.Server{Host: "example.com", Live: b, Secret: key}
+	bridgeServer := bridge.Server{Book: b, Token: key, Write: true}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, stop := context.WithDeadline(t.Context(), time.Time{})
+	defer stop()
+	for _, tc := range []struct {
+		server http.Handler
+		method, path, body string
+	}{
+		{apiServer, "GET", "/api/factory-events", ""},
+		{bridgeServer, "GET", "/api/factory-events", ""},
+		{bridgeServer, "POST", "/api/factory-events/ack", "{\"consumer\":\"default\",\"cursor\":\"0:0\"}"},
+	} {
+		for _, ctx := range []context.Context{canceled, expired} {
+			r := httptest.NewRequestWithContext(ctx, tc.method, tc.path, strings.NewReader(tc.body))
+			r.Header.Set("Authorization", "Bearer "+key)
+			r.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			w.Code = 0
+			tc.server.ServeHTTP(w, r)
+			if w.Code != 0 || w.Body.Len() != 0 {
+				t.Errorf("%T %s (%v) wrote %d %q", tc.server, tc.path, ctx.Err(), w.Code, w.Body.String())
+			}
+		}
+	}
+}
+`
+	dir := t.TempDir()
+	source, overlay := filepath.Join(dir, "http_test.go"), filepath.Join(dir, "overlay.json")
+	if err := os.WriteFile(source, []byte(probe), 0600); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(map[string]map[string]string{"Replace": {"events_test.go": source}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(overlay, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), "go", "test", "-race", "-count=1", "-overlay="+overlay, "events_test.go")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("factory-events HTTP probe: %v\n%s", err, out)
+	}
+}
+
 func TestEventsSinceIndexConcurrent(t *testing.T) {
 	b, _ := openTestEventsBook(t)
 	if err := appendDoneEvent(b, 1); err != nil {
@@ -1084,7 +1404,7 @@ func BenchmarkEventsSinceLive(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	db, err := openEventsDB(path)
+	db, err := openEventsDB(path, id)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -2478,6 +2798,7 @@ func assertCleanBookFDState(t *testing.T, label string) {
 	active := len(bookFDState.active)
 	deferred := len(bookFDState.deferred)
 	deferredClosers := len(bookFDState.deferredClosers)
+	readers := len(bookFDState.eventsReaders)
 	pins := len(bookFDState.pins)
 	opening := len(bookFDState.opening)
 	unknown := len(bookFDState.unknownDeferred)
@@ -2486,10 +2807,10 @@ func assertCleanBookFDState(t *testing.T, label string) {
 	deferredInFlight := len(bookFDState.deferredInFlight)
 	totalInFlight := bookFDState.totalInFlight
 	bookFDState.mu.Unlock()
-	if active != 0 || deferred != 0 || deferredClosers != 0 || pins != 0 || opening != 0 ||
+	if active != 0 || deferred != 0 || deferredClosers != 0 || readers != 0 || pins != 0 || opening != 0 ||
 		unknown != 0 || unknownClosers != 0 || unknownInFlight != 0 || deferredInFlight != 0 || totalInFlight != 0 {
-		t.Fatalf("%s: expected clean bookFDState, got active=%d deferred=%d deferredClosers=%d pins=%d opening=%d unknown=%d unknownClosers=%d unknownInFlight=%d deferredInFlight=%d totalInFlight=%d",
-			label, active, deferred, deferredClosers, pins, opening, unknown, unknownClosers, unknownInFlight, deferredInFlight, totalInFlight)
+		t.Fatalf("%s: expected clean bookFDState, got active=%d deferred=%d deferredClosers=%d readers=%d pins=%d opening=%d unknown=%d unknownClosers=%d unknownInFlight=%d deferredInFlight=%d totalInFlight=%d",
+			label, active, deferred, deferredClosers, readers, pins, opening, unknown, unknownClosers, unknownInFlight, deferredInFlight, totalInFlight)
 	}
 }
 
@@ -3505,7 +3826,7 @@ func TestOpenExistingCrossProcessHelper(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("Change(%s): %v", projID, err)
 		}
-	case "probe_lock_range":
+	case "probe_lock_range", "try_lock_range":
 		start, err := strconv.ParseInt(os.Getenv("DF_BOOK_DURABILITY_LOCK_START"), 10, 64)
 		if err != nil {
 			t.Fatalf("parse DF_BOOK_DURABILITY_LOCK_START: %v", err)
@@ -3523,6 +3844,14 @@ func TestOpenExistingCrossProcessHelper(t *testing.T) {
 			Whence: 0,
 			Start:  start,
 			Len:    length,
+		}
+		if mode == "try_lock_range" {
+			defer probeFile.Close()
+			err := unix.FcntlFlock(probeFile.Fd(), unix.F_SETLK, &fl)
+			if !errors.Is(err, unix.EAGAIN) && !errors.Is(err, unix.EACCES) {
+				t.Fatalf("expected conflicting write lock to be denied, got %v", err)
+			}
+			return
 		}
 		if err := unix.FcntlFlock(probeFile.Fd(), unix.F_GETLK, &fl); err != nil {
 			_ = probeFile.Close()

@@ -172,13 +172,16 @@ type Book struct {
 	closeOnce sync.Once
 
 	// Event scans serialize with each other, never with View or Change.
-	eventsInitOnce       sync.Once
 	eventsSem            chan struct{}
 	events               *eventsIndex
-	eventsDBMu           sync.Mutex // protects lazy pool creation and shutdown only
+	eventsDBMu           sync.Mutex // serializes admission, lazy pool creation and shutdown
 	eventsDB             *sql.DB
 	eventsClosed         bool
-	afterEventsPrefixRow func() // test hook after the first verified prefix row
+	eventsCtx            context.Context
+	eventsCancel         context.CancelFunc
+	eventsWG             sync.WaitGroup
+	beforeEventsScan     func(context.Context) // test hook with a checked-out read transaction
+	afterEventsPrefixRow func()                // test hook after the first verified prefix row
 }
 type Tx struct {
 	State
@@ -421,6 +424,7 @@ var bookFDState = struct {
 	active                 map[fileIdentity]int
 	deferred               map[fileIdentity][]*os.File
 	deferredClosers        map[fileIdentity][]io.Closer
+	eventsReaders          map[fileIdentity]int // reserve retirement capacity for live physical readers
 	deferredInFlight       map[fileIdentity]int
 	totalInFlight          int
 	pins                   map[fileIdentity]*reusableBookPin
@@ -432,6 +436,7 @@ var bookFDState = struct {
 	active:           make(map[fileIdentity]int),
 	deferred:         make(map[fileIdentity][]*os.File),
 	deferredClosers:  make(map[fileIdentity][]io.Closer),
+	eventsReaders:    make(map[fileIdentity]int),
 	deferredInFlight: make(map[fileIdentity]int),
 	pins:             make(map[fileIdentity]*reusableBookPin),
 	opening:          make(map[fileIdentity]bool),
@@ -441,13 +446,22 @@ func fileIdentityLockKey(id fileIdentity) string {
 	return fmt.Sprintf("%02x:%02x:%d", unix.Major(id.dev), unix.Minor(id.dev), id.ino)
 }
 
-func readProcessPOSIXLockKeys() (map[string]bool, bool) {
+type bookPOSIXLock uint8
+
+const (
+	noPOSIXLock bookPOSIXLock = iota
+	sqliteSharedLock
+	otherPOSIXLock
+)
+
+func readProcessPOSIXLockKeys() (map[string]bookPOSIXLock, bool) {
 	raw, err := readProcLocks()
 	if err != nil {
 		return nil, false
 	}
 	pidStr := strconv.Itoa(os.Getpid())
-	var held map[string]bool
+	var held map[string]bookPOSIXLock
+	const sharedFirst = 0x40000000 + 2 // SQLite PENDING_BYTE + 2
 	for _, line := range strings.Split(string(raw), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) < 6 {
@@ -455,9 +469,13 @@ func readProcessPOSIXLockKeys() (map[string]bool, bool) {
 		}
 		if fields[1] == "POSIX" && fields[4] == pidStr {
 			if held == nil {
-				held = make(map[string]bool)
+				held = make(map[string]bookPOSIXLock)
 			}
-			held[fields[5]] = true
+			kind := otherPOSIXLock
+			if len(fields) == 8 && fields[3] == "READ" && fields[6] == strconv.Itoa(sharedFirst) && fields[7] == strconv.Itoa(sharedFirst+sqlite3.SHARED_SIZE-1) {
+				kind = sqliteSharedLock
+			}
+			held[fields[5]] = max(held[fields[5]], kind) // any other range precludes draining
 		}
 	}
 	return held, true
@@ -472,7 +490,7 @@ func processHoldsPOSIXLock(id fileIdentity) (held bool, known bool) {
 	if !ok {
 		return false, false
 	}
-	return locks[fileIdentityLockKey(id)], true
+	return locks[fileIdentityLockKey(id)] != noPOSIXLock, true
 }
 
 func acquireBookFDRef(id fileIdentity) {
@@ -532,6 +550,9 @@ func totalParkedBookResourcesLocked() int {
 	for _, closers := range bookFDState.deferredClosers {
 		total += len(closers)
 	}
+	for _, readers := range bookFDState.eventsReaders {
+		total += readers
+	}
 	return total
 }
 
@@ -542,7 +563,7 @@ func totalParkedBookResourcesLocked() int {
 // saturate the budget it returns errBookOpenSlotBusy so the caller can wait.
 func tryReserveBookOpenSlotLocked(id fileIdentity) error {
 	unknownParked := len(bookFDState.unknownDeferred) + len(bookFDState.unknownDeferredClosers)
-	inodeParked := len(bookFDState.deferred[id]) + len(bookFDState.deferredClosers[id])
+	inodeParked := len(bookFDState.deferred[id]) + len(bookFDState.deferredClosers[id]) + bookFDState.eventsReaders[id]
 	totalParked := totalParkedBookResourcesLocked()
 	if unknownParked >= maxUnknownDeferredBookFDs ||
 		inodeParked >= maxDeferredBookFDsPerInode ||
@@ -581,22 +602,29 @@ func releaseBookOpenSlot(id fileIdentity) {
 	bookFDState.mu.Unlock()
 }
 
-func acquireBookOpenSlot(id fileIdentity) error {
+func acquireBookOpenSlot(ctx context.Context, id fileIdentity) error {
 	bookFDState.mu.Lock()
 	defer bookFDState.mu.Unlock()
+	var stop func() bool
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		drainAndCloseDeferredBookFDsLocked(id)
 		drainAllDeferredBookFDsLocked(&id)
 		drainUnknownBookFDsLocked()
-		err := tryReserveBookOpenSlotLocked(id)
-		if err == nil {
-			return nil
+		if err := tryReserveBookOpenSlotLocked(id); !errors.Is(err, errBookOpenSlotBusy) {
+			return err
 		}
-		if errors.Is(err, errBookOpenSlotBusy) {
-			bookFDState.cond.Wait()
-			continue
+		if stop == nil {
+			stop = context.AfterFunc(ctx, func() {
+				bookFDState.mu.Lock()
+				bookFDState.cond.Broadcast()
+				bookFDState.mu.Unlock()
+			})
+			defer stop()
 		}
-		return err
+		bookFDState.cond.Wait()
 	}
 }
 
@@ -681,8 +709,40 @@ func drainAndCloseDeferredBookFDsLocked(id fileIdentity) {
 	if !canDrainBookIDLocked(id) {
 		return
 	}
-	if held, known := processHoldsPOSIXLock(id); !known || held {
-		return
+	if locks, ok := readProcessPOSIXLockKeys(); ok {
+		drainBookResourcesLocked(id, locks[fileIdentityLockKey(id)])
+	}
+}
+
+func drainBookResourcesLocked(id fileIdentity, lock bookPOSIXLock) {
+	if lock != noPOSIXLock {
+		// Idle WAL readers retain SQLite's SHARED lock until sqlite3_close.
+		// Waiting for that lock before closing its owners would leak the whole
+		// inode. After the last Book, let only verified readers release it via
+		// the unix VFS, then recheck before touching pins or rejected handles.
+		if lock != sqliteSharedLock || sqlite.OFDLockingEnabled() || bookFDState.active[id] != 0 {
+			return
+		}
+		closers := bookFDState.deferredClosers[id]
+		rest := slices.DeleteFunc(closers, func(c io.Closer) bool {
+			if _, ok := c.(retiredEventsConn); !ok {
+				return false
+			}
+			_ = c.Close()
+			return true
+		})
+		if len(rest) == len(closers) {
+			return
+		}
+		if len(rest) == 0 {
+			delete(bookFDState.deferredClosers, id)
+		} else {
+			bookFDState.deferredClosers[id] = rest
+		}
+		bookFDState.cond.Broadcast()
+		if held, known := processHoldsPOSIXLock(id); !known || held {
+			return
+		}
 	}
 	files := bookFDState.deferred[id]
 	closers := bookFDState.deferredClosers[id]
@@ -721,21 +781,8 @@ func drainAllDeferredBookFDsLocked(skipID *fileIdentity) {
 	if !ok {
 		return
 	}
-	drained := false
 	for _, cid := range candidates {
-		if locks[fileIdentityLockKey(cid)] {
-			continue
-		}
-		files := bookFDState.deferred[cid]
-		closers := bookFDState.deferredClosers[cid]
-		delete(bookFDState.deferred, cid)
-		delete(bookFDState.deferredClosers, cid)
-		delete(bookFDState.pins, cid)
-		closeBookResourcesLocked(cid, files, closers)
-		drained = true
-	}
-	if drained {
-		bookFDState.cond.Broadcast()
+		drainBookResourcesLocked(cid, locks[fileIdentityLockKey(cid)])
 	}
 }
 
@@ -763,14 +810,19 @@ func releaseSharedBookPin(id fileIdentity) {
 	bookFDState.mu.Unlock()
 }
 
+func canCloseBookResourceLocked(id fileIdentity) bool {
+	if !sqlite.OFDLockingEnabled() && bookFDState.active[id] > 0 {
+		return false
+	}
+	held, known := processHoldsPOSIXLock(id)
+	return known && !held
+}
+
 func retirePinnedBookFileLocked(f *os.File, id fileIdentity, allowPromote bool) {
 	if f == nil {
 		return
 	}
-	ofd := sqlite.OFDLockingEnabled()
-	heldPOSIX, knownPOSIX := processHoldsPOSIXLock(id)
-	canCloseNow := knownPOSIX && !heldPOSIX && (ofd || bookFDState.active[id] == 0)
-	if canCloseNow {
+	if canCloseBookResourceLocked(id) {
 		closeBookResourcesLocked(id, []*os.File{f}, nil)
 	} else {
 		if allowPromote && bookFDState.pins[id] == nil {
@@ -801,10 +853,7 @@ func retireBookCloserLocked(c io.Closer, id fileIdentity) {
 	if c == nil {
 		return
 	}
-	ofd := sqlite.OFDLockingEnabled()
-	heldPOSIX, knownPOSIX := processHoldsPOSIXLock(id)
-	canCloseNow := knownPOSIX && !heldPOSIX && (ofd || bookFDState.active[id] == 0)
-	if canCloseNow {
+	if canCloseBookResourceLocked(id) {
 		closeBookResourcesLocked(id, nil, []io.Closer{c})
 	} else {
 		bookFDState.deferredClosers[id] = append(bookFDState.deferredClosers[id], c)
@@ -851,7 +900,7 @@ func retirePinnedBookFileWithSlot(f *os.File, id, slotID fileIdentity, allowProm
 }
 
 func openFreshPinnedBookFile(abs string, lstatID fileIdentity, wantFile *fileIdentity) (*pinnedBookHandle, error) {
-	if err := acquireBookOpenSlot(lstatID); err != nil {
+	if err := acquireBookOpenSlot(context.Background(), lstatID); err != nil {
 		return nil, err
 	}
 	slotTransferred := false
@@ -1415,19 +1464,29 @@ func defaultInspectSQLiteConnReadOnly(conn driver.Conn) (bool, error) {
 	return checker.IsReadOnly("main")
 }
 
-// Lazy opens and reconnects must read the same file as View and Change. A
-// pathname check alone cannot establish which file SQLite actually opened.
-func (b *Book) verifyEventsConn(raw any) error {
-	dc, ok := raw.(driver.Conn)
-	if !ok || inspectSQLiteConnMainFD == nil {
-		return ErrDenied
+// Identify the actual inode even on rejection: it may belong to another
+// active Book whose process-wide POSIX locks must survive retirement.
+func verifyEventsConn(conn driver.Conn, want fileIdentity) (fileIdentity, bool, error) {
+	if inspectSQLiteConnMainFD == nil {
+		return fileIdentity{}, false, ErrDenied
 	}
-	fd, moved, err := inspectSQLiteConnMainFD(dc)
+	fd, moved, err := inspectSQLiteConnMainFD(conn)
 	var st unix.Stat_t
-	if err != nil || moved || fstatBookFD(fd, &st) != nil || (fileIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino)}) != b.fileID {
-		return ErrDenied
+	if err != nil || fd < 0 || fstatBookFD(fd, &st) != nil {
+		return fileIdentity{}, false, ErrDenied
 	}
-	return nil
+	id := fileIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino)}
+	if moved || id != want || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0o7777 != 0o600 || st.Nlink != 1 || st.Size <= 0 {
+		return id, true, ErrDenied
+	}
+	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
+	if err != nil || flags&unix.O_ACCMODE != unix.O_RDONLY || inspectSQLiteConnReadOnly == nil {
+		return id, true, ErrDenied
+	}
+	if ro, err := inspectSQLiteConnReadOnly(conn); err != nil || !ro {
+		return id, true, ErrDenied
+	}
+	return id, true, nil
 }
 
 func verifyOpenBookConn(db *sql.DB, dir, abs string, dirID, fileID fileIdentity, excludeFD int) (connOpened bool, connID fileIdentity, connIDKnown bool, err error) {
@@ -1592,7 +1651,7 @@ func (c *verifiedExistingConnector) Connect(ctx context.Context) (driver.Conn, e
 
 	excludeFD := pinnedHandle.fd
 
-	if err := acquireBookOpenSlot(c.fileID); err != nil {
+	if err := acquireBookOpenSlot(ctx, c.fileID); err != nil {
 		return nil, err
 	}
 	closerSlotTransferred := false
@@ -1919,14 +1978,21 @@ func (b *Book) Close() {
 	b.closeOnce.Do(func() {
 		b.eventsDBMu.Lock()
 		b.eventsClosed = true
+		if b.eventsCancel != nil {
+			b.eventsCancel()
+		}
 		edb := b.eventsDB
 		b.eventsDB = nil
 		b.eventsDBMu.Unlock()
-		if edb != nil {
-			_ = edb.Close()
-		}
+
+		// No new Add is possible. Wait for rollback and Conn.Close before
+		// shutting either pool or surrendering the inode reference.
+		b.eventsWG.Wait()
 		if b.db != nil {
 			_ = b.db.Close()
+		}
+		if edb != nil {
+			_ = edb.Close() // eventsDriverConn.Close retires the physical handle
 		}
 		if b.tracked {
 			releaseBookFDRef(b.fileID)
