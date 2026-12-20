@@ -185,6 +185,26 @@ func (p *Portfolio) pulse() error {
 	})
 }
 
+// GC is best effort: a failed snapshot or repository inspection can wait for
+// the next pass and must not stop dispatch for other projects.
+func (p *Portfolio) pruneWorktrees(ctx context.Context) {
+	if p.Limits.Killed || stopped(p.Stop) {
+		return
+	}
+	s, err := p.B.View(0)
+	if err != nil {
+		return
+	}
+	for _, m := range p.Members {
+		if ctx.Err() != nil {
+			return
+		}
+		if !m.Engine.stopped() {
+			_, _ = m.Engine.PruneWorktrees(s)
+		}
+	}
+}
+
 func (p *Portfolio) Run(parent context.Context) error {
 	if err := p.validate(); err != nil {
 		return err
@@ -218,6 +238,19 @@ func (p *Portfolio) Run(parent context.Context) error {
 	if err := collector.Refresh(ctx); err != nil {
 		return err
 	}
+	p.pruneWorktrees(ctx)
+	wg.Go(func() {
+		timer := time.NewTicker(WorktreeGCInterval)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				p.pruneWorktrees(ctx)
+			}
+		}
+	})
 	wg.Go(func() {
 		timer := time.NewTicker(QuotaInterval)
 		defer timer.Stop()
