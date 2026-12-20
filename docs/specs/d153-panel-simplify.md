@@ -1,6 +1,6 @@
 # D-153 Specification: Parallel 2-Family Stage 3 Spec-Review Panel & Built-In 1-Shot Engine Simplify Stage
 
-**Status:** Stage 2 Revised (R2 — addresses all R1 findings from Astra + DeepSeek Flash; Owner Decision `D-153`, closing `D-140`)
+**Status:** Stage 3 Signed-Off (R3 — DeepSeek Flash PASS; final 2 Astra R3 edge cases folded in; Owner Decision `D-153`, closing `D-140`)
 **Target Repository:** `darkfactory` (`v3/`)
 **Base Commit:** `ca36c94c`
 
@@ -236,7 +236,8 @@ Executed inside `attempt.execute(s)` **after** `release.Green(s, p)` confirms `a
 3. **Pre-Apply Foreign Drift & Lease Fencing Check (P0 Safety):**
    - BEFORE launching `simplify_apply`, verify active lease fence AND `runtime.Clean(a.t.Worktree, approvedSHA)`.
    - If the worktree is dirty or HEAD drifted BEFORE `simplify_apply` even ran: **DO NOT run `git clean -fd` or `git reset --hard`** (preserve foreign/untracked files untouched!). Persist `Simplification = "skipped"`, `SimplifyReason = "pre_apply_drift"`, `SimplifyApplyStarted = false`, `SimplifyFinderRunID = finderRun.ID`, return a non-integrating `SIMPLIFY_PRE_APPLY_DRIFT` error, and **never reach `integrateAccepted`**.
-   - Once pre-apply cleanliness and lease fence pass, atomically persist `a.t.SimplifyApplyStarted = true`, `a.t.SimplifiedFromSHA = approvedSHA`, `a.t.SimplifyFinderRunID = finderRun.ID` **immediately before** launching `simplify_apply`!
+   - **Common pre-integration clean & fence guard (applies before EVERY integrating skip return: `empty_closing_snapshot`, `finder_unavailable`, `no_findings`, `no_edits_applied`):** verify active lease fence AND `runtime.Clean(a.t.Worktree, approvedSHA)`; if foreign drift exists, DO NOT run `git clean -fd` or `git reset --hard`, persist `Simplification = "skipped"`, `SimplifyReason = "pre_apply_drift"`, return `SIMPLIFY_PRE_APPLY_DRIFT`, and never reach `integrateAccepted`.
+   - Once pre-apply cleanliness and lease fence pass, persist `a.t.SimplifiedFromSHA = approvedSHA` and `a.t.SimplifyFinderRunID = finderRun.ID`; `a.t.SimplifyApplyStarted = true` is persisted atomically inside the `simplify_apply` run's `"start"` Book transaction (bound to the actual `book.Run{Role: "simplify_apply"}` record, never before process launch!).
 
 4. **Step 2 — Scoped Apply + Full L1 + Hygiene + RO Hunk Check + Fenced Rollback:**
    - Helper `rollbackAfterApply(reason string) (book.State, book.Proof, error)` (only invoked AFTER `simplify_apply` was launched under active lease):
@@ -273,10 +274,10 @@ Executed inside `attempt.execute(s)` **after** `release.Green(s, p)` confirms `a
 
 ### 3.4 Cold Crash Recovery (`v3/internal/engine/reconcile.go` & `reconstructGreenProof`)
 
-1. **Crash BEFORE Step 2 apply started (`t.Simplification == "pending" && t.SimplificationAttempted && !t.SimplifyApplyStarted`):**
-   - Writable `simplify_apply` was NEVER authorized or started; recovery MUST NOT run `git reset --hard` or `git clean -fd` (preserving any foreign files untouched!).
-   - After lease expiry in `Reconcile` (or on resume entry), atomically mark `t.Simplification = "skipped"`, `t.SimplifyReason = "crash_before_apply"`, `t.SimplifiedFromSHA = ""`, `t.Status = "queued"`. On next tick, if the tree is clean at `approvedSHA`, `reconstructGreenProof` merges cleanly; if foreign dirt exists, `prepare()` fails closed without deleting it.
-2. **Crash AFTER Step 2 apply started (`t.Simplification == "pending" && t.SimplificationAttempted && t.SimplifyApplyStarted && t.SimplifiedFromSHA != ""`):**
+1. **Crash BEFORE `simplify_apply` run actually started (`t.Simplification == "pending" && t.SimplificationAttempted && (!t.SimplifyApplyStarted || no book.Run{Role:"simplify_apply", AttemptID} exists)`):**
+   - Writable `simplify_apply` was NEVER launched; recovery MUST NOT run `git reset --hard` or `git clean -fd` (preserving any foreign files untouched!).
+   - After lease expiry in `Reconcile` (or on resume entry), atomically mark `t.Simplification = "skipped"`, `t.SimplifyReason = "crash_before_apply"`, `t.SimplifyApplyStarted = false`, `t.SimplifiedFromSHA = ""`, `t.Status = "queued"`. On next tick, if the tree is clean at `approvedSHA`, `reconstructGreenProof` merges cleanly; if foreign dirt exists, `prepare()` fails closed without deleting it.
+2. **Crash AFTER `simplify_apply` run started (`t.Simplification == "pending" && t.SimplificationAttempted && t.SimplifyApplyStarted && t.SimplifiedFromSHA != "" && matching simplify_apply Run exists`):**
    - In `Reconcile` (after lease expiry when no live writer holds the task) AND at resume entry in `attempt.execute`:
      - Verify no live lease holds the worktree.
      - Reset worktree back to `t.SimplifiedFromSHA` (`approvedSHA`) and confirm `runtime.Clean(t.Worktree, t.SimplifiedFromSHA)` (if restoration fails, fail closed without clearing `t.Status` to `queued`!).
