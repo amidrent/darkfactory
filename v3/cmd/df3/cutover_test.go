@@ -3275,6 +3275,68 @@ func TestProvisionCLIHomesCodexConfigAndOAuthRefresh(t *testing.T) {
 	})
 }
 
+type passingSpecPanel struct{}
+
+func (passingSpecPanel) Execute(_ context.Context, req specreview.ExecuteRequest) (specreview.ReviewOutput, string, error) {
+	return specreview.ReviewOutput{Status: "pass", Summary: "Reviewed by " + req.Seat.Family}, req.RunID, nil
+}
+
+func TestSpecReviewPanelBundleEnqueue(t *testing.T) {
+	repo, _ := initHygieneRepo(t)
+	const project, spec, plan, tickets = "demo", "spec.md", "plan.json", "tickets.md"
+	writeHygieneFile(t, repo, spec, "# Reviewed feature")
+	writeHygieneFile(t, repo, tickets, "# Implementation ticket")
+	writeCutoverJSON(t, filepath.Join(repo, plan), engine.EnqueuePlan{
+		PlanID: "panel-test", Project: project, Profile: book.ProfileFeature, Outcome: "Ship feature",
+		SpecPath: spec, TicketsPath: tickets, Tickets: []engine.EnqueueTicket{{
+			IDRef: "T1", Title: "Add feature", DoD: "Tests pass", AllowedPaths: []string{"feature.go"},
+			Priority: 1, Stack: "go", Field: "brownfield", ReviewMode: "dual",
+		}},
+	})
+	commitHygieneAll(t, repo, "Review packet\n\nAuthor-Family: google")
+	b, err := book.Open(filepath.Join(t.TempDir(), "private", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if err := b.Change(0, "enroll", func(tx *book.Tx) error {
+		tx.Put(book.Project{ID: project, Name: "Demo", Space: "sp-demo", Rank: 1, Slots: 2})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	brain, store := t.TempDir(), t.TempDir()
+	const session = "11111111-2222-3333-4444-555555555555"
+	writeHygieneFile(t, brain, session+"/.system_generated/logs/transcript_full.jsonl", `{"step_index":1,"type":"USER_INPUT","content":"Prepare a feature."}
+{"step_index":2,"type":"PLANNER_RESPONSE","model":"gemini-helium","content":"Plan committed."}`)
+	seats := []runtime.Seat{
+		{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"},
+		{Provider: "pi", Family: "deepseek", Model: "deepseek-v4.1-flash"},
+	}
+	res, err := specreview.Run(t.Context(), specreview.Config{
+		Book: b, Project: project, Repo: repo, Seats: seats, StoreDir: store, AllowTempStoreTest: true,
+		TrustedSessionRoots: []string{brain}, Executor: passingSpecPanel{},
+		Quota: map[string]int{"codex/gpt-6.3-astra": 80, "pi/deepseek-v4.1-flash": 70},
+	}, specreview.Request{SpecPath: spec, PlanPath: plan, TicketsPath: tickets, SessionID: session, Write: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sr := res.SpecReview
+	if sr.PanelSize != 2 || sr.Status != "pass" || sr.ReportRelPath != sr.CaseID+"/r1/"+sr.RunID+"/report.json" {
+		t.Fatalf("unexpected panel receipt: %+v", sr)
+	}
+	bundle, err := specreview.ResolveReviewBundle([]string{store}, true, sr.ReportRelPath, sr.ReportSHA256, sr.SpecSHA256, sr.PlanSHA256, sr.TicketsSHA256)
+	if err != nil || bundle.TicketSnapPath == "" {
+		t.Fatalf("bundle: %+v err=%v", bundle, err)
+	}
+	queued, err := engine.Enqueue(engine.EnqueueConfig{
+		Book: b, Project: project, Repo: repo, Seats: seats, StoreDir: store, AllowTempStoreTest: true,
+	}, engine.EnqueueRequest{PlanFile: plan, SpecReviewID: sr.ID})
+	if err != nil || queued.SpecReviewID != sr.ID || queued.ManifestSHA256 != sr.ManifestSHA256 || len(queued.Tasks) != 1 || !queued.Tasks[0].Stage3Required {
+		t.Fatalf("enqueue: %+v err=%v", queued, err)
+	}
+}
+
 func TestCutoverLegoToggleFleetEnabledRoles(t *testing.T) {
 	t.Parallel()
 	_, fleetJSONPath, fakeHome, regPath := cutoverFixture(t, true)
@@ -3392,7 +3454,7 @@ func TestCutoverLegoToggleFleetEnabledRoles(t *testing.T) {
 			},
 			wantSeats:  []runtime.Seat{opus, codexSeat, neon, flash, helium, devin},
 			wantRoles:  withSeatKey(defaultRoles, []string{"worker", "critic", "spec_review"}, "devin/swe-2.1"),
-			wantStage3: devin,
+			wantStage3: flash,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

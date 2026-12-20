@@ -19,7 +19,8 @@ import (
 
 func runSpecReview(ctx context.Context, args []string, out io.Writer) error {
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
-		fmt.Fprintln(out, `dfc spec-review --book DB [--fleet PATH] --project ID --spec REL_PATH --plan REL_PATH [--tickets REL_PATH] [--case-id CASE_ID] [--previous-id SR_ID] --session-id ID [--session-log PATH] [--min-step N] [--author-family FAMILY] [--repo PATH] [--write] [--json]`)
+		fmt.Fprintln(out, `dfc spec-review --book DB [--fleet PATH] --project ID --spec REL_PATH --plan REL_PATH [--tickets REL_PATH] [--case-id CASE_ID] [--previous-id SR_ID] --session-id ID [--session-log PATH] [--min-step N] [--author-family FAMILY] [--panel N] [--repo PATH] [--write] [--json]
+  --panel N  Independent reviewers: 0 (auto, default) or 2 for all profiles; 1 only for quick. Reports degradation when only one family has quota.`)
 		return nil
 	}
 
@@ -43,6 +44,7 @@ func runSpecReview(ctx context.Context, args []string, out io.Writer) error {
 	sessionLog := f.String("session-log", "", "optional trusted session log path")
 	minStep := f.Int("min-step", 0, "minimum required step_index in session log")
 	authorFamily := f.String("author-family", "", "optional declared author model family")
+	panel := f.Int("panel", 0, "reviewer families: 0 (auto, two), 2, or 1 for quick only")
 	repoOverride := f.String("repo", "", "optional repo path (must match enrolled repo)")
 	write := f.Bool("write", false, "execute Stage 3 blind review and commit to Book")
 	asJSON := f.Bool("json", false, "emit JSON output")
@@ -116,6 +118,7 @@ func runSpecReview(ctx context.Context, args []string, out io.Writer) error {
 		SessionLogPath: *sessionLog,
 		MinStep:        *minStep,
 		AuthorFamily:   *authorFamily,
+		PanelSize:      *panel,
 		Write:          *write,
 	})
 	if err != nil {
@@ -125,14 +128,18 @@ func runSpecReview(ctx context.Context, args []string, out io.Writer) error {
 	if *asJSON {
 		return json.NewEncoder(out).Encode(res)
 	}
+	seats := make([]string, len(res.SelectedSeats))
+	for i, seat := range res.SelectedSeats {
+		seats[i] = seat.Provider + "/" + seat.Model
+	}
+	panelText := fmt.Sprintf("seat=%s panel_size=%d panel_degraded=%t seats=%s", seats[0], res.PanelSize, res.PanelDegraded, strings.Join(seats, ","))
 	if res.DryRun {
-		_, err = fmt.Fprintf(out, "dry_run=true case=%s round=%d seat=%s/%s security_audit=%t manifest=%s\n",
-			res.CaseID, res.Round, res.SelectedSeat.Provider, res.SelectedSeat.Model, res.SecurityAudit, res.ManifestSHA256)
+		_, err = fmt.Fprintf(out, "dry_run=true case=%s round=%d %s security_audit=%t manifest=%s\n",
+			res.CaseID, res.Round, panelText, res.SecurityAudit, res.ManifestSHA256)
 		return err
 	}
-	_, err = fmt.Fprintf(out, "spec_review=%s case=%s round=%d status=%s open=%d seat=%s/%s manifest=%s\n",
-		res.SpecReview.ID, res.CaseID, res.Round, res.SpecReview.Status, res.SpecReview.OpenFindings,
-		res.SelectedSeat.Provider, res.SelectedSeat.Model, res.ManifestSHA256)
+	_, err = fmt.Fprintf(out, "spec_review=%s case=%s round=%d status=%s open=%d %s manifest=%s\n",
+		res.SpecReview.ID, res.CaseID, res.Round, res.SpecReview.Status, res.SpecReview.OpenFindings, panelText, res.ManifestSHA256)
 	return err
 }
 

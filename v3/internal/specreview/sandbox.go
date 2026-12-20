@@ -1068,7 +1068,7 @@ func (e HerdrExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewO
 		return ReviewOutput{}, "", err
 	}
 
-	tabTitle := fmt.Sprintf("SpecReview %s R%d · %s/%s", req.CaseID, req.Round, req.Seat.Provider, req.Seat.Model)
+	tabTitle := fmt.Sprintf("SpecReview %s · %s/%s", req.RunID, req.Seat.Provider, req.Seat.Model)
 	env := map[string]string{
 		"HOME":                 tmpHome,
 		"GIT_TERMINAL_PROMPT":  "0",
@@ -1095,6 +1095,9 @@ func (e HerdrExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewO
 	runCtx, cancel := context.WithTimeout(ctx, wall)
 	defer cancel()
 
+	if err := runCtx.Err(); err != nil {
+		return ReviewOutput{}, tabTitle, err
+	}
 	addr, _, err := rpc.RunTerminal(runCtx, params)
 	if err != nil {
 		return ReviewOutput{}, tabTitle, err
@@ -1153,7 +1156,7 @@ func (e HerdrExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewO
 	} else if rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
 		return ReviewOutput{}, tabTitle, fault.New("SPEC_REVIEW_OUTPUT", "Stage 3 verdict output file is invalid or unsafe")
 	} else {
-		screen, err := rpc.ReadScreen(context.Background(), addr)
+		screen, err := rpc.ReadScreen(runCtx, addr)
 		if err != nil {
 			return ReviewOutput{}, tabTitle, fault.New("SPEC_REVIEW_OUTPUT", "Stage 3 reviewer exited without producing a verdict")
 		}

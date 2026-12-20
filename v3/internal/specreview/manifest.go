@@ -280,7 +280,9 @@ type ResolvedBundle struct {
 	TicketSnapPath string
 }
 
-// ResolveReviewBundle locates ONE complete, hash-matched Stage 3 review bundle
+// ResolveReviewBundle resolves snapshots next to the pinned report, never by
+// searching the round. This accepts case/rN[/run]/report.json and historical
+// project/case/round-N/report.json with the same verification in both layouts
 // (report.json + spec.snapshot + plan.snapshot + optional tickets.snapshot when
 // ticketsSHA is non-empty) across candidate store roots. It enforces symlink
 // confinement, regular bounded files, and exact SHA-256 verification, failing
@@ -289,7 +291,7 @@ type ResolvedBundle struct {
 // conflicting copies of the same reportRelPath.
 func ResolveReviewBundle(roots []string, allowTemp bool, reportRelPath, reportSHA, specSHA, planSHA, ticketsSHA string) (ResolvedBundle, error) {
 	cleanRel, ok := book.CleanRepoRelPath(reportRelPath)
-	if !ok || path.Base(cleanRel) != "report.json" || path.Dir(cleanRel) == "." {
+	if !ok || cleanRel != reportRelPath || path.Base(cleanRel) != "report.json" || path.Dir(cleanRel) == "." {
 		return ResolvedBundle{}, fault.New("SPEC_REVIEW_STALE", "SpecReview is missing valid permanent report path")
 	}
 	reportSHA = strings.TrimSpace(reportSHA)
@@ -458,55 +460,131 @@ type StoredArtifacts struct {
 	TicketSnapPath string
 }
 
-// WriteArtifacts persists the 0600 JSON report and immutable reviewed snapshots from
-// single-read memory bytes under <storeDir>/<project>/<caseID>/round-<round>/.
-func WriteArtifacts(storeDir string, allowTempForTest bool, pkt Packet, caseID string, round int, reportPayload []byte) (StoredArtifacts, error) {
-	cleanStore, err := ValidateStoreDir(storeDir, allowTempForTest)
+// Build the permanent report from the same aggregate that will go into Book.
+func writePanelArtifacts(storeDir string, allowTemp bool, pkt Packet, sr book.SpecReview, securityAudit bool, endAt int64) (StoredArtifacts, error) {
+	findings := make([]map[string]any, 0, len(sr.Findings))
+	for _, f := range sr.Findings {
+		findings = append(findings, map[string]any{
+			"ID": f.ID, "Category": f.Category, "ResolutionMarker": f.ResolutionMarker,
+			"Status": f.Status, "EvidenceRef": f.EvidenceRef, "found_by": f.FoundBy, "run_ids": f.RunIDs,
+		})
+	}
+	reportDoc := map[string]any{
+		"case_id":         sr.CaseID,
+		"round":           sr.Round,
+		"previous_id":     sr.PreviousID,
+		"project":         sr.Project,
+		"run_id":          sr.RunID,
+		"panel_size":      sr.PanelSize,
+		"panel_degraded":  sr.PanelDegraded,
+		"members":         sr.Members,
+		"spec_path":       sr.SpecPath,
+		"plan_path":       sr.PlanPath,
+		"tickets_path":    sr.TicketsPath,
+		"profile":         sr.Profile,
+		"manifest_sha256": sr.ManifestSHA256,
+		"session_id":      sr.SessionID,
+		"log_sha256":      sr.LogSHA256,
+		"author_families": sr.AuthorFamilies,
+		"security_audit":  securityAudit,
+		"provider":        sr.Provider,
+		"family":          sr.Family,
+		"model":           sr.Model,
+		"status":          sr.Status,
+		"open_findings":   sr.OpenFindings,
+		"summary":         sr.Summary,
+		"findings":        findings,
+		"at":              endAt,
+	}
+	payload, err := json.MarshalIndent(reportDoc, "", "  ")
 	if err != nil {
 		return StoredArtifacts{}, err
 	}
-	roundDirRel := filepath.ToSlash(filepath.Join(pkt.Project, caseID, fmt.Sprintf("round-%d", round)))
-	roundDirAbs := filepath.Join(cleanStore, filepath.FromSlash(roundDirRel))
-	if err := os.MkdirAll(roundDirAbs, 0700); err != nil {
-		return StoredArtifacts{}, fault.Wrap("STORE_MKDIR", "Failed to create private spec-reviews directory", err)
-	}
-	if err := os.Chmod(roundDirAbs, 0700); err != nil {
-		return StoredArtifacts{}, fault.Wrap("STORE_CHMOD", "Failed to set 0700 permissions on spec-reviews directory", err)
-	}
+	return writeBundle(storeDir, allowTemp, pkt, payload, sr.CaseID, fmt.Sprintf("r%d", sr.Round), sr.RunID)
+}
 
-	reportRel := roundDirRel + "/report.json"
-	if _, ok := book.CleanRepoRelPath(reportRel); !ok {
+// WriteArtifacts retains the historical layout for callers without a Run ID.
+func WriteArtifacts(storeDir string, allowTempForTest bool, pkt Packet, caseID string, round int, reportPayload []byte) (StoredArtifacts, error) {
+	return writeBundle(storeDir, allowTempForTest, pkt, reportPayload, pkt.Project, caseID, fmt.Sprintf("round-%d", round))
+}
+
+// A controller owns only its invocation directory, not the whole round. Create
+// the report last so an interrupted write never publishes a partial bundle.
+func writeBundle(storeDir string, allowTemp bool, pkt Packet, report []byte, dirs ...string) (StoredArtifacts, error) {
+	store, err := ValidateStoreDir(storeDir, allowTemp)
+	if err != nil {
+		return StoredArtifacts{}, err
+	}
+	for _, dir := range dirs {
+		if !filepath.IsLocal(dir) || dir == "." || filepath.Base(dir) != dir {
+			return StoredArtifacts{}, fault.New("STORE_PATH", "Invalid bundle path component")
+		}
+	}
+	reportRel := path.Join(dirs...) + "/report.json"
+	if clean, ok := book.CleanRepoRelPath(reportRel); !ok || clean != reportRel {
 		return StoredArtifacts{}, fault.New("STORE_PATH", "Invalid report relative path")
 	}
-	reportAbs := filepath.Join(roundDirAbs, "report.json")
-	if err := writeAtomic0600(reportAbs, reportPayload); err != nil {
-		return StoredArtifacts{}, fault.Wrap("STORE_WRITE", "Failed to write permanent spec review report", err)
+	if err := os.MkdirAll(store, 0700); err != nil {
+		return StoredArtifacts{}, fault.Wrap("STORE_MKDIR", "Failed to create spec-reviews store", err)
 	}
-
-	specSnap := filepath.Join(roundDirAbs, "spec.snapshot")
-	if err := writeAtomic0600(specSnap, pkt.SpecBytes); err != nil {
+	realStore, err := filepath.EvalSymlinks(store)
+	if err != nil {
+		return StoredArtifacts{}, fault.New("STORE_DIR", "Cannot resolve spec-reviews store")
+	}
+	if _, err := ValidateStoreDir(realStore, allowTemp); err != nil {
+		return StoredArtifacts{}, err
+	}
+	root, err := os.OpenRoot(realStore)
+	if err != nil {
+		return StoredArtifacts{}, fault.Wrap("STORE_DIR", "Cannot open spec-reviews store", err)
+	}
+	defer root.Close()
+	var rel string
+	for i, dir := range dirs {
+		rel = filepath.Join(rel, dir)
+		if err := root.Mkdir(rel, 0700); err != nil {
+			if i == len(dirs)-1 || !errors.Is(err, os.ErrExist) {
+				return StoredArtifacts{}, fault.Wrap("STORE_MKDIR", "Cannot create unique private bundle directory", err)
+			}
+			if st, err := root.Lstat(rel); err != nil || !st.IsDir() {
+				return StoredArtifacts{}, fault.New("STORE_PATH", "Bundle parent must be a real directory")
+			}
+		}
+	}
+	write := func(name string, data []byte) error {
+		if len(data) == 0 || len(data) > maxPacketFileBytes {
+			return fault.New("STORE_WRITE", "Bundle file outside size limits")
+		}
+		f, err := root.OpenFile(filepath.Join(rel, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err != nil {
+			return err
+		}
+		if _, err = f.Write(data); err == nil {
+			err = f.Sync()
+		}
+		return errors.Join(err, f.Close())
+	}
+	abs := filepath.Join(realStore, rel)
+	art := StoredArtifacts{
+		ReportRelPath: reportRel, ReportAbsPath: filepath.Join(abs, "report.json"), ReportSHA256: sha256Hex(report),
+		SpecSnapPath: filepath.Join(abs, "spec.snapshot"), PlanSnapPath: filepath.Join(abs, "plan.snapshot"),
+	}
+	if err := write("spec.snapshot", pkt.SpecBytes); err != nil {
 		return StoredArtifacts{}, fault.Wrap("STORE_WRITE", "Failed to write spec snapshot", err)
 	}
-	planSnap := filepath.Join(roundDirAbs, "plan.snapshot")
-	if err := writeAtomic0600(planSnap, pkt.PlanBytes); err != nil {
+	if err := write("plan.snapshot", pkt.PlanBytes); err != nil {
 		return StoredArtifacts{}, fault.Wrap("STORE_WRITE", "Failed to write plan snapshot", err)
 	}
-	ticketSnap := ""
 	if pkt.TicketsPath != "" {
-		ticketSnap = filepath.Join(roundDirAbs, "tickets.snapshot")
-		if err := writeAtomic0600(ticketSnap, pkt.TicketsBytes); err != nil {
+		art.TicketSnapPath = filepath.Join(abs, "tickets.snapshot")
+		if err := write("tickets.snapshot", pkt.TicketsBytes); err != nil {
 			return StoredArtifacts{}, fault.Wrap("STORE_WRITE", "Failed to write tickets snapshot", err)
 		}
 	}
-
-	return StoredArtifacts{
-		ReportRelPath:  reportRel,
-		ReportAbsPath:  reportAbs,
-		ReportSHA256:   sha256Hex(reportPayload),
-		SpecSnapPath:   specSnap,
-		PlanSnapPath:   planSnap,
-		TicketSnapPath: ticketSnap,
-	}, nil
+	if err := write("report.json", report); err != nil {
+		return StoredArtifacts{}, fault.Wrap("STORE_WRITE", "Failed to write permanent spec review report", err)
+	}
+	return art, nil
 }
 
 func writeAtomic0600(path string, data []byte) error {

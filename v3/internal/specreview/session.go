@@ -298,13 +298,15 @@ func parseTranscriptJSONL(raw []byte) ([]TranscriptEntry, int, map[int]bool, err
 }
 
 // NormalizeFamily maps a model name, provider name, or family string to a canonical
-// Darkfactory model family ("google", "openai", "anthropic", "devin").
+// Darkfactory model family ("google", "openai", "deepseek", "anthropic", "devin").
 func NormalizeFamily(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	if s == "" {
 		return ""
 	}
 	switch {
+	case strings.Contains(s, "deepseek"):
+		return "deepseek"
 	case s == "google" || strings.Contains(s, "gemini") || strings.Contains(s, "google"):
 		return "google"
 	case s == "openai" || s == "codex" || strings.Contains(s, "gpt") || strings.Contains(s, "openai") || strings.Contains(s, "codex"):
@@ -391,7 +393,7 @@ func ResolveAuthorProvenance(repo string, pkt Packet, log SessionLog, declaredAu
 		for part := range strings.SplitSeq(declaredAuthorFamily, ",") {
 			fam := NormalizeFamily(part)
 			if fam == "" {
-				return nil, fault.New("AUTHOR_FAMILY_INVALID", "Unknown --author-family; expected google, openai, anthropic, or devin")
+				return nil, fault.New("AUTHOR_FAMILY_INVALID", "Unknown --author-family; expected google, openai, deepseek, anthropic, or devin")
 			}
 			if !slices.Contains(declared, fam) {
 				declared = append(declared, fam)
@@ -500,8 +502,10 @@ func gitDocAuthorFamilies(repo, docRel string) []string {
 		// Check explicit trailers or model/family identifiers in commit metadata.
 		for _, prefix := range []string{"author-family:", "model-family:", "model:", "co-authored-by:"} {
 			if after, ok := strings.CutPrefix(lower, prefix); ok {
-				if fam := NormalizeFamily(after); fam != "" {
-					found[fam] = true
+				for part := range strings.SplitSeq(after, ",") {
+					if fam := NormalizeFamily(part); fam != "" {
+						found[fam] = true
+					}
 				}
 			}
 		}

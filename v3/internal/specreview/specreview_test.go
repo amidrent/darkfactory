@@ -42,15 +42,17 @@ func testSeats() []runtime.Seat {
 		{Provider: "devin", Family: "devin", Model: "swe-2.1"},
 		{Provider: "agy", Family: "google", Model: "gemini-4-neon"},
 		{Provider: "devin", Family: "anthropic", Model: "claude-opus-5.5"},
+		{Provider: "pi", Family: "deepseek", Model: "deepseek-v4.1-flash"},
 	}
 }
 
 func fullQuota() map[string]int {
 	return map[string]int{
-		"codex/gpt-6.3-astra":   80,
-		"devin/swe-2.1":         80,
-		"agy/gemini-4-neon":     80,
-		"devin/claude-opus-5.5": 80,
+		"codex/gpt-6.3-astra":    80,
+		"devin/swe-2.1":          80,
+		"agy/gemini-4-neon":      80,
+		"devin/claude-opus-5.5":  80,
+		"pi/deepseek-v4.1-flash": 80,
 	}
 }
 
@@ -150,14 +152,17 @@ func setupFixture(t *testing.T, planJSON, specContent, ticketsContent string) *t
 }
 
 type stubExecutor struct {
+	mu        sync.Mutex
 	fn        func(ctx context.Context, req ExecuteRequest) (ReviewOutput, string, error)
 	lastReq   ExecuteRequest
 	callCount int
 }
 
 func (s *stubExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewOutput, string, error) {
+	s.mu.Lock()
 	s.lastReq = req
 	s.callCount++
+	s.mu.Unlock()
 	return s.fn(ctx, req)
 }
 
@@ -318,6 +323,32 @@ func TestAuthorProvenanceAndExclusion(t *testing.T) {
 		t.Fatalf("expected [devin google], got %v", famsGit)
 	}
 
+	for _, raw := range []string{"DeepSeek", "deepseek-v4.1-flash", "opencode-go/deepseek-v4.1-flash", "pi/deepseek-v4.1-flash"} {
+		if got := NormalizeFamily(raw); got != "deepseek" {
+			t.Errorf("NormalizeFamily(%q) = %q", raw, got)
+		}
+	}
+	for _, source := range []SessionLog{{}, sess} {
+		if len(source.Entries) > 0 {
+			source.Entries = slices.Clone(source.Entries)
+			source.Entries[1].Model = "opencode-go/deepseek-v4.1-flash"
+		}
+		got, err := ResolveAuthorProvenance(f.repo, pkt, source, "deepseek")
+		if err != nil || !slices.Equal(got, []string{"deepseek"}) {
+			t.Fatalf("declared/transcript DeepSeek: %v, %v", got, err)
+		}
+	}
+	gitRun("add", f.planRel)
+	gitRun("commit", "-m", "Plan co-author\n\nCo-authored-by: pi/deepseek-v4.1-flash")
+	mixed, err := ResolveAuthorProvenance(f.repo, pkt, sess, "google,deepseek")
+	if err != nil || !slices.Equal(mixed, []string{"deepseek", "google"}) {
+		t.Fatalf("Git plus transcript: %v, %v", mixed, err)
+	}
+	seats, degraded, err := SelectPanelSeats(testSeats(), nil, fullQuota(), mixed, false, 2)
+	if err != nil || degraded || len(seats) != 2 || slices.Contains(mixed, seats[0].Family) || slices.Contains(mixed, seats[1].Family) {
+		t.Fatalf("co-author selected: %+v, %v", seats, err)
+	}
+
 	// Author families excluded -> QUOTA_EMPTY if only author family has quota.
 	onlyGoogleQuota := map[string]int{"agy/gemini-4-neon": 90}
 	_, err = SelectSeat(testSeats(), nil, onlyGoogleQuota, []string{"google"}, false)
@@ -339,7 +370,7 @@ func TestD88WholePacketOpenAIExclusion(t *testing.T) {
 		t.Fatalf("expected openai seat for normal packet, got %+v err=%v", seat, err)
 	}
 
-	// Trigger 1: security_audit: true in plan ticket -> excludes openai, picks devin/swe-2.1.
+	// Trigger 1: security_audit: true in plan ticket -> excludes OpenAI, prefers Flash.
 	secPlan := `{"plan_id":"p2","project":"darkfactory","profile":"feature","spec_path":"docs/spec.md","tickets":[{"id_ref":"T1","title":"Audit","dod":"Done","allowed_paths":["v3/internal/foo.go"],"security_audit":true}]}`
 	fSec := setupFixture(t, secPlan, "", "")
 	pktSec, err := ReadPacket(fSec.repo, fSec.project, fSec.specRel, fSec.planRel, fSec.tickRel)
@@ -350,8 +381,8 @@ func TestD88WholePacketOpenAIExclusion(t *testing.T) {
 		t.Fatalf("expected security_audit ticket to trigger D-88")
 	}
 	seatSec, err := SelectSeat(testSeats(), nil, fullQuota(), []string{"google"}, true)
-	if err != nil || seatSec.Family == "openai" || seatSec.Model != "swe-2.1" {
-		t.Fatalf("expected devin/swe-2.1 when D-88 active, got %+v err=%v", seatSec, err)
+	if err != nil || seatSec.Family != "deepseek" || seatSec.Model != "deepseek-v4.1-flash" {
+		t.Fatalf("expected Flash when D-88 active, got %+v err=%v", seatSec, err)
 	}
 
 	onlyOpenAI := map[string]int{"codex/gpt-6.3-astra": 95}
@@ -486,6 +517,7 @@ func TestOpenAIReviewPiAgentDirAndWrapper(t *testing.T) {
 			f := setupFixture(t, "", "", "")
 			rpc := &mockHerdrRPC{verdictOut: ReviewOutput{Status: "pass", Summary: "ok"}}
 			cfg := f.baseConfig(HerdrExecutor{RPC: rpc})
+			cfg.Seats = cfg.Seats[:1] // inspect only the OpenAI wrapper
 			cfg.Home, cfg.PiRunnerBin, cfg.PiCodexBin = tc.home, tc.primary, legacy
 			res, err := Run(context.Background(), cfg, Request{
 				SpecPath: f.specRel, PlanPath: f.planRel, TicketsPath: f.tickRel,
@@ -1045,7 +1077,10 @@ func TestRound1ReviseDecideRound2PassAndAntiReset(t *testing.T) {
 
 	// Round 1: revise with F1 (User decision needed) and F2 (Author fix).
 	execR1 := &stubExecutor{
-		fn: func(_ context.Context, _ ExecuteRequest) (ReviewOutput, string, error) {
+		fn: func(_ context.Context, req ExecuteRequest) (ReviewOutput, string, error) {
+			if req.Seat.Family != "openai" {
+				return ReviewOutput{Status: "pass", Summary: "No other blockers"}, req.RunID, nil
+			}
 			return ReviewOutput{
 				Status:  "revise",
 				Summary: "Two findings must be resolved before implementation",
@@ -1074,11 +1109,14 @@ func TestRound1ReviseDecideRound2PassAndAntiReset(t *testing.T) {
 	}
 
 	// Verify 0600 permanent report and immutable snapshots exist.
-	round1Dir := filepath.Join(f.store, f.project, res1.CaseID, "round-1")
+	round1Dir := filepath.Join(f.store, res1.CaseID, "r1", res1.Run.ID)
+	if st, err := os.Stat(round1Dir); err != nil || st.Mode().Perm() != 0700 {
+		t.Fatalf("expected private invocation directory, got %v, %v", st, err)
+	}
 	for _, name := range []string{"report.json", "spec.snapshot", "plan.snapshot", "tickets.snapshot"} {
 		st, statErr := os.Stat(filepath.Join(round1Dir, name))
 		if statErr != nil || st.Mode().Perm() != 0600 {
-			t.Fatalf("expected 0600 artifact %s, err=%v mode=%v", name, statErr, st.Mode().Perm())
+			t.Fatalf("expected 0600 artifact %s, err=%v stat=%v", name, statErr, st)
 		}
 	}
 
@@ -1213,7 +1251,7 @@ func TestRound1ReviseDecideRound2PassAndAntiReset(t *testing.T) {
 	execR2 := &stubExecutor{
 		fn: func(_ context.Context, req ExecuteRequest) (ReviewOutput, string, error) {
 			if !strings.Contains(req.Prompt, d2.Outcome) || !strings.Contains(req.Prompt, d2.ChoiceText) || !strings.Contains(req.Prompt, d2.Reason) {
-				t.Fatalf("expected verbatim owner decision in Stage 3 prompt, got:\n%s", req.Prompt)
+				return ReviewOutput{}, "", errors.New("missing verbatim owner decision in Stage 3 prompt")
 			}
 			return ReviewOutput{
 				Status:  "pass",
@@ -1338,6 +1376,9 @@ func TestRoundCapHandoffAndColdReplay(t *testing.T) {
 		t.Run(after, func(t *testing.T) {
 			f := setupFixture(t, "", "", "")
 			executor := &stubExecutor{fn: func(_ context.Context, req ExecuteRequest) (ReviewOutput, string, error) {
+				if req.Round == 1 && req.Seat.Family != "openai" {
+					return ReviewOutput{Status: "pass", Summary: "No other blockers"}, req.RunID, nil
+				}
 				finding := book.SpecFinding{ID: "F", Status: "open", ResolutionMarker: "User decision needed"}
 				if req.Round > 1 {
 					finding.Status, finding.EvidenceRef = "still_open", "spec section 2"
@@ -1431,7 +1472,7 @@ func TestRoundCapHandoffAndColdReplay(t *testing.T) {
 			}
 			defer cold.Close()
 			s, err := cold.View(0)
-			if err != nil || len(s.SpecReviews) != 7 || len(s.Runs) != 7 || s.SpecReviews[last.ID].PreviousID != first.ID || s.SpecReviews[last.ID].Status != "pass" {
+			if err != nil || len(s.SpecReviews) != 7 || len(s.Runs) != 14 || s.SpecReviews[last.ID].PreviousID != first.ID || s.SpecReviews[last.ID].Status != "pass" {
 				t.Fatalf("cold replay: %d reviews, %d runs, err=%v", len(s.SpecReviews), len(s.Runs), err)
 			}
 			if book.HasApprovedRoundCapReset(s, f.project, "A", s.SpecReviews["SR5"], last.At) {
@@ -1522,7 +1563,9 @@ func TestRunRechecksCapAndResetInTransaction(t *testing.T) {
 				}
 				return ReviewOutput{Status: "pass", Summary: "late"}, "tab", nil
 			}}
-			_, err := Run(t.Context(), f.baseConfig(executor), f.reviewRequest(tc.caseID))
+			cfg := f.baseConfig(executor)
+			cfg.Seats = cfg.Seats[:1] // one concurrent Book mutation
+			_, err := Run(t.Context(), cfg, f.reviewRequest(tc.caseID))
 			assertFaultCode(t, err, tc.code)
 			s, err := f.book.View(0)
 			if err != nil || executor.callCount != 1 || len(s.Runs) != 0 || len(s.SpecReviews) != MaxSpecReviewRounds {
@@ -1532,41 +1575,352 @@ func TestRunRechecksCapAndResetInTransaction(t *testing.T) {
 	}
 }
 
+func panelPass(_ context.Context, req ExecuteRequest) (ReviewOutput, string, error) {
+	return ReviewOutput{Status: "pass", Summary: "All clear"}, req.RunID, nil
+}
+
+func TestPanelSizePolicy(t *testing.T) {
+	for _, profile := range []string{book.ProfileQuick, book.ProfileFeature, book.ProfileHardened, book.ProfileResearch} {
+		t.Run(profile, func(t *testing.T) {
+			f := setupFixture(t, fmt.Sprintf(`{"profile":%q}`, profile), "", "")
+			executor := &stubExecutor{fn: panelPass}
+			cfg := f.baseConfig(executor)
+			req := f.reviewRequest("A")
+			req.Write = false
+			for _, n := range []int{-1, 0, 1, 2, 3} {
+				req.PanelSize = n
+				res, err := Run(t.Context(), cfg, req)
+				if n < 0 || n > 2 || n == 1 && profile != book.ProfileQuick {
+					assertFaultCode(t, err, "SPEC_REVIEW_PANEL_INVALID")
+					continue
+				}
+				want := n
+				if want == 0 {
+					want = 2
+				}
+				if err != nil || !res.DryRun || res.PanelDegraded || res.PanelSize != want || len(res.SelectedSeats) != want ||
+					res.SelectedSeat != res.SelectedSeats[0] || len(res.Runs) != want || res.Run != nil || res.Runs[0].ID != "" {
+					t.Fatalf("--panel %d: %+v err=%v", n, res, err)
+				}
+			}
+			if executor.callCount != 0 {
+				t.Fatal("dry run launched a seat")
+			}
+			req.Write, req.PanelSize = true, 1
+			degraded := profile != book.ProfileQuick
+			if degraded {
+				req.PanelSize = 2
+				cfg.Quota = map[string]int{"codex/gpt-6.3-astra": 10, "pi/deepseek-v4.1-flash": 4, "agy/gemini-4-neon": 90}
+			}
+			res, err := Run(t.Context(), cfg, req)
+			if err != nil || res.PanelDegraded != degraded || res.SpecReview.PanelDegraded != degraded || res.PanelSize != 1 ||
+				res.SpecReview.PanelSize != 1 || len(res.SpecReview.Members) != 1 || len(res.Runs) != 1 || executor.callCount != 1 {
+				t.Fatalf("single reviewer: %+v err=%v", res, err)
+			}
+		})
+	}
+}
+
+func TestPanelFallbackAndIndependence(t *testing.T) {
+	seats := append(testSeats(), runtime.Seat{Provider: "pi", Family: "openai", Model: "gpt-6.3-astra"})
+	quota := fullQuota()
+	quota["pi/gpt-6.3-astra"] = 90
+	roles := map[string][]string{"spec_review": {"codex", "pi/gpt-6.3-astra"}, "arbiter": {"pi/deepseek-v4.1-flash", "agy"}}
+	got, degraded, err := SelectPanelSeats(seats, roles, quota, []string{"google"}, false, 2)
+	if err != nil || degraded || len(got) != 2 || got[0].Family != "openai" || got[1].Family != "deepseek" {
+		t.Fatalf("second seat must use an independent arbiter: %+v, %v", got, err)
+	}
+	got, degraded, err = SelectPanelSeats(seats, roles, quota, nil, true, 2)
+	if err != nil || degraded || len(got) != 2 || got[0].Family != "deepseek" || got[1].Family != "google" {
+		t.Fatalf("audit exclusions must cover both seats: %+v, %v", got, err)
+	}
+	delete(roles, "arbiter")
+	got, degraded, err = SelectPanelSeats(seats, roles, quota, nil, false, 2)
+	if err != nil || !degraded || len(got) != 1 {
+		t.Fatalf("two providers of one family must degrade: %+v, %v", got, err)
+	}
+	_, _, err = SelectPanelSeats(seats, roles, quota, nil, true, 2)
+	assertFaultCode(t, err, "QUOTA_EMPTY")
+}
+
+func TestConcurrentPanelProvenanceAndConvergence(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("AGENT_CATALOG_ROOT", "")
+	f := setupFixture(t, "", "", "")
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	entered := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
+	var stages [2]string
+	defects := []book.SpecFinding{
+		{ID: "F1", Category: "Requirements conflict", ResolutionMarker: "User decision needed", Status: "open", EvidenceRef: "spec section 1"},
+		{ID: "F1", Category: "Requirements gap", ResolutionMarker: "Author fix", Status: "open", EvidenceRef: "plan ticket 2"},
+	}
+	executor := &stubExecutor{fn: func(ctx context.Context, req ExecuteRequest) (ReviewOutput, string, error) {
+		i, status := 0, "revise"
+		if req.Seat.Family == "deepseek" {
+			i, status = 1, "block"
+		}
+		rpc := &mockHerdrRPC{writeFile: true, verdictOut: ReviewOutput{Status: status, Summary: req.Seat.Model, Findings: []book.SpecFinding{defects[i]}}}
+		rpc.onRun = func(params map[string]any) {
+			argv := params["argv"].([]string)
+			if !slices.Contains(argv, "bwrap-ro") || params["labels"].(map[string]string)["df.run"] != req.RunID {
+				t.Errorf("incorrect sandbox or run binding for %s", req.RunID)
+			}
+			stages[i] = params["env"].(map[string]string)["DF_SPEC_REVIEW_OUT"]
+			close(entered[i])
+			select {
+			case <-entered[1-i]: // a sequential launch cannot cross this barrier
+			case <-ctx.Done():
+				t.Error("other seat never reached terminal.run")
+			}
+		}
+		return (HerdrExecutor{RPC: rpc, SkipBinLookup: true}).Execute(ctx, req)
+	}}
+	cfg := f.baseConfig(executor)
+	cfg.Machine, cfg.TerminalMachines = "default", map[string]string{"pi": "second"}
+	res, err := Run(ctx, cfg, f.reviewRequest("A"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sr := res.SpecReview
+	if res.PanelSize != 2 || res.PanelDegraded || len(res.Runs) != 2 || res.Run == nil || *res.Run != res.Runs[0] ||
+		res.SelectedSeat != res.SelectedSeats[0] || sr.RunID != res.Run.ID || sr.PanelSize != 2 || len(sr.Members) != 2 ||
+		sr.Status != "block" || sr.OpenFindings != 2 || len(sr.Findings) != 2 || stages[0] == stages[1] || res.Runs[0].Tab == res.Runs[1].Tab {
+		t.Fatalf("incomplete panel: %+v", res)
+	}
+	state, err := f.book.View(0)
+	if err != nil || len(state.Runs) != 2 || len(state.SpecReviews) != 1 || state.Seq != 2 {
+		t.Fatalf("panel not in one Book event: runs=%d reviews=%d seq=%d err=%v", len(state.Runs), len(state.SpecReviews), state.Seq, err)
+	}
+	for i, run := range res.Runs {
+		m, got := sr.Members[i], sr.Findings[i]
+		runPattern := regexp.MustCompile(fmt.Sprintf(`^sr-A-r1-s%d-[a-f0-9]{12}$`, i+1))
+		if !runPattern.MatchString(run.ID) || state.Runs[run.ID] != run || run.Role != "spec_review" || run.ManifestSHA256 != sr.ManifestSHA256 ||
+			run.Family != []string{"openai", "deepseek"}[i] || run.Machine != []string{"default", "second"}[i] || !strings.Contains(run.Tab, run.ID) ||
+			m.RunID != run.ID || m.Family != run.Family || m.Status != []string{"revise", "block"}[i] || m.OpenFindings != 1 || m.Summary != run.Model {
+			t.Fatalf("seat %d receipt: %+v, %+v", i, m, run)
+		}
+		want := defects[i]
+		if got.ID != fmt.Sprintf("F1-s%d", i+1) || got.Category != want.Category || got.ResolutionMarker != want.ResolutionMarker || got.EvidenceRef != want.EvidenceRef ||
+			!slices.Equal(got.RunIDs, []string{run.ID}) || !slices.Equal(got.FoundBy, []string{run.Family + "/" + run.Model}) {
+			t.Fatalf("defect collapsed or misattributed: %+v", got)
+		}
+	}
+	raw, err := os.ReadFile(filepath.Join(f.store, sr.ReportRelPath))
+	if err != nil || sha256Hex(raw) != sr.ReportSHA256 {
+		t.Fatalf("report hash mismatch: %v", err)
+	}
+	var report struct {
+		Size     int                     `json:"panel_size"`
+		Degraded *bool                   `json:"panel_degraded"`
+		Members  []book.SpecReviewMember `json:"members"`
+		Findings []struct {
+			FoundBy []string `json:"found_by"`
+			RunIDs  []string `json:"run_ids"`
+		} `json:"findings"`
+	}
+	if err := json.Unmarshal(raw, &report); err != nil || report.Size != 2 || report.Degraded == nil || *report.Degraded ||
+		!slices.Equal(report.Members, sr.Members) || len(report.Findings) != 2 || !slices.Equal(report.Findings[1].RunIDs, sr.Findings[1].RunIDs) ||
+		!slices.Equal(report.Findings[0].FoundBy, sr.Findings[0].FoundBy) {
+		t.Fatalf("missing report provenance: %+v, %v", report, err)
+	}
+
+	// Now both IDs are canonical. One seat still objects, and the other
+	// cites an owner decision. Preserve both notes and only count one open ID.
+	d := f.decideForA(t, "F1-s1", "approved", 0)
+	cfg.Executor = &stubExecutor{fn: func(_ context.Context, req ExecuteRequest) (ReviewOutput, string, error) {
+		for _, defect := range sr.Findings {
+			if !strings.Contains(req.Prompt, "ID="+defect.ID) || !strings.Contains(req.Prompt, defect.EvidenceRef) {
+				return ReviewOutput{}, "", errors.New("next round lost the disambiguated ID or evidence")
+			}
+		}
+		status, first, second, marker := "pass", "dismissed", "fixed", "Author fix"
+		if req.Seat.Family == "deepseek" {
+			status, first, second, marker = "revise", "fixed", "still_open", "User decision needed"
+		}
+		return ReviewOutput{Status: status, Summary: "updated", Findings: []book.SpecFinding{
+			{ID: "F1-s2", Status: second, ResolutionMarker: marker, EvidenceRef: "see plan"},
+			{ID: "F1-s1", Status: first, EvidenceRef: d.ID + ": " + strings.Repeat("界", 3000)},
+		}}, req.RunID, nil
+	}}
+	r2, err := Run(ctx, cfg, f.reviewRequest("A"))
+	if err != nil || r2.SpecReview.Status != "revise" || r2.SpecReview.OpenFindings != 1 || len(r2.SpecReview.Findings) != 2 {
+		t.Fatalf("round 2: %+v err=%v", r2.SpecReview, err)
+	}
+	closed, open := r2.SpecReview.Findings[0], r2.SpecReview.Findings[1]
+	if closed.ID != "F1-s1" || closed.Status != "fixed" || closed.ResolutionMarker != "User decision needed" || extractDecisionRef(closed.EvidenceRef) != d.ID ||
+		len([]rune(closed.EvidenceRef)) > 4096 || !book.Clean(closed.EvidenceRef) || open.ID != "F1-s2" || open.Status != "still_open" || open.ResolutionMarker != "User decision needed" {
+		t.Fatalf("incorrect prior merge: %+v, %+v", closed, open)
+	}
+	for _, finding := range r2.SpecReview.Findings {
+		if !slices.Equal(finding.RunIDs, []string{r2.Runs[0].ID, r2.Runs[1].ID}) || len(finding.FoundBy) != 2 {
+			t.Fatalf("missing current votes: %+v", finding)
+		}
+		for i, run := range r2.Runs {
+			if finding.FoundBy[i] != run.Family+"/"+run.Model || !strings.Contains(finding.EvidenceRef, "["+finding.FoundBy[i]+"]") {
+				t.Fatalf("missing tagged note for %s", run.ID)
+			}
+		}
+	}
+}
+
+func TestPanelReservesFindingIDsBeforeRenaming(t *testing.T) {
+	runs := []book.Run{{ID: "one", Family: "a", Model: "m"}, {ID: "two", Family: "b", Model: "m"}}
+	plan := CasePlan{Prev: &book.SpecReview{Findings: []book.SpecFinding{{ID: "X-s2", Status: "open"}}}}
+	outputs := []ReviewOutput{
+		{Status: "revise", Summary: "one", Findings: []book.SpecFinding{{ID: "X", Status: "open"}, {ID: "X-s2", Status: "open", EvidenceRef: "not fixed"}}},
+		{Status: "revise", Summary: "two", Findings: []book.SpecFinding{{ID: "X", Status: "open"}, {ID: "X-s1", Status: "open"}, {ID: "X-s1-p1", Status: "open"}, {ID: "X-s2", Status: "dismissed", EvidenceRef: "disagree"}}},
+	}
+	got, err := AggregatePanelOutputs(book.State{}, "df", plan, runs, outputs, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, finding := range got.Findings {
+		ids = append(ids, finding.ID)
+	}
+	if !slices.Equal(ids, []string{"X-s2", "X-s1-p2", "X-s2-p1", "X-s1", "X-s1-p1"}) || got.OpenFindings != 5 || got.Findings[0].Status != "still_open" {
+		t.Fatalf("collision: %+v", got)
+	}
+}
+
+func TestPanelFailureCancelsSibling(t *testing.T) {
+	for _, code := range []string{"HERDR_INSPECT", "SPEC_REVIEW_TIMEOUT", "SPEC_REVIEW_OUTPUT", "SPEC_REVIEW_OPEN_FINDINGS"} {
+		t.Run(code, func(t *testing.T) {
+			f := setupFixture(t, "", "", "")
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			started, stopped := make(chan struct{}), make(chan struct{})
+			executor := &stubExecutor{fn: func(ctx context.Context, req ExecuteRequest) (ReviewOutput, string, error) {
+				if req.Seat.Family == "openai" {
+					close(started)
+					<-ctx.Done()
+					close(stopped)
+					return ReviewOutput{}, "", ctx.Err()
+				}
+				select {
+				case <-started:
+				case <-ctx.Done():
+					return ReviewOutput{}, "", ctx.Err()
+				}
+				switch code {
+				case "SPEC_REVIEW_OUTPUT":
+					out, err := ParseReviewOutput([]byte(`{"status":"pass","summary":"ok","findings":[{"ID":"F","Status":"fixed","RunIDs":["fake"]}]}`))
+					return out, "", err
+				case "SPEC_REVIEW_OPEN_FINDINGS":
+					return ReviewOutput{Status: "pass", Summary: "invalid", Findings: []book.SpecFinding{{ID: "F", Status: "open"}}}, "", nil
+				default:
+					return ReviewOutput{}, "", fault.New(code, "seat two failed")
+				}
+			}}
+			_, err := Run(ctx, f.baseConfig(executor), f.reviewRequest("A"))
+			assertFaultCode(t, err, code)
+			select {
+			case <-stopped:
+			default:
+				t.Fatal("controller did not wait for sibling cleanup")
+			}
+			s, err := f.book.View(0)
+			if ctx.Err() != nil || err != nil || len(s.Runs) != 0 || len(s.SpecReviews) != 0 {
+				t.Fatalf("panel failed to cancel atomically: ctx=%v runs=%d reviews=%d err=%v", ctx.Err(), len(s.Runs), len(s.SpecReviews), err)
+			}
+		})
+	}
+}
+
+func TestPanelRechecksMinorityDecisionAtCommit(t *testing.T) {
+	f := setupFixture(t, "", "", "")
+	if err := f.book.Change(0, "legacy", func(x *book.Tx) error {
+		f.nowMs = x.At
+		_, err := x.RecordSpecReview(book.SpecReview{CaseID: "A", Project: f.project, SpecPath: f.specRel, Round: 1, Status: "revise",
+			Findings: []book.SpecFinding{{ID: "F", Status: "open", ResolutionMarker: "User decision needed"}}})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	d := f.decideForA(t, "F", "approved", f.nowMs+600_000)
+	executor := &stubExecutor{fn: func(_ context.Context, req ExecuteRequest) (ReviewOutput, string, error) {
+		if req.Seat.Family == "openai" {
+			return ReviewOutput{Status: "pass", Summary: "closed", Findings: []book.SpecFinding{{ID: "F", Status: "fixed", EvidenceRef: d.ID}}}, req.RunID, nil
+		}
+		// The vote was valid at the injected review clock, but is expired by
+		// x.At. Validating just the still_open aggregate would miss this.
+		err := f.book.Change(d.ExpiresAt, "advance", func(x *book.Tx) error {
+			x.Put(book.Signal{ID: "clock", At: x.At})
+			return nil
+		})
+		return ReviewOutput{Status: "revise", Summary: "not fixed", Findings: []book.SpecFinding{{ID: "F", Status: "still_open", EvidenceRef: "missing detail"}}}, req.RunID, err
+	}}
+	_, err := Run(t.Context(), f.baseConfig(executor), f.reviewRequest("A"))
+	assertFaultCode(t, err, "OWNER_DECISION_EXPIRED")
+	if s, err := f.book.View(0); err != nil || len(s.Runs) != 0 || len(s.SpecReviews) != 1 {
+		t.Fatalf("partial panel commit: %v", err)
+	}
+}
+
+func TestPanelRejectsChangedManifest(t *testing.T) {
+	f := setupFixture(t, "", "", "")
+	executor := &stubExecutor{fn: func(ctx context.Context, req ExecuteRequest) (ReviewOutput, string, error) {
+		if req.Seat.Family == "deepseek" {
+			if err := os.WriteFile(filepath.Join(f.repo, f.specRel), []byte("modified"), 0600); err != nil {
+				return ReviewOutput{}, "", err
+			}
+		}
+		return panelPass(ctx, req)
+	}}
+	_, err := Run(t.Context(), f.baseConfig(executor), f.reviewRequest("A"))
+	assertFaultCode(t, err, "REPO_MUTATED")
+	if s, err := f.book.View(0); err != nil || len(s.SpecReviews) != 0 || len(s.Runs) != 0 {
+		t.Fatalf("mutated manifest committed: %v", err)
+	}
+}
+
 func TestConcurrentSameRoundFailsClosed(t *testing.T) {
 	f := setupFixture(t, "", "", "")
 
-	// Simulate another controller committing Round 1 while our Round 1 executor is running.
-	execRace := &stubExecutor{
-		fn: func(_ context.Context, _ ExecuteRequest) (ReviewOutput, string, error) {
-			if err := f.book.Change(0, "spec_review", func(x *book.Tx) error {
-				_, rErr := x.RecordSpecReview(book.SpecReview{
-					CaseID:       book.SpecReviewCaseID(f.project, f.specRel),
-					Project:      f.project,
-					Round:        1,
-					SpecPath:     f.specRel,
-					PlanPath:     f.planRel,
-					Status:       "pass",
-					OpenFindings: 0,
-					Summary:      "concurrent winner",
-				})
-				return rErr
-			}); err != nil {
-				return ReviewOutput{}, "", err
-			}
-			return ReviewOutput{
-				Status:  "pass",
-				Summary: "late writer",
-			}, "SpecReview R1", nil
-		},
+	// Hold one real controller at execution until its competitor has published.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	started, release := make(chan struct{}, 2), make(chan struct{})
+	slow := &stubExecutor{fn: func(ctx context.Context, req ExecuteRequest) (ReviewOutput, string, error) {
+		started <- struct{}{}
+		select {
+		case <-release:
+			return ReviewOutput{Status: "pass", Summary: "late writer"}, req.RunID, nil
+		case <-ctx.Done():
+			return ReviewOutput{}, "", ctx.Err()
+		}
+	}}
+	done := make(chan error, 1)
+	go func() {
+		_, err := Run(ctx, f.baseConfig(slow), f.reviewRequest("A"))
+		done <- err
+	}()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("late writer exited before the race: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
-
-	_, err := Run(context.Background(), f.baseConfig(execRace), Request{
-		SpecPath:  f.specRel,
-		PlanPath:  f.planRel,
-		SessionID: testSessionUUID,
-		Write:     true,
-	})
-	assertFaultCode(t, err, "SPEC_REVIEW_CONCURRENT_ROUND")
+	winner, err := Run(ctx, f.baseConfig(&stubExecutor{fn: panelPass}), f.reviewRequest("A"))
+	close(release)
+	lateErr := <-done
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertFaultCode(t, lateErr, "SPEC_REVIEW_CONCURRENT_ROUND")
+	s, err := f.book.View(0)
+	if err != nil || len(s.Runs) != 2 || len(s.SpecReviews) != 1 {
+		t.Fatalf("partial commit: runs=%d reviews=%d err=%v", len(s.Runs), len(s.SpecReviews), err)
+	}
+	sr := s.SpecReviews[winner.SpecReview.ID]
+	if sr.ReportSHA256 != winner.SpecReview.ReportSHA256 || sr.RunID != winner.Run.ID {
+		t.Fatalf("winner changed: %+v", sr)
+	}
+	if _, err := ResolveReviewBundle([]string{f.store}, true, sr.ReportRelPath, sr.ReportSHA256, sr.SpecSHA256, sr.PlanSHA256, sr.TicketsSHA256); err != nil {
+		t.Fatalf("loser overwrote winning report or snapshots: %v", err)
+	}
 }
 
 func TestCLISpecReviewFleetAndRepoMismatch(t *testing.T) {
@@ -1685,8 +2039,24 @@ projects:
 	if err := json.Unmarshal(outDry, &parsed); err != nil {
 		t.Fatalf("failed to decode CLI JSON output: %v\n%s", err, string(outDry))
 	}
-	if !parsed.DryRun || parsed.Round != 1 || parsed.SelectedSeat.Family != "openai" || parsed.ManifestSHA256 == "" {
+	if !parsed.DryRun || parsed.Round != 1 || parsed.SelectedSeat.Family != "openai" || parsed.ManifestSHA256 == "" ||
+		parsed.PanelSize != 1 || !parsed.PanelDegraded || !slices.Equal(parsed.SelectedSeats, []runtime.Seat{parsed.SelectedSeat}) || len(parsed.Runs) != 1 {
 		t.Fatalf("unexpected CLI dry-run result: %+v", parsed)
+	}
+	args := append(slices.Clone(cmdDry.Args[1:len(cmdDry.Args)-1]), "--panel", "1")
+	if out, err := exec.Command(bin, args...).CombinedOutput(); err == nil || !strings.Contains(string(out), "SPEC_REVIEW_PANEL_INVALID") {
+		t.Fatalf("feature --panel 1: %v %s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(f.repo, f.planRel), []byte(`{"profile":"quick"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	log := strings.ReplaceAll(string(rawLog), "gemini-4-neon", "opencode-go/deepseek-v4.1-flash")
+	if err := os.WriteFile(filepath.Join(homeBrain, "transcript_full.jsonl"), []byte(log), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(bin, append(args, "--author-family", "deepseek")...).CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "panel_size=1 panel_degraded=false seats=codex/gpt-6.3-astra") {
+		t.Fatalf("quick --panel 1: %v %s", err, out)
 	}
 }
 
@@ -2990,6 +3360,32 @@ func TestResolveReviewBundleContinuityAndFailClosed(t *testing.T) {
 	}
 	reportPayload := []byte(`{"status":"pass","summary":"verified"}` + "\n")
 	caseID := book.SpecReviewCaseID(f.project, f.specRel)
+
+	t.Run("legacy_round_and_immutable_invocation", func(t *testing.T) {
+		root := t.TempDir()
+		for _, dirs := range [][]string{{caseID, "r1"}, {caseID, "r1", "sr-primary"}} {
+			art, err := writeBundle(root, true, pktWithTickets, reportPayload, dirs...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := writeBundle(root, true, pktWithTickets, []byte("replacement"), dirs...); err == nil {
+				t.Fatal("bundle overwrite allowed")
+			}
+			bundle, err := ResolveReviewBundle([]string{root}, true, art.ReportRelPath, art.ReportSHA256,
+				pktWithTickets.SpecSHA256, pktWithTickets.PlanSHA256, pktWithTickets.TicketsSHA256)
+			if err != nil || bundle.ReportAbsPath != art.ReportAbsPath || bundle.TicketSnapPath != art.TicketSnapPath {
+				t.Fatalf("resolve %v: %+v err=%v", dirs, bundle, err)
+			}
+		}
+		if err := os.Symlink(filepath.Join(root, caseID, "r1"), filepath.Join(root, caseID, "r2")); err != nil {
+			t.Fatal(err)
+		}
+		_, err := writeBundle(root, true, pktWithTickets, reportPayload, caseID, "r2", "sr-symlink")
+		assertFaultCode(t, err, "STORE_PATH")
+		_, err = ResolveReviewBundle([]string{root}, true, caseID+"/r2/sr-primary/report.json", sha256Hex(reportPayload),
+			pktWithTickets.SpecSHA256, pktWithTickets.PlanSHA256, pktWithTickets.TicketsSHA256)
+		assertFaultCode(t, err, "SPEC_REVIEW_STALE")
+	})
 
 	t.Run("legacy_only_when_both_roots_exist", func(t *testing.T) {
 		home, err := filepath.EvalSymlinks(t.TempDir())
