@@ -47,6 +47,17 @@ func TestProfilesDeclarativeAndFailClosed(t *testing.T) {
 	}
 }
 
+func TestDefaultSimplify(t *testing.T) {
+	for profile, want := range map[string]bool{
+		ProfileFeature: true, ProfileHardened: true, ProfileQuick: false, ProfileResearch: false,
+		"": false, "unknown": false,
+	} {
+		if got := DefaultSimplify(profile); got != want {
+			t.Errorf("DefaultSimplify(%q) = %v, want %v", profile, got, want)
+		}
+	}
+}
+
 func TestReworkLimitOwnerChoices(t *testing.T) {
 	const text = "REWORK_LIMIT · Исчерпаны возвраты. Дать ещё 2 попытки или остановить задачу?"
 	sha := strings.Repeat("a", 40)

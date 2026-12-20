@@ -51,7 +51,7 @@ func ValidCodexBackend(mode string) bool {
 // provider="pi" and provider="codex" (with codex_backend="pi-persistent").
 // Quick profile workers and read-only roles ALWAYS return false.
 func shouldUsePiPersistent(j Job) bool {
-	if j.Role != "worker" || j.ReadOnly || j.Profile == book.ProfileQuick {
+	if !IsWritableRole(j.Role) || j.ReadOnly || j.Profile == book.ProfileQuick {
 		return false
 	}
 	return j.Effort == "persistent" ||
@@ -67,7 +67,7 @@ func shouldUsePiPersistent(j Job) bool {
 func RequiresNativeCodex(j Job, cfg Interactive) bool {
 	// Quick is always non-persistent; verified external isolation supplies
 	// the writable boundary even for a strict scope.
-	if cfg.ExternalSandbox && j.Role == "worker" && !j.ReadOnly && j.Profile == book.ProfileQuick {
+	if cfg.ExternalSandbox && IsWritableRole(j.Role) && !j.ReadOnly && j.Profile == book.ProfileQuick {
 		return false
 	}
 	if j.Effort == "persistent" {
@@ -77,11 +77,11 @@ func RequiresNativeCodex(j Job, cfg Interactive) bool {
 		if j.Profile == book.ProfileHardened {
 			return true
 		}
-		if !j.ReadOnly || j.Role == "worker" {
+		if !j.ReadOnly || IsWritableRole(j.Role) {
 			return true
 		}
 	}
-	if j.Role == "worker" && (j.ScopeMode == "strict" || j.Profile == book.ProfileHardened || j.Profile == book.ProfileResearch) {
+	if IsWritableRole(j.Role) && (j.ScopeMode == "strict" || j.Profile == book.ProfileHardened || j.Profile == book.ProfileResearch) {
 		return true
 	}
 	return false
@@ -96,7 +96,7 @@ func IsAutoPiCodexEligible(j Job, cfg Interactive) bool {
 	if j.ReadOnly {
 		return true
 	}
-	return cfg.ExternalSandbox && j.Role == "worker" && j.Profile == book.ProfileQuick
+	return cfg.ExternalSandbox && IsWritableRole(j.Role) && j.Profile == book.ProfileQuick
 }
 
 func validExecName(bin string) bool {
@@ -216,6 +216,14 @@ func resolveCodexRoute(j Job, cfg Interactive) (kind codexRouteKind, piBin strin
 	if policy == "" {
 		policy = CodexBackendCodex
 	}
+	// Hardened Pi reviewers cannot use bash to send a verdict. Keep the
+	// native read-only Codex sandbox, or deny a forced Pi backend.
+	if isSimplifyReview(j.Role) && j.Profile == book.ProfileHardened {
+		if explicitJob && (policy == CodexBackendPi || policy == CodexBackendPiPersistent) {
+			return codexRouteNative, "", book.ErrDenied
+		}
+		return codexRouteNative, "", nil
+	}
 	switch policy {
 	case CodexBackendCodex:
 		return codexRouteNative, "", nil
@@ -242,6 +250,9 @@ func resolveCodexRoute(j Job, cfg Interactive) (kind codexRouteKind, piBin strin
 			return codexRoutePiDirect, "pi", nil
 		}
 		if !ok {
+			if isSimplifyReview(j.Role) {
+				return codexRouteNative, "", book.ErrDenied
+			}
 			return codexRouteNative, "", nil
 		}
 		return codexRoutePiWrapper, resolved, nil
@@ -265,7 +276,7 @@ func resolveCodexRoute(j Job, cfg Interactive) (kind codexRouteKind, piBin strin
 			return codexRoutePiPersistent, resolved, nil
 		}
 		// Case 3: Quick/non-persistent writable worker -> native codex locally, non-persistent pi under ExternalSandbox.
-		if j.Role == "worker" && !j.ReadOnly {
+		if IsWritableRole(j.Role) && !j.ReadOnly {
 			if cfg.ExternalSandbox {
 				return codexRoutePiDirect, "pi", nil
 			}

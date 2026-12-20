@@ -436,6 +436,200 @@ func TestGreenRebasedCannotSkipL2(t *testing.T) {
 	}
 }
 
+// Insert Simplify after both arbiters, before any rebase. Each phase starts
+// exactly at the previous phase's end so a one-tick overlap must fail.
+func seedSimplifiedState(t *testing.T, rebase bool) (book.State, book.Proof) {
+	t.Helper()
+	s, p := seedArbitratedState(t)
+	original, target := p.SHA, strings.Repeat("7", 40)
+	if rebase {
+		p = rebaseProof(s, p)
+		p.ReviewedSHA = target
+	} else {
+		p.SHA, p.Hygiene = target, target
+	}
+	p.SimplifiedFrom, p.SimplifyDiffSHA256 = original, strings.Repeat("8", 64)
+	p.SimplifyFinder, p.SimplifyApply, p.SimplifyCheck = "find", "apply", "verify"
+	task := s.Tasks[p.Task]
+	task.SHA, task.Simplify, task.Simplification = p.SHA, true, "done"
+	task.SimplificationAttempted, task.SimplifyApplyStarted = true, true
+	task.SimplifiedFromSHA, task.SimplifyDiffSHA256 = original, p.SimplifyDiffSHA256
+	task.SimplifyFinderRunID, task.SimplifyApplyRunID, task.SimplifyCheckRunID = "find", "apply", "verify"
+	s.Tasks[p.Task] = task
+
+	at := s.Runs[p.SpecArbiter].End
+	add := func(template, id, role, verdict, sha string) {
+		r := s.Runs[template]
+		r.ID, r.Role, r.Verdict, r.SHA = id, role, verdict, sha
+		r.Start, r.End = at, at+10
+		at = r.End
+		s.Runs[id] = r
+	}
+	add(p.L2, "find", "simplify_finder", "REQUEST_CHANGES", original)
+	add(p.Worker, "apply", "simplify_apply", "DONE", target)
+	ids := strings.Split(p.L1, ",")
+	slices.Reverse(ids)
+	for i, id := range ids {
+		f := s.Checks[id]
+		ids[i] = "S" + id
+		f.ID, f.Run, f.SHA = ids[i], ids[i], target
+		s.Checks[f.ID] = f
+		add(id, f.ID, "check", "DONE", target)
+	}
+	p.SimplifyL1 = strings.Join(ids, ",")
+	add(p.L2, "verify", "simplify_check", "APPROVE", target)
+	if rebase {
+		for id := range strings.SplitSeq(p.RebaseL1, ",") {
+			add(id, id, "check", "DONE", p.SHA)
+		}
+	}
+	p.At = at
+	return s, p
+}
+
+func TestGreenTransformationChains(t *testing.T) {
+	for _, rebase := range []bool{false, true} {
+		s, p := seedArbitratedState(t)
+		if rebase {
+			p = rebaseProof(s, p)
+		}
+		if !Green(s, p) {
+			t.Fatalf("ordinary chain rejected (rebase=%t)", rebase)
+		}
+		task := s.Tasks[p.Task]
+		task.Simplification, task.SimplificationAttempted, task.SimplifyFinderRunID = "skipped", true, "no-edits"
+		s.Tasks[p.Task] = task
+		if !Green(s, p) {
+			t.Fatal("skipped Simplify must retain the original green chain")
+		}
+		s, p = seedSimplifiedState(t, rebase)
+		if !Green(s, p) {
+			t.Fatalf("simplified chain rejected (rebase=%t)", rebase)
+		}
+		p.At = 0
+		if !Green(s, p) {
+			t.Fatal("provisional simplified chain rejected")
+		}
+	}
+}
+
+func TestGreenSimplifyAllOrNone(t *testing.T) {
+	fields := func(p *book.Proof) []*string {
+		return []*string{&p.SimplifiedFrom, &p.SimplifyFinder, &p.SimplifyApply, &p.SimplifyL1, &p.SimplifyCheck, &p.SimplifyDiffSHA256}
+	}
+	plain, original := seedDualState(t)
+	s, p := seedSimplifiedState(t, false)
+	for i, field := range fields(&p) {
+		q := original
+		*fields(&q)[i] = *field
+		if Green(plain, q) {
+			t.Errorf("accepted lone Simplify field %d", i)
+		}
+		q = p
+		*fields(&q)[i] = ""
+		if Green(s, q) {
+			t.Errorf("accepted missing Simplify field %d", i)
+		}
+	}
+	for name, change := range map[string]func(*book.Task, *book.Proof){
+		"not attempted": func(t *book.Task, _ *book.Proof) { t.SimplificationAttempted = false },
+		"not verified":  func(t *book.Task, _ *book.Proof) { t.Simplification = "pending" },
+		"from":          func(t *book.Task, _ *book.Proof) { t.SimplifiedFromSHA = p.Main },
+		"digest":        func(t *book.Task, _ *book.Proof) { t.SimplifyDiffSHA256 = strings.Repeat("1", 64) },
+		"short digest":  func(t *book.Task, q *book.Proof) { t.SimplifyDiffSHA256, q.SimplifyDiffSHA256 = p.SHA, p.SHA },
+		"invalid digest": func(t *book.Task, q *book.Proof) {
+			q.SimplifyDiffSHA256 = strings.Repeat("z", 64)
+			t.SimplifyDiffSHA256 = q.SimplifyDiffSHA256
+		},
+		"finder id":     func(t *book.Task, _ *book.Proof) { t.SimplifyFinderRunID = "other" },
+		"apply id":      func(t *book.Task, _ *book.Proof) { t.SimplifyApplyRunID = "other" },
+		"check id":      func(t *book.Task, _ *book.Proof) { t.SimplifyCheckRunID = "other" },
+		"early receipt": func(_ *book.Task, q *book.Proof) { q.At-- },
+		"old hygiene":   func(_ *book.Task, q *book.Proof) { q.Hygiene = q.SimplifiedFrom },
+	} {
+		task, q := s.Tasks[p.Task], p
+		change(&task, &q)
+		s.Tasks[p.Task] = task
+		if Green(s, q) {
+			t.Errorf("accepted %s", name)
+		}
+		s, p = seedSimplifiedState(t, false)
+	}
+	// Put the proof on a row that would otherwise permit L2Skipped.
+	task := s.Tasks[p.Task]
+	task.Stage3Required, task.Profile, task.RequireSpecReview = false, book.ProfileQuick, false
+	s.Tasks[p.Task], s.Projects[task.Project] = task, book.Project{ID: task.Project}
+	p.L2Skipped, p.L2, p.L2Spec, p.Arbiter, p.SpecArbiter = true, "", "", "", ""
+	if Green(s, p) {
+		t.Fatal("accepted Simplify on a legacy quick L2 skip")
+	}
+}
+
+func TestGreenSimplifyRunBindings(t *testing.T) {
+	s, p := seedSimplifiedState(t, true)
+	for id, r := range s.Runs {
+		for name, change := range map[string]func(*book.Run){
+			"wrong sha":      func(v *book.Run) { v.SHA = p.Main },
+			"wrong manifest": func(v *book.Run) { v.ManifestSHA256 = "" },
+			"other attempt":  func(v *book.Run) { v.AttemptID = "previous" },
+			"other task":     func(v *book.Run) { v.Task = "T02" },
+			"failed":         func(v *book.Run) { v.Status = "fail" },
+			"wrong role":     func(v *book.Run) { v.Role = "teamlead" },
+		} {
+			bad := r
+			change(&bad)
+			s.Runs[id] = bad
+			if Green(s, p) {
+				t.Errorf("accepted %s on %s", name, id)
+			}
+			s.Runs[id] = r
+		}
+	}
+	for _, id := range []string{"find", "apply", "SC2", "SC1", "verify", "R1", "R2"} {
+		r := s.Runs[id]
+		r.Start--
+		s.Runs[id] = r
+		if Green(s, p) {
+			t.Errorf("accepted overlapping %s", id)
+		}
+		r.Start++
+		s.Runs[id] = r
+	}
+	for id, verdict := range map[string]string{"find": "APPROVE", "apply": "APPROVE", "verify": "REQUEST_CHANGES"} {
+		old := s.Runs[id]
+		r := old
+		r.Verdict = verdict
+		s.Runs[id] = r
+		if Green(s, p) {
+			t.Errorf("accepted %s verdict on %s", verdict, id)
+		}
+		s.Runs[id] = old
+	}
+	for _, checks := range []string{"SC1", "SC1,SC1", "SC1,SC2", "C1,C2", "R1,R2"} {
+		q := p
+		q.SimplifyL1 = checks
+		if Green(s, q) {
+			t.Errorf("accepted invalid simplified check list %q", checks)
+		}
+	}
+	for _, id := range []string{"SC1", "R1"} {
+		old := s.Checks[id]
+		f := old
+		f.Path = "replacement"
+		s.Checks[id] = f
+		if Green(s, p) {
+			t.Errorf("accepted path drift on %s", id)
+		}
+		s.Checks[id] = old
+	}
+	check, apply := s.Runs[p.SimplifyCheck], s.Runs[p.SimplifyApply]
+	check.Provider, check.Family, check.Model = apply.Provider, apply.Family, apply.Model
+	s.Runs[check.ID] = check
+	if Green(s, p) {
+		t.Fatal("accepted the apply family checking its own edits")
+	}
+}
+
 func TestRecordRecoveryFullTenFieldInheritance(t *testing.T) {
 	b, err := book.Open(filepath.Join(t.TempDir(), "store", "book.db"))
 	if err != nil {

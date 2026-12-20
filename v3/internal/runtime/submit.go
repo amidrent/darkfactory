@@ -36,6 +36,7 @@ type Submission struct {
 	Command, Run, SHA, Evidence, Verdict, Finding, Dir string
 	Steps                                              []Step
 	Bundle                                             []byte `json:",omitempty"`
+	NoChanges                                          bool   `json:",omitempty"`
 }
 type response struct {
 	OK      bool
@@ -127,6 +128,9 @@ func (j Job) validatePinned(v Submission, gitDir string) (Result, error) {
 	if v.Run != j.ID || j.Tree != v.Dir {
 		return Result{}, fault.New("RUN_BINDING", "Use the current run ID and run df3 from its worktree root")
 	}
+	if v.NoChanges && (v.Command != "submit" || j.Role != "simplify_apply" || v.SHA != j.SHA || len(v.Bundle) != 0) {
+		return Result{}, fault.New("GIT_ANCESTRY", "Only an unchanged simplify_apply may omit the candidate commit")
+	}
 	switch {
 	case v.Command == "verdict" && v.Verdict == "LIMIT":
 		r.Verdict = "LIMIT"
@@ -136,19 +140,30 @@ func (j Job) validatePinned(v Submission, gitDir string) (Result, error) {
 		}
 		r.Verdict = "DONE"
 		r.Steps = v.Steps
-	case v.Command == "submit" && j.Role == "worker":
+	case v.Command == "submit" && IsWritableRole(j.Role) && !j.ReadOnly:
 		r.Evidence = fault.Summary(v.Evidence, 1800)
 		if r.Evidence == "" || !ModelsAllowed(r.Evidence) {
 			return Result{}, fault.New("SUBMIT_EVIDENCE", "Provide a short --evidence summary of commands and results without private data")
 		}
 		r.Verdict = "DONE"
 		r.SHA = v.SHA
-	case v.Command == "verdict" && (j.Role == "critic" || j.Role == "spec_critic" || j.Role == "arbiter"):
+		r.NoChanges = j.Role == "simplify_apply" && v.SHA == j.SHA
+	case v.Command == "verdict" && IsReviewRole(j.Role) && j.ReadOnly:
 		switch v.Verdict {
-		case "APPROVE", "DEADLOCK":
+		case "APPROVE":
+			if isSimplifyReview(j.Role) && v.Finding != "" {
+				return Result{}, fault.New("REVIEW_FINDING", "Use REQUEST_CHANGES when reporting a finding")
+			}
+		case "DEADLOCK":
+			if isSimplifyReview(j.Role) {
+				return Result{}, fault.New("REVIEW_VALUE", "Simplify requires APPROVE or REQUEST_CHANGES")
+			}
 		case "REQUEST_CHANGES":
 			r.Finding = fault.Summary(v.Finding, 2400)
-			if !ModelsAllowed(r.Finding) || !strings.HasPrefix(r.Finding, "P0 ") && !strings.HasPrefix(r.Finding, "P1 ") {
+			if r.Finding == "" {
+				return Result{}, fault.New("REVIEW_FINDING", "Provide a clean non-empty --finding")
+			}
+			if !isSimplifyReview(j.Role) && (!ModelsAllowed(r.Finding) || !strings.HasPrefix(r.Finding, "P0 ") && !strings.HasPrefix(r.Finding, "P1 ")) {
 				return Result{}, fault.New("REVIEW_FINDING", "Give a concrete --finding beginning with P0 or P1 followed by a space")
 			}
 		default:
@@ -159,6 +174,9 @@ func (j Job) validatePinned(v Submission, gitDir string) (Result, error) {
 		return Result{}, fault.New("ROLE_MISMATCH", "This command is not assigned to your role. Use dfc context")
 	}
 	warning, err := j.checkReceiptPinned(r, gitDir)
+	if err == nil && v.Command == "submit" && j.Role == "worker" && v.SHA == j.SHA {
+		return Result{}, fault.New("GIT_ANCESTRY", "The candidate must strictly descend from the assigned commit")
+	}
 	r.Warning = warning
 	return r, err
 }
@@ -244,6 +262,26 @@ func buildConfinedBundle(ctx context.Context, dir string) ([]byte, error) {
 	return data, nil
 }
 
+// Confined Git has its own HEAD and index. Verify them here, then let the
+// mailbox independently authorize the role and check the pinned host checkout.
+func prepareConfinedSubmission(ctx context.Context, v *Submission) error {
+	base, ok := envCompatStrict("DF_BASE_SHA", "DF3_BASE_SHA")
+	if ok && objectID.MatchString(base) && v.SHA == base {
+		head, err := confinedGit(ctx, v.Dir, "rev-parse", "HEAD")
+		if err != nil || head != base {
+			return fault.New("DIRTY_TREE", "Submit the full current HEAD")
+		}
+		if status, err := confinedGit(ctx, v.Dir, "status", "--porcelain=v1", "--untracked-files=all"); err != nil || status != "" {
+			return fault.New("DIRTY_TREE", "An unchanged submission requires a clean checkout")
+		}
+		v.NoChanges = true
+		return nil
+	}
+	bundle, err := buildConfinedBundle(ctx, v.Dir)
+	v.Bundle = bundle
+	return err
+}
+
 func Send(ctx context.Context, v Submission, w io.Writer) error {
 	socket, sockOK := envCompatStrict("DF_RUN_RECEIPT", "DF3_RUN_RECEIPT")
 	key, keyOK := envCompatStrict("DF_RUN_PROOF", "DF3_RUN_PROOF")
@@ -263,11 +301,9 @@ func Send(ctx context.Context, v Submission, w io.Writer) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	if v.Command == "submit" && confinedGit == "1" && len(v.Bundle) == 0 {
-		bundle, err := buildConfinedBundle(ctx, v.Dir)
-		if err != nil {
+		if err := prepareConfinedSubmission(ctx, &v); err != nil {
 			return err
 		}
-		v.Bundle = bundle
 	}
 	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", socket)
 	if err != nil {
@@ -477,10 +513,9 @@ func (m *mailbox) fetchConfinedBundle(j Job, v Submission, tempRef string) error
 	return err
 }
 
-// syncPinnedIndex holds Git's own HEAD and referent locks from verification
-// through index sync and publication. A process-local mutex or an unlocked
-// rev-parse would not serialize us against an independent git commit.
-func syncPinnedIndex(gitDir, tree, branchRef, sha string) (release func(), err error) {
+// lockPinnedHead holds Git's own HEAD and referent locks through publication.
+// An unlocked rev-parse would not serialize us against an independent commit.
+func lockPinnedHead(gitDir, tree, branchRef, sha string) (release func(), err error) {
 	// The lease may be cancelled during rollback. Keep the verify transaction
 	// alive until the caller explicitly releases it, not just until ctx.Done.
 	cmd := gitPinnedCommand(context.Background(), gitDir, tree, "update-ref", "--stdin")
@@ -511,6 +546,14 @@ func syncPinnedIndex(gitDir, tree, branchRef, sha string) (release func(), err e
 		release()
 		return nil, fault.New("BRANCH_CHANGED", "Return to the assigned df3 task branch")
 	}
+	return release, nil
+}
+
+func syncPinnedIndex(gitDir, tree, branchRef, sha string) (func(), error) {
+	release, err := lockPinnedHead(gitDir, tree, branchRef, sha)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := GitPinned(gitDir, tree, "read-tree", "--reset", sha); err != nil {
 		release()
 		return nil, err
@@ -523,19 +566,20 @@ func (m *mailbox) handleBundleSubmission(ctx context.Context, t ticket, path str
 	if v.Run != t.Job.ID || t.Job.Tree != v.Dir {
 		return Result{}, false, fault.New("RUN_BINDING", "Use the current run ID and run df3 from its worktree root")
 	}
-	if v.Command != "submit" || t.Job.Role != "worker" || t.Job.ReadOnly {
+	if v.Command != "submit" || !IsWritableRole(t.Job.Role) || t.Job.ReadOnly {
 		return Result{}, false, fault.New("ROLE_MISMATCH", "This command is not assigned to your role. Use dfc context")
 	}
 	if len(v.Bundle) > MaxConfinedBundleBytes {
 		return Result{}, false, fault.New("BUNDLE_TOO_LARGE", "Confined Git bundle exceeds 1 MiB limit")
 	}
-	if len(v.Bundle) == 0 {
+	unchanged := t.Job.Role == "simplify_apply" && v.SHA == t.Job.SHA && len(v.Bundle) == 0
+	if len(v.Bundle) == 0 && !unchanged {
 		return Result{}, false, fault.New("BUNDLE_REQUIRED", "Confined submissions require a Git bundle")
 	}
 	if !objectID.MatchString(v.SHA) || !objectID.MatchString(t.Job.SHA) {
 		return Result{}, false, fault.New("DIRTY_TREE", "Submit a valid 40-hex commit SHA")
 	}
-	if v.SHA == t.Job.SHA {
+	if !unchanged && (v.SHA == t.Job.SHA || v.NoChanges) {
 		return Result{}, false, fault.New("GIT_ANCESTRY", "The candidate must strictly descend from the assigned commit")
 	}
 	ev := fault.Summary(v.Evidence, 1800)
@@ -551,6 +595,15 @@ func (m *mailbox) handleBundleSubmission(ctx context.Context, t ticket, path str
 		return Result{}, false, fault.New("BRANCH_CHANGED", "Assigned df3 task branch is required for confined bundle handoff")
 	}
 	branchRef := "refs/heads/" + t.Job.Branch
+	if unchanged {
+		// No import, ref update or index reset: staged host changes must fail validation.
+		release, err := lockPinnedHead(m.pinnedGitDir, t.Job.Tree, branchRef, t.Job.SHA)
+		if err != nil {
+			return Result{}, false, err
+		}
+		defer release()
+		return m.validateAndCommit(ctx, t, path, v)
+	}
 	headRef, err := GitPinned(m.pinnedGitDir, t.Job.Tree, "symbolic-ref", "--quiet", "HEAD")
 	if err != nil || headRef != branchRef {
 		return Result{}, false, fault.New("BRANCH_CHANGED", "Return to the assigned df3 task branch")

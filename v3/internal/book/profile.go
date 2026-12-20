@@ -109,6 +109,11 @@ func AllProfiles() []string {
 	return []string{ProfileQuick, ProfileFeature, ProfileHardened, ProfileResearch}
 }
 
+// DefaultSimplify is the non-FastTrack default for a resolved profile.
+func DefaultSimplify(profile string) bool {
+	return profile == ProfileFeature || profile == ProfileHardened
+}
+
 // ValidProfile reports whether name is an exact supported profile ID.
 func ValidProfile(name string) bool {
 	_, ok := profileRegistry[name]

@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -818,6 +819,363 @@ func TestFastTrackSubmitBoundaries(t *testing.T) {
 			t.Fatalf("cumulative rework (22 lines from BaseAfterDeps) must fail with FAST_TRACK_EXCEEDED, got %v", err)
 		}
 	})
+}
+
+func TestSimplifyRoleMatrix(t *testing.T) {
+	runner := filepath.Join(t.TempDir(), "pi-runner")
+	if err := os.WriteFile(runner, []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Interactive{PiRunnerBin: runner, CodexBackend: CodexBackendPiPersistent}
+	for _, role := range []string{"worker", "critic", "spec_critic", "arbiter", "check", "spec_review", "teamlead", "unknown",
+		"simplify_apply", "simplify_finder", "simplify_check"} {
+		writable := role == "worker" || role == "simplify_apply"
+		review := slices.Contains([]string{"critic", "spec_critic", "arbiter", "simplify_finder", "simplify_check"}, role)
+		if IsWritableRole(role) != writable || IsReviewRole(role) != review {
+			t.Errorf("incorrect capabilities for %s", role)
+		}
+	}
+	for _, tc := range []struct {
+		role, like string
+		terms      []string
+	}{
+		{"simplify_finder", "critic", []string{"git diff <ScopeBase> <SHA>", "BaseAfterDeps", "Reuse", "Simplification", "Efficiency", "Altitude", "Prompts/Docs"}},
+		{"simplify_apply", "worker", []string{"Feedback", "Scope", "behavior-preserving", "taste"}},
+		{"simplify_check", "critic", []string{"git diff <CompareBaseSHA> <SHA>", "ONLY", "L1", "caller safety"}},
+	} {
+		t.Run(tc.role, func(t *testing.T) {
+			for _, seat := range append(slices.Clone(pool), Seat{}) {
+				if seat.Eligible(tc.role) != seat.Eligible(tc.like) {
+					t.Errorf("eligibility drift for %+v", seat)
+				}
+			}
+			j := Job{Role: tc.role, Task: "T1", ID: "simplify", Effort: "high", Profile: book.ProfileFeature,
+				Tree: t.TempDir(), ReadOnly: tc.like == "critic", Feedback: "private input"}
+			for _, seat := range []Seat{{"pi", "deepseek", "deepseek-v4.1-flash"}, pool[0]} {
+				j.Seat = seat
+				l, err := newLaunch(j, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				prompt := l.Argv[len(l.Argv)-1]
+				if strings.Contains(prompt, j.Feedback) || !strings.Contains(prompt, "dfc context --run "+j.ID) {
+					t.Fatal("prompt must use the receipt socket, not inline job data")
+				}
+				for _, term := range tc.terms {
+					if !strings.Contains(prompt, term) || !strings.Contains(instructions(j), term) {
+						t.Errorf("missing %q in CLI or JSON task", term)
+					}
+				}
+				if j.ReadOnly {
+					if l.ConfinedGit || shouldUsePiPersistent(j) || !hasArgSeq(l.Argv, "--sandbox", "bwrap-ro", "--interactive", "--tools", "read,grep,find,ls,bash") ||
+						!strings.Contains(prompt, "dfc verdict --run simplify --verdict APPROVE") ||
+						!strings.Contains(prompt, "dfc verdict --run simplify --verdict REQUEST_CHANGES --finding '") || strings.Contains(prompt, "P0/P1") {
+						t.Fatalf("incorrect reviewer launch: %v", l.Argv)
+					}
+				} else if !l.ConfinedGit || !shouldUsePiPersistent(j) || l.Mode != CodexModePiPersistent ||
+					!hasArgSeq(l.Argv, "--sandbox", "bwrap-rw") || !strings.Contains(prompt, "DF_BASE_SHA") ||
+					!strings.Contains(prompt, `dfc submit --run simplify --sha "$(git rev-parse HEAD)" --evidence '`) {
+					t.Fatalf("incorrect apply launch: %v", l.Argv)
+				}
+				bad := j
+				bad.ReadOnly = !bad.ReadOnly
+				if _, err := newLaunch(bad, cfg); err == nil {
+					t.Fatal("accepted reversed write capability")
+				}
+				missing := cfg
+				missing.PiRunnerBin += ".missing"
+				if _, err := newLaunch(j, missing); err == nil {
+					t.Fatal("missing wrapper weakened isolation")
+				}
+			}
+			j.Seat, j.Profile = Seat{"pi", "deepseek", "deepseek-v4.1-flash"}, book.ProfileHardened
+			if _, err := newLaunch(j, cfg); err == nil {
+				t.Fatal("local hardened Pi launch allowed")
+			}
+			external := cfg
+			external.Machine, external.ExternalSandbox = "isolated", true
+			if _, err := newLaunch(j, external); err == nil {
+				t.Fatal("external sandbox bypassed the hardened seat exclusion")
+			}
+			if j.ReadOnly {
+				for _, remote := range []Interactive{cfg, external} {
+					native := j
+					native.Seat = pool[0]
+					l, err := newLaunch(native, remote)
+					if err != nil || !hasArgSeq(l.Argv, "--sandbox", "read-only") {
+						t.Fatalf("hardened review needs native read-only confinement: %+v %v", l, err)
+					}
+				}
+				unconfined := j
+				unconfined.Seat = pool[1]
+				if _, err := newLaunch(unconfined, cfg); err == nil {
+					t.Fatal("unconfined native reviewer allowed")
+				}
+				if _, err := newLaunch(unconfined, external); err != nil {
+					t.Fatal("enrolled isolated reviewer rejected", err)
+				}
+			}
+			j.Profile = book.ProfileQuick
+			l, err := newLaunch(j, cfg)
+			if err != nil || shouldUsePiPersistent(j) || l.ConfinedGit != !j.ReadOnly || hasArgSeq(l.Argv, "--sandbox", "bwrap-rw") != !j.ReadOnly {
+				t.Fatalf("quick isolation: %+v, %v", l, err)
+			}
+		})
+	}
+}
+
+func TestSimplifyBatchAndSandbox(t *testing.T) {
+	tree, sha := repo(t)
+	g := Gateway{Dir: t.TempDir(), Runner: filepath.Join(t.TempDir(), "runner"), Idle: 5 * time.Second, Wall: 15 * time.Second, ExternalIsolation: true}
+	for _, role := range []string{"simplify_finder", "simplify_check", "simplify_apply"} {
+		j := Job{ID: role, Role: role, ReadOnly: role != "simplify_apply", Seat: pool[0], SHA: sha, Tree: tree,
+			Scope: []string{"unit.cjs"}, CompareBaseSHA: strings.Repeat("b", 40), Feedback: "finder notes", Pool: pool,
+			WorkerEvidence: "prior evidence", VerifyCmd: "test", SpecSnapshotPath: "snapshot", Deliverables: []string{"report"}}
+		verdict := "APPROVE"
+		if !j.ReadOnly {
+			verdict = "DONE"
+		}
+		reply, _ := json.Marshal(Result{ID: j.ID, SHA: sha, Verdict: verdict})
+		capture := filepath.Join(g.Dir, "input")
+		script := "#!/bin/sh\ncat > '" + capture + "'\nprintf '%s\\n' '" + string(reply) + "'\n"
+		if err := os.WriteFile(g.Runner, []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if r, err := g.Call(t.Context(), j); err != nil || r.Verdict != verdict {
+			t.Fatalf("%s batch: %v, %v", role, r, err)
+		}
+		raw, err := os.ReadFile(capture)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, data := range [][]byte{raw, commandData(j)} {
+			var got Job
+			if err := json.Unmarshal(data, &got); err != nil || got.CompareBaseSHA != j.CompareBaseSHA || !slices.Equal(got.Scope, j.Scope) {
+				t.Fatalf("%s lost comparison context: %v", role, err)
+			}
+			if j.ReadOnly && (got.Seat != (Seat{}) || got.Pool != nil || got.Feedback != "" || got.WorkerEvidence != "" ||
+				got.SpecSnapshotPath != "" || got.VerifyCmd != "" || got.Deliverables != nil || bytes.Contains(data, []byte("P0/P1"))) {
+				t.Fatalf("%s leaked worker or critic context", role)
+			}
+			if !j.ReadOnly && got.Feedback != j.Feedback {
+				t.Fatal("apply lost finder notes")
+			}
+		}
+		tk := ticket{Job: j, Runner: g.Runner, Scope: j.Scope}
+		if cmd, err := sandbox(t.Context(), tk); err != nil || !hasArgSeq(cmd.Args, "--ro-bind", tree, "/work") {
+			t.Fatalf("%s sandbox: %v", role, err)
+		}
+		tk.Job.ReadOnly = !j.ReadOnly
+		if _, err := sandbox(t.Context(), tk); err == nil {
+			t.Fatalf("%s accepted reversed sandbox capability", role)
+		}
+		patch := "diff --git a/unit.cjs b/unit.cjs\n--- a/unit.cjs\n+++ b/unit.cjs\n@@ -1 +1 @@\n-require('node:test')('unit',()=>{})\n\\ No newline at end of file\n+require('node:test')('unit', () => {})\n"
+		data, _ := json.Marshal(Result{ID: j.ID, SHA: j.SHA, Verdict: "DONE", Patch: patch})
+		r, err := result(j, data, j.Scope)
+		if j.ReadOnly {
+			if err == nil || !Clean(tree, sha) {
+				t.Fatal("reviewer applied a patch")
+			}
+		} else if err != nil || r.SHA == j.SHA || r.Patch != "" || !Clean(tree, r.SHA) {
+			t.Fatalf("apply did not commit a clean scoped patch: %+v, %v", r, err)
+		}
+	}
+}
+
+// Exercise the actual Linux driver boundary when unprivileged namespaces
+// are available. The caller-supplied runner cannot write even for apply:
+// it returns a patch to the controller, not an interactive write lease.
+func TestSimplifyBwrapBatch(t *testing.T) {
+	if err := exec.CommandContext(t.Context(), "bwrap", "--unshare-all", "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--", "/usr/bin/true").Run(); err != nil {
+		t.Skipf("bubblewrap namespaces unavailable: %v", err)
+	}
+	tree, sha := repo(t)
+	g := Gateway{Dir: t.TempDir(), Runner: filepath.Join(t.TempDir(), "driver"), Idle: 5 * time.Second, Wall: 15 * time.Second}
+	for _, role := range []string{"simplify_finder", "simplify_check", "simplify_apply"} {
+		j := Job{ID: role, Role: role, ReadOnly: role != "simplify_apply", Seat: pool[0], Tree: tree, SHA: sha,
+			Scope: []string{"unit.cjs"}, Feedback: "private-finder-notes", CompareBaseSHA: strings.Repeat("b", 40)}
+		script := `#!/bin/sh
+set -eu
+test ! -w /work && test -r /work/unit.cjs || exit 1
+payload=$(cat)
+case "$payload" in *'"CompareBaseSHA":"` + j.CompareBaseSHA + `"'*) ;; *) exit 2 ;; esac
+case "$3:$payload" in
+  simplify_apply:*private-finder-notes*) verdict=DONE ;;
+  *private-finder-notes*) exit 3 ;;
+  simplify_check:*|simplify_finder:*) verdict=APPROVE ;;
+  *) exit 4 ;;
+esac
+printf '{"ID":"%s","SHA":"` + sha + `","Verdict":"%s"}\n' "$3" "$verdict"
+`
+		if err := os.WriteFile(g.Runner, []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+		got, err := g.Call(t.Context(), j)
+		if err != nil || got.SHA != sha || j.ReadOnly && got.Verdict != "APPROVE" || !j.ReadOnly && got.Verdict != "DONE" {
+			t.Fatalf("%s bwrap: %+v %v", role, got, err)
+		}
+	}
+}
+
+func simplifyMailbox(t *testing.T, g Gateway, j Job, confined bool) (*mailbox, string) {
+	t.Helper()
+	tk := ticket{Job: j, Nonce: rand.Text()}
+	if confined {
+		tk = confinedTicket(t, j)
+	}
+	path := filepath.Join(g.Dir, j.ID)
+	m, err := openMailbox(t.Context(), g.Interactive.Root, path, tk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.stop)
+	t.Chdir(j.Tree)
+	for _, key := range []string{"RUN_ID", "RUN_RECEIPT", "RUN_PROOF", "CONFINED_GIT", "BASE_SHA"} {
+		t.Setenv("DF3_"+key, "")
+	}
+	t.Setenv("DF_RUN_ID", j.ID)
+	t.Setenv("DF_RUN_RECEIPT", m.Addr().String())
+	t.Setenv("DF_RUN_PROOF", m.key)
+	t.Setenv("DF_BASE_SHA", j.SHA)
+	t.Setenv("DF_CONFINED_GIT", "")
+	if confined {
+		t.Setenv("DF_CONFINED_GIT", "1")
+	}
+	return m, path
+}
+
+func TestSimplifyReviewReceipts(t *testing.T) {
+	g, j := cliJob(t, pool[0], "simplify_finder")
+	j.CompareBaseSHA, j.Feedback, j.WorkerEvidence = strings.Repeat("b", 40), "worker feedback", "worker evidence"
+	j.Checks = []book.Check{{Path: "unit", Passed: 1}}
+	for _, role := range []string{"simplify_finder", "simplify_check"} {
+		t.Run(role, func(t *testing.T) {
+			j.Role, j.ID = role, role
+			m, _ := simplifyMailbox(t, g, j, false)
+			var out bytes.Buffer
+			if err := Send(t.Context(), Submission{Run: j.ID, Command: "context"}, &out); err != nil {
+				t.Fatal(err)
+			}
+			var got Job
+			if json.Unmarshal(out.Bytes(), &got) != nil || got.CompareBaseSHA != j.CompareBaseSHA || got.Main != j.Main ||
+				!slices.Equal(got.Scope, j.Scope) || !slices.Equal(got.Checks, j.Checks) || got.Feedback != "" || got.WorkerEvidence != "" || got.Pool != nil {
+				t.Fatal("wrong review context")
+			}
+			v := Submission{Command: "verdict", Run: j.ID, Dir: j.Tree, Verdict: "APPROVE"}
+			if r, err := j.validate(v); err != nil || r.Verdict != "APPROVE" {
+				t.Fatal("approval rejected", err)
+			}
+			v.Finding = "unresolved issue"
+			if _, err := j.validate(v); err == nil {
+				t.Fatal("accepted APPROVE with findings")
+			}
+			v.Verdict, v.Finding = "DEADLOCK", ""
+			if _, err := j.validate(v); err == nil {
+				t.Fatal("accepted non-Simplify verdict")
+			}
+			v.Verdict = "REQUEST_CHANGES"
+			for _, v.Finding = range []string{"", " \t", "bad\x00data"} {
+				if err := Send(t.Context(), v, io.Discard); err == nil || !strings.Contains(err.Error(), "REVIEW_FINDING") {
+					t.Fatalf("invalid finding: %v", err)
+				}
+			}
+			v.Finding = "1. Reuse the shared predicate"
+			if role == "simplify_check" {
+				v.Finding = "Existing caller now receives nil"
+			}
+			if err := Send(t.Context(), v, io.Discard); err != nil {
+				t.Fatal(err)
+			}
+			if r := <-m.accepted; r.Finding != v.Finding || r.Verdict != v.Verdict || r.SHA != j.SHA {
+				t.Fatalf("wrong verdict receipt: %+v", r)
+			}
+		})
+	}
+}
+
+func TestSimplifyApplyReceipts(t *testing.T) {
+	for _, confined := range []bool{false, true} {
+		t.Run(fmt.Sprintf("confined=%t", confined), func(t *testing.T) {
+			g, j, main, _, base := makeLinkedWorktreeJob(t, "df3/T11")
+			j.Role, j.Profile, j.Feedback = "simplify_apply", book.ProfileFeature, "1. Reuse predicate"
+			v := Submission{Command: "submit", Run: j.ID, Dir: j.Tree, SHA: base, Evidence: "no safe edits"}
+			t.Run("unchanged", func(t *testing.T) {
+				m, path := simplifyMailbox(t, g, j, confined)
+				var out bytes.Buffer
+				if err := Send(t.Context(), Submission{Run: j.ID, Command: "context"}, &out); err != nil || !strings.Contains(out.String(), j.Feedback) {
+					t.Fatal("missing finder notes", err)
+				}
+				bad := v
+				bad.NoChanges, bad.SHA = true, strings.Repeat("e", 40)
+				if reply := sendRawSubmission(t, m.Addr().String(), m.key, bad); reply.OK {
+					t.Fatal("accepted wrong SHA with NoChanges")
+				}
+				bad = v
+				bad.Evidence = ""
+				if err := Send(t.Context(), bad, io.Discard); err == nil {
+					t.Fatal("accepted empty evidence")
+				}
+				if err := os.WriteFile("new.txt", []byte("staged\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				boundaryGit(t, j.Tree, "add", "new.txt")
+				bad = v
+				bad.NoChanges = true
+				if reply := sendRawSubmission(t, m.Addr().String(), m.key, bad); reply.OK || !strings.Contains(reply.Message, "DIRTY_TREE") {
+					t.Fatalf("accepted dirty host index: %v", reply)
+				}
+				if got := boundaryGit(t, j.Tree, "diff", "--cached", "--name-only"); got != "new.txt" {
+					t.Fatalf("no-op changed the index: %q", got)
+				}
+				boundaryGit(t, j.Tree, "restore", "--staged", "new.txt")
+				if err := os.Remove("new.txt"); err != nil {
+					t.Fatal(err)
+				}
+				if err := Send(t.Context(), v, io.Discard); err != nil {
+					t.Fatal(err)
+				}
+				r := <-m.accepted
+				data, err := os.ReadFile(path + ".pending")
+				var stored Result
+				if err != nil || json.Unmarshal(data, &stored) != nil || !stored.NoChanges || stored.SHA != base || !r.NoChanges ||
+					r.SHA != base || r.Verdict != "DONE" || !Clean(j.Tree, base) {
+					t.Fatalf("invalid no-op receipt: %+v, %v", r, err)
+				}
+			})
+			t.Run("changed", func(t *testing.T) {
+				j.ID = "apply-edits"
+				v.Run, v.Evidence = j.ID, "scoped edits tested"
+				m, _ := simplifyMailbox(t, g, j, confined)
+				if confined {
+					v.SHA, v.Bundle = buildExternalCommitBundle(t, main, j.Tree, base, "unit.cjs", "changed\n", "simplify")
+				} else {
+					v.SHA = commitDelta(t, j.Tree, "unit.cjs", "changed\n")
+				}
+				if err := Send(t.Context(), v, io.Discard); err != nil {
+					t.Fatal(err)
+				}
+				if got := <-m.accepted; got.NoChanges || got.SHA != v.SHA || got.Verdict != "DONE" || !Clean(j.Tree, v.SHA) {
+					t.Fatalf("invalid edit receipt: %+v", got)
+				}
+			})
+		})
+	}
+}
+
+func TestWorkerRequiresChangedSubmit(t *testing.T) {
+	g, j := cliJob(t, pool[0], "worker")
+	m, _ := simplifyMailbox(t, g, j, false)
+	v := Submission{Command: "submit", Run: j.ID, SHA: j.SHA, Evidence: "no edits"}
+	for _, v.NoChanges = range []bool{false, true} {
+		if err := Send(t.Context(), v, io.Discard); err == nil || !strings.Contains(err.Error(), "GIT_ANCESTRY") {
+			t.Fatalf("worker accepted unchanged SHA: %v", err)
+		}
+	}
+	select {
+	case <-m.accepted:
+		t.Fatal("rejected submit produced a receipt")
+	default:
+	}
 }
 
 func TestSpecCriticEligibility(t *testing.T) {
@@ -1753,6 +2111,14 @@ func TestLaunchEnvExportsBaseSHAAndAgentCatalogRoot(t *testing.T) {
 	}
 	if env["DF_BASE_BRANCH"] != j.BaseBranch || env["DF3_BASE_BRANCH"] != j.BaseBranch {
 		t.Fatalf("BASE_BRANCH mismatch: DF_BASE_BRANCH=%q DF3_BASE_BRANCH=%q want %q", env["DF_BASE_BRANCH"], env["DF3_BASE_BRANCH"], j.BaseBranch)
+	}
+	if _, ok := env["DF_COMPARE_BASE_SHA"]; ok {
+		t.Fatal("unexpected comparison base")
+	}
+	j.Role, j.CompareBaseSHA = "simplify_check", strings.Repeat("b", 40)
+	env, err = launchEnv(t.Context(), cfg, j, "/tmp/test.sock")
+	if err != nil || env["DF_COMPARE_BASE_SHA"] != j.CompareBaseSHA || env["DF_BASE_SHA"] != j.SHA {
+		t.Fatalf("comparison SHA lost or replaced base: %v", err)
 	}
 	if env["AGENT_CATALOG_ROOT"] != catalogDir {
 		t.Fatalf("AGENT_CATALOG_ROOT = %q, want %q", env["AGENT_CATALOG_ROOT"], catalogDir)

@@ -42,6 +42,30 @@ func MatchesRoleEntry(s Seat, entry string) bool {
 	return entry != "" && (s.Provider == entry || (s.Provider+"/"+s.Model) == entry)
 }
 
+// IsWritableRole reports whether a run may submit changes to its checkout.
+func IsWritableRole(role string) bool {
+	return role == "worker" || role == "simplify_apply"
+}
+
+func isSimplifyReview(role string) bool {
+	return role == "simplify_finder" || role == "simplify_check"
+}
+
+// IsReviewRole identifies blind reviewers that can issue a verdict.
+func IsReviewRole(role string) bool {
+	return role == "critic" || role == "spec_critic" || role == "arbiter" || isSimplifyReview(role)
+}
+
+// Mirror the hardened seat filter for Simplify at the execution boundary,
+// including batch tickets and drivers that did not pass through the router.
+func (s Seat) eligibleFor(j Job) bool {
+	if j.Profile == book.ProfileHardened && (isSimplifyReview(j.Role) || j.Role == "simplify_apply") &&
+		(s.Provider == "pi" || s.Family == "deepseek") {
+		return false
+	}
+	return s.Eligible(j.Role)
+}
+
 func (s Seat) Valid() bool { return slices.Contains(pool, s) }
 func (s Seat) Eligible(role string) bool {
 	if !s.Valid() {
@@ -50,13 +74,13 @@ func (s Seat) Eligible(role string) bool {
 	switch role {
 	case "check":
 		return true
-	case "critic", "spec_critic":
+	case "critic", "spec_critic", "simplify_finder", "simplify_check":
 		return s.Model != "gemini-4-hydrogen"
 	case "arbiter":
 		return s.Family != "deepseek" && s.Model != "gemini-4-hydrogen"
 	case "spec_review":
 		return s.Model != "gemini-4-hydrogen" && s.Model != "deepseek-v4.1-flash-free"
-	case "worker":
+	case "worker", "simplify_apply":
 		if s.Provider == "agy" && s.Family == "anthropic" && s.Model == "claude-opus-5.5" {
 			return true
 		}

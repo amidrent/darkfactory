@@ -36,18 +36,32 @@ func validRebase(t book.Task, p book.Proof) bool {
 		SHA.MatchString(p.RebasedFrom) && SHA.MatchString(p.Main) && p.RebasedFrom != p.Main
 }
 
-// Green keeps the original worker, L1 and reviews bound to the reviewed commit.
-// Only a complete mechanical rebase proof can bind a second L1 to another SHA.
+func validSimplify(t book.Task, p book.Proof, target string) bool {
+	if p.SimplifiedFrom == "" {
+		return t.Simplification != "done" && p.SimplifyFinder == "" && p.SimplifyApply == "" &&
+			p.SimplifyL1 == "" && p.SimplifyCheck == "" && p.SimplifyDiffSHA256 == ""
+	}
+	return !p.L2Skipped && t.Simplification == "done" && t.SimplificationAttempted &&
+		SHA.MatchString(p.SimplifiedFrom) && p.SimplifiedFrom != target && t.SimplifiedFromSHA == p.SimplifiedFrom &&
+		diffSHA256.MatchString(p.SimplifyDiffSHA256) && p.SimplifyDiffSHA256 == t.SimplifyDiffSHA256 &&
+		p.SimplifyFinder != "" && p.SimplifyFinder == t.SimplifyFinderRunID &&
+		p.SimplifyApply != "" && p.SimplifyApply == t.SimplifyApplyRunID &&
+		p.SimplifyCheck != "" && p.SimplifyCheck == t.SimplifyCheckRunID && p.SimplifyL1 != ""
+}
+
+// Green binds the original reviews to the worker commit, then verifies each
+// optional transformation in order: simplification followed by rebase.
 func Green(s book.State, p book.Proof) bool {
 	t := s.Tasks[p.Task]
 	if !SHA.MatchString(t.SHA) || p.SHA != t.SHA || p.Hygiene != t.SHA || !validRebase(t, p) {
 		return false
 	}
 	v := proofValidator{s, t, p}
-	if !v.validSpecBinding() {
+	target := cmp.Or(p.ReviewedSHA, p.SHA)
+	if !v.validSpecBinding() || !validSimplify(t, p, target) {
 		return false
 	}
-	reviewed := cmp.Or(p.ReviewedSHA, p.SHA)
+	reviewed := cmp.Or(p.SimplifiedFrom, target)
 	w, ok := v.run(p.Worker, "worker", reviewed)
 	if !ok || w.Verdict != "DONE" {
 		return false
@@ -56,11 +70,14 @@ func Green(s book.State, p book.Proof) bool {
 	if paths == nil {
 		return false
 	}
-	reviewEnd, ok := v.reviews(w, end)
+	end, ok = v.reviews(w, end)
+	if ok && p.SimplifiedFrom != "" {
+		end, ok = v.simplification(target, paths, end)
+	}
 	if !ok || p.ReviewedSHA == "" {
 		return ok
 	}
-	rebased, _ := v.checks(p.RebaseL1, p.SHA, reviewEnd)
+	rebased, _ := v.checks(p.RebaseL1, p.SHA, end)
 	return maps.Equal(paths, rebased)
 }
 
@@ -87,7 +104,7 @@ func (v *proofValidator) run(id, role, sha string) (book.Run, bool) {
 	if id == "" || r.ID != id || r.Task != v.t.ID || r.Role != role || r.SHA != sha || r.AttemptID != v.p.AttemptID {
 		return r, false
 	}
-	if v.p.ManifestSHA256 != "" && r.ManifestSHA256 != v.p.ManifestSHA256 {
+	if (v.p.ManifestSHA256 != "" || v.p.SimplifiedFrom != "") && r.ManifestSHA256 != v.p.ManifestSHA256 {
 		return r, false
 	}
 	if r.Status != "ok" || r.Exit != 0 || r.Start <= 0 || r.End < r.Start || v.p.At != 0 && r.End > v.p.At {
@@ -97,7 +114,25 @@ func (v *proofValidator) run(id, role, sha string) (book.Run, bool) {
 	return r, role == "check" || seat.Eligible(role)
 }
 
-// Both L1 passes must be sequential with distinct check paths. Key by clean
+func (v *proofValidator) simplification(target string, paths map[string]string, after int64) (int64, bool) {
+	p := v.p
+	finder, ok := v.run(p.SimplifyFinder, "simplify_finder", p.SimplifiedFrom)
+	if !ok || finder.Verdict != "REQUEST_CHANGES" || finder.Start < after {
+		return 0, false
+	}
+	apply, ok := v.run(p.SimplifyApply, "simplify_apply", target)
+	if !ok || apply.Verdict != "DONE" || apply.Start < finder.End {
+		return 0, false
+	}
+	simplified, end := v.checks(p.SimplifyL1, target, apply.End)
+	if !maps.Equal(paths, simplified) {
+		return 0, false
+	}
+	check, ok := v.run(p.SimplifyCheck, "simplify_check", target)
+	return check.End, ok && check.Family != apply.Family && check.Verdict == "APPROVE" && check.Start >= end
+}
+
+// Each L1 pass must be sequential with distinct check paths. Key by clean
 // path to reject aliases within a pass; retain the exact spelling for parity.
 func (v *proofValidator) checks(ids, sha string, after int64) (map[string]string, int64) {
 	paths := make(map[string]string)

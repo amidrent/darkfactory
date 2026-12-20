@@ -54,6 +54,9 @@ type Task struct {
 	ResumeCheckSHA                                                                                                        string   `json:",omitempty"`
 	PinnedMain, ReviewedSHA, RebasedFrom, RebasedReplayBase, DiffSHA256                                                   string   `json:",omitempty"`
 	PendingMergeMain, PendingMergeBranch                                                                                  string   `json:",omitempty"`
+	Simplify, SimplificationAttempted, SimplifyApplyStarted                                                               bool     `json:",omitempty"`
+	Simplification, SimplifyReason, SimplifiedFromSHA, SimplifyDiffSHA256, SimplifyHunkSummary                            string   `json:",omitempty"`
+	SimplifyFinderRunID, SimplifyApplyRunID, SimplifyCheckRunID                                                           string   `json:",omitempty"`
 }
 type Word struct {
 	ID, Request, Task, Decision, Text string
@@ -122,6 +125,7 @@ type Proof struct {
 	AttemptID, L2Spec, SpecArbiter, ManifestSHA256                                                                string `json:",omitempty"`
 	FastTrack, SharedCriticFamily                                                                                 bool   `json:",omitempty"`
 	ReviewedSHA, RebasedFrom, RebasedReplayBase, RebaseL1, DiffSHA256                                             string `json:",omitempty"`
+	SimplifiedFrom, SimplifyFinder, SimplifyApply, SimplifyL1, SimplifyCheck, SimplifyDiffSHA256                  string `json:",omitempty"`
 }
 type Signal struct {
 	ID, Kind, Ref string
@@ -211,7 +215,13 @@ func cloneLease(l Lease) Lease {
 }
 func cloneSpecReview(sr SpecReview) SpecReview {
 	sr.AuthorFamilies = slices.Clone(sr.AuthorFamilies)
+	sr.Members = slices.Clone(sr.Members)
 	sr.Findings = slices.Clone(sr.Findings)
+	for i := range sr.Findings {
+		f := &sr.Findings[i]
+		f.FoundBy = slices.Clone(f.FoundBy)
+		f.RunIDs = slices.Clone(f.RunIDs)
+	}
 	return sr
 }
 func cloneState(s State) State {

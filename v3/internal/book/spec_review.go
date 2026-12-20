@@ -25,23 +25,34 @@ const (
 )
 
 type SpecFinding struct {
-	ID               string `json:",omitempty"`
-	Category         string `json:",omitempty"`
-	ResolutionMarker string `json:",omitempty"`
-	Status           string `json:",omitempty"`
-	EvidenceRef      string `json:",omitempty"`
+	ID               string   `json:",omitempty"`
+	Category         string   `json:",omitempty"`
+	ResolutionMarker string   `json:",omitempty"`
+	Status           string   `json:",omitempty"`
+	EvidenceRef      string   `json:",omitempty"`
+	FoundBy          []string `json:",omitempty"`
+	RunIDs           []string `json:",omitempty"`
+}
+
+type SpecReviewMember struct {
+	RunID, Provider, Family, Model, Status string `json:",omitempty"`
+	OpenFindings                           int    `json:",omitempty"`
+	Summary                                string `json:",omitempty"`
 }
 
 type SpecReview struct {
 	ID, CaseID, PreviousID, Project, RunID                string
 	Round                                                 int
-	SpecPath, TicketsPath, PlanPath, Profile              string   `json:",omitempty"`
-	SpecSHA256, TicketsSHA256, PlanSHA256, ManifestSHA256 string   `json:",omitempty"`
-	SessionID, LogSource, LogSHA256                       string   `json:",omitempty"`
-	LogMessageCount, LogMaxStep                           int      `json:",omitempty"`
-	AuthorFamilies                                        []string `json:",omitempty"`
-	Provider, Family, Model                               string   `json:",omitempty"`
-	ReportRelPath, ReportSHA256                           string   `json:",omitempty"`
+	SpecPath, TicketsPath, PlanPath, Profile              string             `json:",omitempty"`
+	SpecSHA256, TicketsSHA256, PlanSHA256, ManifestSHA256 string             `json:",omitempty"`
+	SessionID, LogSource, LogSHA256                       string             `json:",omitempty"`
+	LogMessageCount, LogMaxStep                           int                `json:",omitempty"`
+	AuthorFamilies                                        []string           `json:",omitempty"`
+	Provider, Family, Model                               string             `json:",omitempty"`
+	PanelSize                                             int                `json:",omitempty"`
+	PanelDegraded                                         bool               `json:",omitempty"`
+	Members                                               []SpecReviewMember `json:",omitempty"`
+	ReportRelPath, ReportSHA256                           string             `json:",omitempty"`
 	Status                                                string
 	OpenFindings                                          int
 	Findings                                              []SpecFinding `json:",omitempty"`
@@ -382,6 +393,65 @@ func validateSpecReview(s State, sr SpecReview) bool {
 	return validReviewChain(s, sr, true)
 }
 
+// A zero-size legacy review has no members and need not reference a Run.
+// New panels bind each finding's parallel arrays to the actual seat receipts.
+func validReviewPanel(s State, sr SpecReview) bool {
+	if sr.PanelSize != len(sr.Members) || sr.PanelSize > 2 || sr.PanelDegraded && sr.PanelSize != 1 {
+		return false
+	}
+	labels := make(map[string]string, sr.PanelSize)
+	families := make(map[string]bool, sr.PanelSize)
+	for i, m := range sr.Members {
+		if i == 0 && (m.RunID != sr.RunID || m.Provider != sr.Provider || m.Family != sr.Family || m.Model != sr.Model) {
+			return false
+		}
+		if !Clean(m.RunID) || !Clean(m.Provider) || !Clean(m.Family) || !Clean(m.Model) ||
+			!validSpecReviewStatus(m.Status) || m.OpenFindings < 0 || m.Summary != "" && !Clean(m.Summary) {
+			return false
+		}
+		if labels[m.RunID] != "" || families[m.Family] || slices.Contains(sr.AuthorFamilies, m.Family) ||
+			sr.Status == "pass" && (m.Status != "pass" || m.OpenFindings != 0) {
+			return false
+		}
+		r := s.Runs[m.RunID]
+		if r.ID != m.RunID || r.Role != "spec_review" || r.Status != "ok" ||
+			r.Provider != m.Provider || r.Family != m.Family || r.Model != m.Model ||
+			r.ManifestSHA256 != sr.ManifestSHA256 || !strings.EqualFold(r.Verdict, m.Status) {
+			return false
+		}
+		labels[m.RunID] = m.Family + "/" + m.Model
+		families[m.Family] = true
+	}
+	for _, f := range sr.Findings {
+		if !cleanUnique(f.FoundBy) || !cleanUnique(f.RunIDs) {
+			return false
+		}
+		if sr.PanelSize == 0 {
+			continue
+		}
+		if len(f.RunIDs) == 0 || len(f.RunIDs) != len(f.FoundBy) {
+			return false
+		}
+		for i, id := range f.RunIDs {
+			if labels[id] != f.FoundBy[i] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func cleanUnique(values []string) bool {
+	seen := make(map[string]bool, len(values))
+	for _, v := range values {
+		if !Clean(v) || seen[v] {
+			return false
+		}
+		seen[v] = true
+	}
+	return true
+}
+
 func validReviewChain(s State, sr SpecReview, replay bool) bool {
 	if _, ok := parseSeqID("SR", sr.ID); !ok {
 		return false
@@ -418,6 +488,9 @@ func validReviewChain(s State, sr SpecReview, replay bool) bool {
 		return false
 	}
 	if !Clean(sr.CaseID) || !validSpecReviewStatus(sr.Status) || sr.Round < 1 || sr.OpenFindings < 0 {
+		return false
+	}
+	if !validReviewPanel(s, sr) {
 		return false
 	}
 	openCount := 0

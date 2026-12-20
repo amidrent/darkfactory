@@ -865,6 +865,147 @@ func TestRoundCapResetAsOfRequiresAllOwnerChoices(t *testing.T) {
 	}
 }
 
+func panelFixture() (State, SpecReview) {
+	s := State{Projects: map[string]Project{"df": {ID: "df"}}, Runs: map[string]Run{}}
+	sr := SpecReview{
+		ID: "SR1", CaseID: "case", Project: "df", Round: 1, SpecPath: "spec.md", At: 2,
+		AuthorFamilies: []string{"google"}, ManifestSHA256: strings.Repeat("a", 64),
+		RunID: "r1", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra", Status: "pass",
+		PanelSize: 2, Members: []SpecReviewMember{
+			{RunID: "r1", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra", Status: "pass"},
+			{RunID: "r2", Provider: "pi", Family: "deepseek", Model: "deepseek-v4.1-flash", Status: "pass", Summary: "verified"},
+		},
+		Findings: []SpecFinding{{ID: "F1", Status: "fixed", RunIDs: []string{"r1", "r2"},
+			FoundBy: []string{"openai/gpt-6.3-astra", "deepseek/deepseek-v4.1-flash"}}},
+	}
+	for _, m := range sr.Members {
+		s.Runs[m.RunID] = Run{ID: m.RunID, Provider: m.Provider, Family: m.Family, Model: m.Model,
+			Role: "spec_review", Status: "ok", Verdict: "PASS", End: sr.At, ManifestSHA256: sr.ManifestSHA256}
+	}
+	return s, sr
+}
+
+func TestPanelBookReplayAndIsolation(t *testing.T) {
+	b, path := openTestBook(t)
+	s, sr := panelFixture()
+	legacy := SpecReview{ID: "SR1", Project: "df", CaseID: "legacy", Round: 1, SpecPath: "old.md",
+		Status: "pass", RunID: "historical", Findings: []SpecFinding{{ID: "F0", Status: "fixed"}}, At: 1}
+	raw, err := json.Marshal(State{Projects: s.Projects, SpecReviews: map[string]SpecReview{"SR1": legacy}})
+	if err != nil || strings.Contains(string(raw), "Panel") || strings.Contains(string(raw), "Members") ||
+		strings.Contains(string(raw), "FoundBy") || strings.Contains(string(raw), "RunIDs") {
+		t.Fatal("legacy wire format changed", err, string(raw))
+	}
+	appendRawEvent(t, b, "book.SpecReview", "SR1", "legacy", raw)
+	mutate := func(v SpecReview) {
+		v.Members[0].Model = "other"
+		v.Findings[0].FoundBy[0] = "other"
+		v.Findings[0].RunIDs[0] = "other"
+	}
+	sr.ID = ""
+	if err := b.Change(2, "review", func(x *Tx) error {
+		for _, r := range s.Runs {
+			x.Put(r)
+		}
+		got, err := x.RecordSpecReview(sr)
+		if err != nil {
+			return err
+		}
+		mutate(sr)
+		mutate(got)
+		mutate(x.SpecReviews[got.ID])
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	for range 2 {
+		view, err := reopened.View(0)
+		if err != nil || view.SpecReviews["SR1"].RunID != "historical" {
+			t.Fatalf("legacy replay: %v", err)
+		}
+		got := view.SpecReviews["SR2"]
+		if got.PanelSize != 2 || got.Members[0].Model != "gpt-6.3-astra" ||
+			got.Findings[0].FoundBy[0] != "openai/gpt-6.3-astra" || got.Findings[0].RunIDs[0] != "r1" {
+			t.Fatalf("panel alias or replay failure: %+v", got)
+		}
+		mutate(got)
+	}
+}
+
+func TestPanelProvenance(t *testing.T) {
+	s, sr := panelFixture()
+	sr.PanelSize, sr.Members = 1, sr.Members[:1]
+	f := &sr.Findings[0]
+	f.FoundBy, f.RunIDs = f.FoundBy[:1], f.RunIDs[:1]
+	for _, degraded := range []bool{false, true} {
+		sr.PanelDegraded = degraded
+		if !validateSpecReviewWrite(s, sr, sr.At) || !validateSpecReview(s, sr) {
+			t.Fatalf("single-member review rejected (degraded=%t)", degraded)
+		}
+	}
+	sr.Status, sr.OpenFindings, f.Status = "block", 1, "open"
+	sr.Members[0].Status, sr.Members[0].OpenFindings = "block", 1
+	r := s.Runs["r1"]
+	r.Verdict = "BLOCK"
+	s.Runs[r.ID] = r
+	if !validateSpecReview(s, sr) {
+		t.Fatal("non-passing panel rejected")
+	}
+
+	for name, change := range map[string]func(*SpecReview, *Run){
+		"negative size":        func(v *SpecReview, _ *Run) { v.PanelSize = -1 },
+		"oversized":            func(v *SpecReview, _ *Run) { v.PanelSize = 3; v.Members = append(v.Members, v.Members[0]) },
+		"empty members":        func(v *SpecReview, _ *Run) { v.Members = nil },
+		"short panel":          func(v *SpecReview, _ *Run) { v.Members = v.Members[:1] },
+		"legacy with members":  func(v *SpecReview, _ *Run) { v.PanelSize = 0 },
+		"legacy degraded":      func(v *SpecReview, _ *Run) { v.PanelSize, v.Members, v.PanelDegraded = 0, nil, true },
+		"full degraded":        func(v *SpecReview, _ *Run) { v.PanelDegraded = true },
+		"primary run":          func(v *SpecReview, _ *Run) { v.RunID = "r2" },
+		"primary provider":     func(v *SpecReview, _ *Run) { v.Provider = "other" },
+		"primary family":       func(v *SpecReview, _ *Run) { v.Family = "other" },
+		"primary model":        func(v *SpecReview, _ *Run) { v.Model = "other" },
+		"author":               func(v *SpecReview, _ *Run) { v.AuthorFamilies = []string{"deepseek"} },
+		"duplicate run":        func(v *SpecReview, _ *Run) { v.Members[1] = v.Members[0]; v.Findings = nil },
+		"same family":          func(v *SpecReview, r *Run) { v.Members[1].Family, r.Family = v.Family, v.Family; v.Findings = nil },
+		"bad summary":          func(v *SpecReview, _ *Run) { v.Members[1].Summary = "\x00" },
+		"dirty member":         func(v *SpecReview, r *Run) { v.Members[1].Provider, r.Provider = " ", " " },
+		"negative count":       func(v *SpecReview, _ *Run) { v.Status = "revise"; v.Members[1].OpenFindings = -1 },
+		"invalid status":       func(v *SpecReview, r *Run) { v.Status, v.Members[1].Status, r.Verdict = "revise", "foo", "foo" },
+		"nonunanimous pass":    func(v *SpecReview, r *Run) { v.Members[1].Status, r.Verdict = "revise", "REVISE" },
+		"member open":          func(v *SpecReview, _ *Run) { v.Members[1].OpenFindings = 1 },
+		"missing run":          func(v *SpecReview, _ *Run) { v.Members[1].RunID = "missing"; v.Findings = nil },
+		"wrong run id":         func(_ *SpecReview, r *Run) { r.ID = "other" },
+		"wrong role":           func(_ *SpecReview, r *Run) { r.Role = "critic" },
+		"failed":               func(_ *SpecReview, r *Run) { r.Status = "failed" },
+		"provider":             func(_ *SpecReview, r *Run) { r.Provider = "other" },
+		"model":                func(_ *SpecReview, r *Run) { r.Model = "other" },
+		"family":               func(_ *SpecReview, r *Run) { r.Family = "other" },
+		"manifest":             func(_ *SpecReview, r *Run) { r.ManifestSHA256 = "" },
+		"verdict":              func(_ *SpecReview, r *Run) { r.Verdict = "REVISE" },
+		"no sources":           func(v *SpecReview, _ *Run) { v.Findings[0].RunIDs, v.Findings[0].FoundBy = nil, nil },
+		"missing label":        func(v *SpecReview, _ *Run) { v.Findings[0].FoundBy = nil },
+		"unknown source":       func(v *SpecReview, _ *Run) { v.Findings[0].RunIDs[0] = "fake" },
+		"swapped labels":       func(v *SpecReview, _ *Run) { a := v.Findings[0].FoundBy; a[0], a[1] = a[1], a[0] },
+		"duplicate sources":    func(v *SpecReview, _ *Run) { f := v.Findings[0]; f.FoundBy[1], f.RunIDs[1] = f.FoundBy[0], f.RunIDs[0] },
+		"dirty legacy label":   func(v *SpecReview, _ *Run) { v.PanelSize, v.Members = 0, nil; v.Findings[0].FoundBy[0] = " " },
+		"duplicate legacy run": func(v *SpecReview, _ *Run) { v.PanelSize, v.Members = 0, nil; v.Findings[0].RunIDs[1] = "r1" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, candidate := panelFixture()
+			r := s.Runs["r2"]
+			change(&candidate, &r)
+			s.Runs["r2"] = r
+			if validateSpecReviewWrite(s, candidate, candidate.At) || validateSpecReview(s, candidate) {
+				t.Fatal("accepted invalid panel")
+			}
+		})
+	}
+}
+
 func TestDeepCloneAndZeroAliasing(t *testing.T) {
 	b, _ := openTestBook(t)
 	if err := b.Change(1, "init", func(x *Tx) error {
@@ -972,6 +1113,10 @@ func TestExtendedFieldsOmitemptyAndRoundTrip(t *testing.T) {
 			t.Errorf("zero Task should omit %s: %s", key, rawTask)
 		}
 	}
+	rawProof, err := json.Marshal(Proof{ID: "P1"})
+	if err != nil || strings.Contains(string(rawProof), "Simplif") || strings.Contains(string(rawTask), "Simplif") {
+		t.Fatalf("zero Simplify fields not omitted: task=%s proof=%s err=%v", rawTask, rawProof, err)
+	}
 	rawRun, err := json.Marshal(Run{ID: "R1"})
 	if err != nil {
 		t.Fatal(err)
@@ -985,14 +1130,18 @@ func TestExtendedFieldsOmitemptyAndRoundTrip(t *testing.T) {
 	b, path := openTestBook(t)
 	if err := b.Change(1, "ext", func(x *Tx) error {
 		x.Put(Task{
-			ID:                "T1",
-			SpecPath:          "docs/specs/a.md",
-			PlanPath:          "docs/plans/a.json",
-			SpecReviewID:      "SR1",
-			ReviewMode:        "dual",
-			DoD:               "tests pass",
-			UrgentDecisionID:  "D1",
-			BaseAfterDeps:     "abc123",
+			ID:               "T1",
+			SpecPath:         "docs/specs/a.md",
+			PlanPath:         "docs/plans/a.json",
+			SpecReviewID:     "SR1",
+			ReviewMode:       "dual",
+			DoD:              "tests pass",
+			UrgentDecisionID: "D1",
+			BaseAfterDeps:    "abc123",
+			Simplify:         true, SimplificationAttempted: true, SimplifyApplyStarted: true,
+			Simplification: "done", SimplifyReason: "verified", SimplifiedFromSHA: "before",
+			SimplifyDiffSHA256: "diff", SimplifyHunkSummary: "hunks",
+			SimplifyFinderRunID: "finder", SimplifyApplyRunID: "apply", SimplifyCheckRunID: "check",
 			RequireSpecReview: true,
 			SecurityAudit:     true,
 			FastTrack:         true,
@@ -1017,6 +1166,8 @@ func TestExtendedFieldsOmitemptyAndRoundTrip(t *testing.T) {
 			ManifestSHA256:     "deadbeef",
 			FastTrack:          true,
 			SharedCriticFamily: true,
+			SimplifiedFrom:     "before", SimplifyFinder: "finder", SimplifyApply: "apply",
+			SimplifyL1: "l1", SimplifyCheck: "check", SimplifyDiffSHA256: "diff",
 		})
 		return nil
 	}); err != nil {
@@ -1031,6 +1182,16 @@ func TestExtendedFieldsOmitemptyAndRoundTrip(t *testing.T) {
 	s, err := b2.View(0)
 	if err != nil {
 		t.Fatal(err)
+	}
+	task, proof := s.Tasks["T1"], s.Proofs["P1"]
+	if !task.Simplify || !task.SimplificationAttempted || !task.SimplifyApplyStarted || task.Simplification != "done" ||
+		task.SimplifyReason != "verified" || task.SimplifyHunkSummary != "hunks" || proof.SimplifyL1 != "l1" ||
+		task.SimplifiedFromSHA != "before" || proof.SimplifiedFrom != task.SimplifiedFromSHA ||
+		task.SimplifyDiffSHA256 != "diff" || proof.SimplifyDiffSHA256 != task.SimplifyDiffSHA256 ||
+		task.SimplifyFinderRunID != "finder" || proof.SimplifyFinder != task.SimplifyFinderRunID ||
+		task.SimplifyApplyRunID != "apply" || proof.SimplifyApply != task.SimplifyApplyRunID ||
+		task.SimplifyCheckRunID != "check" || proof.SimplifyCheck != task.SimplifyCheckRunID {
+		t.Fatalf("Simplify fields did not round-trip: task=%+v proof=%+v", task, proof)
 	}
 	if !s.Tasks["T1"].Stage3Required || !s.Runs["RUN1"].TokensKnown || !s.Runs["RUN1"].CostKnown ||
 		len(s.Leases["L1"].Runs) != 2 || !s.Proofs["P1"].SharedCriticFamily || s.Proofs["P1"].L2Spec != "RUN2" {
