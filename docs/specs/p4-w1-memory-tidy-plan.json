@@ -1,0 +1,55 @@
+{
+  "plan_id": "p4-w1-memory-tidy-v1",
+  "project": "darkfactory",
+  "profile": "feature",
+  "outcome": "Deliver Platform v4 Wave 1A in darkfactory with ZERO edits to v3/internal/book/ or v3/internal/engine/: standalone zero-dep Go CLI ops/memory-tidy (df-memory-tidy append + fail-closed toolless nightly tidy with dirfd O_NOFOLLOW confinement, secret pre-flight, keep() protection, closed 3-op schema/caps, full-snapshot CAS, and 3-boundary framed journal crash recovery), full -race fault-injection test suite + 03:30 UTC systemd timer units, and D-150 removal of banned deepseek-v4-pro from v3/internal/runtime/cli.go.",
+  "spec_path": "docs/specs/p4-w1-memory-tidy-spec.md",
+  "tickets": [
+    {
+      "id_ref": "P4W1-01",
+      "title": "P4W1-01: Implement standalone zero-dep Go df-memory-tidy CLI under ops/memory-tidy/",
+      "dod": "Per docs/specs/p4-w1-memory-tidy-spec.md (P4W1-01): Create standalone zero-dependency Go 1.27 module ops/memory-tidy/{go.mod,fsutil.go,protocol.go,main.go} implementing (1) single-writer host ownership (worker vs hub) and hard-exclusion of canon mirrors and owner canon files (exit 2), (2) end-to-end dirfd O_DIRECTORY|O_NOFOLLOW confinement + S_ISREG + st_nlink==1 + 0600/0700 permissions on target, archive, memory/<topic>.md, lock, tx, temp, backup, and receipts (exit 5 unsafe_path on any symlink/hardlink), (3) append subcommand acquiring <target>.tidy.lock under flock with atomic renameat, (4) tidy subcommand with 3-boundary crash recovery (pre-rename partial/complete frame rollback, post-rename missing-receipt idempotent completion, post-receipt leftover-tx cleanup), secret pre-flight regex scan (exit 4 before any HTTP call), logical bullet parser E<idx>#<hash6> + closed keep(entry) regexes + protected_overflow (>80 lines), direct zero-tool HTTP JSON client (tools:[], response_format json_object, max_tokens<=2048, timeout 45s, x-opencode-session, nonce-fenced DATA_ONLY delimiters, rejecting banned deepseek-v4-pro with exit 2), closed 3-op schema (merge|retire|demote, global & intra-op uniqueness, exact 15% loss / 25% demote / N<=5 caps, exit 3 on violation), full-snapshot CAS (sha256+ino+size+mtime_ns, exit 6 aborted_concurrent_edit), backup + framed :begin..:end read-back verification + atomic renameat + JSONL receipt. Verify ZERO changes under v3/internal/book/ or v3/internal/engine/, cd ops/memory-tidy && go vet ./... && go build ., cd v3 && go vet ./... && go test -race -count=1 ./..., and dfc hygiene-check (0 hits).",
+      "allowed_paths": [
+        "ops/memory-tidy/go.mod",
+        "ops/memory-tidy/fsutil.go",
+        "ops/memory-tidy/protocol.go",
+        "ops/memory-tidy/main.go"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "brownfield",
+      "review_mode": "dual"
+    },
+    {
+      "id_ref": "P4W1-02",
+      "title": "P4W1-02: Add df-memory-tidy fault-injection -race test suite and 03:30 UTC systemd units",
+      "dod": "Per docs/specs/p4-w1-memory-tidy-spec.md (P4W1-02): (1) Add ops/memory-tidy/tidy_test.go covering all fault-injection and invariant gates with -race: concurrent edit CAS abort (exit 6, zero writes), partial archive append crash recovery, post-rename/missing-receipt crash recovery, post-receipt/present-tx cleanup, symlink and hardlink aliases on target/archive/temp/backup/receipt (exit 5), intra-op and cross-op duplicate IDs (exit 3), unknown/mismatched hashes (exit 3), protected keep(entry) entries untouched + 81-line protected_overflow, exact 15% loss / 25% demote / N<=5=0 caps, secret canary (exit 4 with 0 HTTP calls), hard-excluded canon/mirror paths and wrong host-role (exit 2), 0600/0700 permissions, append lock serialization, direct zero-tool HTTP mock verifying tools:[], x-opencode-session, nonce fencing, max_tokens<=2048, deepseek-v4-pro rejection, and Go import-boundary test proving zero df3/internal/{book,engine} imports; (2) Add ops/memory-tidy/systemd/df-memory-tidy.service and df-memory-tidy.timer (03:30 UTC quiet hours); (3) Verify ZERO changes under v3/internal/book/ or v3/internal/engine/, cd ops/memory-tidy && go vet ./... && go test -race -count=1 ./..., cd v3 && go vet ./... && go test -race -count=1 ./..., and dfc hygiene-check (0 hits).",
+      "allowed_paths": [
+        "ops/memory-tidy/tidy_test.go",
+        "ops/memory-tidy/systemd/df-memory-tidy.service",
+        "ops/memory-tidy/systemd/df-memory-tidy.timer"
+      ],
+      "depends_on": [
+        "P4W1-01"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "brownfield",
+      "review_mode": "dual"
+    },
+    {
+      "id_ref": "P4W1-03",
+      "title": "P4W1-03: Remove banned deepseek-v4-pro mapping from v3/internal/runtime/cli.go (D-150)",
+      "dod": "Per docs/specs/p4-w1-memory-tidy-spec.md (P4W1-03): (1) In v3/internal/runtime/cli.go remove deepseek-v4-pro from PiModelSpec so only deepseek-v4.1-flash maps to opencode-go/... (preserving deepseek-v4.1-flash-free -> opencode-zen/...); (2) Update v3/internal/runtime/persist_test.go (TestPiModelSpecAndDeepSeekLaunch) and v3/internal/runtime/bwrap_linux_test.go to reflect D-150 removal of deepseek-v4-pro from opencode-go CLI mapping without touching v3/internal/book/, v3/internal/engine/, policy.go, or fleet-prod.json; (3) Verify git diff --name-only <base>..<candidate_sha> -- v3/internal/book/ v3/internal/engine/ is empty, cd v3 && go vet ./... && go test -race -count=1 ./... exits 0, and dfc hygiene-check (0 hits).",
+      "allowed_paths": [
+        "v3/internal/runtime/cli.go",
+        "v3/internal/runtime/persist_test.go",
+        "v3/internal/runtime/bwrap_linux_test.go"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "brownfield",
+      "review_mode": "dual"
+    }
+  ]
+}
