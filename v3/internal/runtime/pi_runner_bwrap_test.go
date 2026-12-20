@@ -434,6 +434,19 @@ exec "$REAL_BWRAP" "$@"
 		t.Fatalf("mailbox B socket damaged: stat=%v err=%v", st, err)
 	}
 	// Verify run B can independently submit via its own socket.
+	if err := os.WriteFile(filepath.Join(wtDirB, "hello.txt"), []byte("hello mailbox B\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(wtDirB, "add", "hello.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(wtDirB, "commit", "-m", "mailbox B commit"); err != nil {
+		t.Fatal(err)
+	}
+	shaB, err := Git(wtDirB, "rev-parse", "HEAD")
+	if err != nil || shaB == baseSHA {
+		t.Fatalf("expected new commit on wtDirB: sha=%q err=%v", shaB, err)
+	}
 	t.Chdir(wtDirB)
 	t.Setenv("DF_RUN_ID", "")
 	t.Setenv("DF_RUN_RECEIPT", "")
@@ -443,10 +456,10 @@ exec "$REAL_BWRAP" "$@"
 	t.Setenv("DF3_RUN_RECEIPT", sockB)
 	t.Setenv("DF3_RUN_PROOF", mB.key)
 	t.Setenv("DF3_CONFINED_GIT", "")
-	if err := Send(t.Context(), Submission{Run: jobB.ID, Command: "submit", SHA: baseSHA, Evidence: "mailbox B alive"}, new(bytes.Buffer)); err != nil {
+	if err := Send(t.Context(), Submission{Run: jobB.ID, Command: "submit", SHA: shaB, Evidence: "mailbox B alive"}, new(bytes.Buffer)); err != nil {
 		t.Fatalf("mailbox B submission failed: %v", err)
 	}
-	if gotB := <-mB.accepted; gotB.Verdict != "DONE" || gotB.SHA != baseSHA {
+	if gotB := <-mB.accepted; gotB.Verdict != "DONE" || gotB.SHA != shaB {
 		t.Fatalf("unexpected mailbox B receipt: %+v", gotB)
 	}
 }
