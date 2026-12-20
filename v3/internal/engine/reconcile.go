@@ -2,7 +2,9 @@ package engine
 
 import (
 	"df3/internal/book"
+	"df3/internal/fault"
 	"df3/internal/runtime"
+	"errors"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -60,7 +62,8 @@ func (e *Engine) recoverSimplification(x *book.Tx, t book.Task) error {
 		return book.ErrDenied
 	}
 	for _, l := range x.Leases {
-		if l.Token != "" && (l.ID == t.ID || l.Project == t.Project && l.Branch == t.Branch || x.Tasks[l.ID].Worktree == t.Worktree) {
+		if l.Token != "" && (l.ID == t.ID || l.Project == t.Project && l.Branch == t.Branch ||
+			t.Worktree != "" && x.Tasks[l.ID].Worktree == t.Worktree) {
 			return book.ErrDenied
 		}
 	}
@@ -76,6 +79,23 @@ func (e *Engine) recoverSimplification(x *book.Tx, t book.Task) error {
 	t.Status, t.ResumeCheckSHA = "queued", ""
 	x.Put(t)
 	return nil
+}
+
+// A failed restore must leave this task pending without rolling back the
+// lease release or the recovery of other tasks in the same transaction.
+func (e *Engine) reconcileSimplification(x *book.Tx, t book.Task) error {
+	err := e.recoverSimplification(x, t)
+	if !errors.Is(err, errSimplifyRollback) {
+		return err
+	}
+	for _, q := range x.Questions {
+		if q.Task == t.ID && q.Status == "open" {
+			t.Status = "waiting_owner"
+			x.Put(t)
+			return nil
+		}
+	}
+	return x.Ask(t, "red_stop", fault.Text(err, "SIMPLIFY_ROLLBACK_FAILED · Failed to restore the approved candidate during recovery. Inspect the worktree before resuming."), false)
 }
 
 // The intent outlives its lease. Neither a failed ref read nor a ref that
@@ -136,7 +156,7 @@ func (e *Engine) Reconcile(spool string) error {
 			t := x.Tasks[id]
 			if t.Project == e.Project && pendingSimplification(t) && x.Leases[id].Token == "" &&
 				slices.Contains([]string{"running", "reviewing", "checking", "queued"}, t.Status) && !runtime.Live(spool, t.SimplifyApplyRunID) {
-				if err := e.recoverSimplification(x, t); err != nil {
+				if err := e.reconcileSimplification(x, t); err != nil {
 					return err
 				}
 			}
@@ -210,7 +230,7 @@ func (e *Engine) Reconcile(spool string) error {
 			l.Token, l.Until = "", 0
 			x.Put(l)
 			if pendingSimplification(t) {
-				if err := e.recoverSimplification(x, t); err != nil {
+				if err := e.reconcileSimplification(x, t); err != nil {
 					return err
 				}
 				continue

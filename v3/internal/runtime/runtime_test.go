@@ -898,21 +898,33 @@ func TestSimplifyRoleMatrix(t *testing.T) {
 				t.Fatal("external sandbox bypassed the hardened seat exclusion")
 			}
 			if j.ReadOnly {
-				for _, remote := range []Interactive{cfg, external} {
+				for _, tc := range []struct {
+					profile string
+					host    Interactive
+					sandbox string
+				}{
+					{book.ProfileFeature, Interactive{}, "workspace-write"},
+					{book.ProfileHardened, Interactive{}, "workspace-write"},
+					{book.ProfileHardened, cfg, "workspace-write"}, // hardened falls back to native Codex
+					{book.ProfileHardened, external, "danger-full-access"},
+				} {
 					native := j
-					native.Seat = pool[0]
-					l, err := newLaunch(native, remote)
-					if err != nil || !hasArgSeq(l.Argv, "--sandbox", "read-only") {
-						t.Fatalf("hardened review needs native read-only confinement: %+v %v", l, err)
+					native.Seat, native.Profile = pool[0], tc.profile
+					l, err := newLaunch(native, tc.host)
+					if err != nil || l.Argv[0] != "codex" || !hasArgSeq(l.Argv, "--sandbox", tc.sandbox) ||
+						hasArgSeq(l.Argv, "-c", "sandbox_workspace_write.network_access=true") != !tc.host.ExternalSandbox {
+						t.Fatalf("%s native reviewer receipt sandbox: %+v %v", tc.profile, l, err)
 					}
 				}
-				unconfined := j
-				unconfined.Seat = pool[1]
-				if _, err := newLaunch(unconfined, cfg); err == nil {
-					t.Fatal("unconfined native reviewer allowed")
-				}
-				if _, err := newLaunch(unconfined, external); err != nil {
-					t.Fatal("enrolled isolated reviewer rejected", err)
+				for _, seat := range []Seat{{"agy", "google", "gemini-helium"}, {"devin", "devin", "swe-2.1"}} {
+					unconfined := j
+					unconfined.Seat = seat
+					if _, err := newLaunch(unconfined, cfg); err == nil {
+						t.Fatalf("unconfined native reviewer allowed: %v", seat)
+					}
+					if _, err := newLaunch(unconfined, external); err != nil {
+						t.Fatalf("enrolled isolated reviewer %v rejected: %v", seat, err)
+					}
 				}
 			}
 			j.Profile = book.ProfileQuick

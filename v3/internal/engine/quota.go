@@ -305,7 +305,8 @@ func (e *Engine) routeReviewWithPreference(role string, t book.Task, diff string
 // Rank across the union, not within each pool: an eligible preferred worker
 // can serve as a finder/checker, but a critic-only seat must never write.
 func (e *Engine) routeSimplifySeat(role string, t book.Task, fullDiff string, quota map[string]int, hardExcept ...string) (runtime.Seat, error) {
-	if book.EffectiveProfile(t.Profile) == "" {
+	profile := book.EffectiveProfile(t.Profile)
+	if profile == "" {
 		return runtime.Seat{}, errQuota
 	}
 	var pools []string
@@ -318,6 +319,13 @@ func (e *Engine) routeSimplifySeat(role string, t book.Task, fullDiff string, qu
 		return runtime.Seat{}, errQuota
 	}
 	eligible := filterTaskSeats(t, e.pool(role))
+	if checker, ok := e.Adapter.(interface {
+		CanLaunch(role, profile string, seat runtime.Seat) bool
+	}); ok {
+		eligible = slices.DeleteFunc(eligible, func(seat runtime.Seat) bool {
+			return !checker.CanLaunch(role, profile, seat)
+		})
+	}
 	var seats []runtime.Seat
 	for _, pool := range pools {
 		for _, seat := range e.pool(pool) {

@@ -24,7 +24,12 @@ type simplifyRig struct {
 
 func newSimplifyRig(t *testing.T) *simplifyRig {
 	t.Helper()
-	m := newMergeRig(t, false, book.ProfileFeature)
+	return newSimplifyRigForProfile(t, book.ProfileFeature)
+}
+
+func newSimplifyRigForProfile(t *testing.T, profile string) *simplifyRig {
+	t.Helper()
+	m := newMergeRig(t, false, profile)
 	h := &simplifyRig{mergeRig: m}
 	m.Adapter = h
 	m.Seats = append(m.Seats, piFlashSeat, agyHeliumSeat)
@@ -156,6 +161,31 @@ func TestSimplifyEligibility(t *testing.T) {
 		if got := canSimplify(tc.task, book.Proof{L2Skipped: tc.skipL2}); got != tc.want {
 			t.Errorf("canSimplify(%+v, skipped=%t) = %t", tc.task, tc.skipL2, got)
 		}
+	}
+}
+
+func TestSimplifyInteractiveRouting(t *testing.T) {
+	for _, tc := range []struct {
+		profile              string
+		finder, apply, check runtime.Seat
+	}{
+		{book.ProfileFeature, piFlashSeat, piFlashSeat, codexAstra},
+		{book.ProfileHardened, codexAstra, agyHeliumSeat, codexAstra},
+	} {
+		t.Run(tc.profile, func(t *testing.T) {
+			h := newSimplifyRigForProfile(t, tc.profile)
+			// Use the real local launch policy with the rig's agent responses.
+			h.Adapter = struct {
+				runtime.Adapter
+				runtime.Interactive
+			}{h, runtime.Interactive{}}
+			h.CallCosts = nil
+			h.run("T01")
+			h.assertSimplified("T01")
+			if h.finder.Seat != tc.finder || h.apply.Seat != tc.apply || h.check.Seat != tc.check {
+				t.Fatalf("unexpected local routing: finder=%v apply=%v check=%v", h.finder.Seat, h.apply.Seat, h.check.Seat)
+			}
+		})
 	}
 }
 
@@ -338,10 +368,25 @@ func (h *simplifyRig) interrupt() {
 	h.run("T01")
 }
 
+func TestSimplifyRecoveryEmptyWorktrees(t *testing.T) {
+	h := newSimplifyRig(t)
+	h.add("T02", "src/b")
+	h.changeTask("T01", func(task *book.Task) {
+		task.Status, task.Simplification, task.SimplificationAttempted = "reviewing", "pending", true
+	})
+	lease := h.claim("T02")
+	h.reconcile()
+	s := h.state()
+	if task := s.Tasks["T01"]; task.Status != "queued" || task.SimplifyReason != "crash_before_apply" || s.Leases["T02"].Token != lease.Token {
+		t.Fatalf("unrelated lease interfered with recovery: tasks=%+v leases=%+v", s.Tasks, s.Leases)
+	}
+}
+
 func TestSimplifyColdRecovery(t *testing.T) {
-	for _, tc := range []string{"finder", "foreign", "missing_apply", "wrong_attempt", "applying", "checking", "resume_entry", "restore_failed"} {
+	for _, tc := range []string{"finder", "foreign", "missing_apply", "wrong_attempt", "applying", "checking", "resume_entry", "restore_failed", "restore_failed_unleased"} {
 		t.Run(tc, func(t *testing.T) {
 			h := newSimplifyRig(t)
+			restoreFailed := strings.HasPrefix(tc, "restore_failed")
 			before := tc == "finder" || tc == "foreign" || tc == "missing_apply" || tc == "wrong_attempt"
 			crash := func(j runtime.Job, _ *runtime.Result) {
 				if !before && j.Role == "simplify_apply" {
@@ -367,7 +412,9 @@ func TestSimplifyColdRecovery(t *testing.T) {
 			if !pendingSimplification(s.Tasks["T01"]) || s.Leases["T01"].Token == "" || s.Tasks["T01"].SimplifyApplyStarted == before {
 				t.Fatalf("live writer lost its fence: %+v", s.Tasks)
 			}
-			if tc == "restore_failed" {
+			if restoreFailed {
+				h.add("T02", "src/b")
+				h.claim("T02")
 				lock := filepath.Join(h.git(h.apply.Tree, "rev-parse", "--absolute-git-dir"), "index.lock")
 				h.must(os.WriteFile(lock, nil, 0600))
 			}
@@ -381,17 +428,39 @@ func TestSimplifyColdRecovery(t *testing.T) {
 						x.Put(book.Run{ID: "other", Task: task.ID, Role: "simplify_apply", Start: x.At, AttemptID: "other", ManifestSHA256: x.Runs[h.finder.ID].ManifestSHA256})
 					}
 				}
-				if tc == "resume_entry" {
-					l.Token, task.Status = "", "queued"
+				if tc == "resume_entry" || tc == "restore_failed_unleased" {
+					l.Token, l.Until, task.Status = "", 0, "queued"
+				}
+				if restoreFailed {
+					// A second expired lease sorts after the broken checkout.
+					sibling, lease := x.Tasks["T02"], x.Leases["T02"]
+					sibling.Simplify, sibling.Simplification, sibling.SimplificationAttempted = true, "pending", true
+					lease.Until = 1
+					x.Put(sibling)
+					x.Put(lease)
 				}
 				x.Put(l)
 				x.Put(task)
 				return nil
 			}))
-			if tc == "restore_failed" {
-				assertFaultCode(t, h.Reconcile(t.TempDir()), "SIMPLIFY_ROLLBACK_FAILED")
-				if task := h.state().Tasks["T01"]; !pendingSimplification(task) || task.Status == "queued" || h.mainSHA() != h.base {
-					t.Fatalf("unverified restore requeued: %+v", task)
+			if restoreFailed {
+				h.reconcile()
+				s = h.state()
+				task, lease, q := s.Tasks["T01"], s.Leases["T01"], s.Questions["Q1"]
+				if !pendingSimplification(task) || task.Status != "waiting_owner" || !task.SimplifyApplyStarted || task.SimplifiedFromSHA != h.finder.SHA ||
+					lease.Token != "" || lease.Until != 0 || len(s.Questions) != 1 || q.Task != task.ID || q.Status != "open" || q.Kind != "red_stop" ||
+					!strings.HasPrefix(q.Text, "SIMPLIFY_ROLLBACK_FAILED · ") || h.mainSHA() != h.base || len(s.Proofs) != 0 {
+					t.Fatalf("failed restore not parked: task=%+v lease=%+v questions=%+v", task, lease, s.Questions)
+				}
+				if sibling := s.Tasks["T02"]; sibling.Status != "queued" || sibling.SimplifyReason != "crash_before_apply" || s.Leases[sibling.ID].Token != "" {
+					t.Fatalf("sibling recovery lost: %+v", sibling)
+				}
+				// A stale status must not cause a duplicate question or abort reconciliation.
+				h.changeTask(task.ID, func(task *book.Task) { task.Status = "queued" })
+				h.reconcile()
+				s = h.state()
+				if task := s.Tasks["T01"]; task.Status != "waiting_owner" || !pendingSimplification(task) || len(s.Questions) != 1 || s.Questions[q.ID].Status != "open" {
+					t.Fatalf("existing red stop lost: task=%+v questions=%+v", task, s.Questions)
 				}
 				return
 			}

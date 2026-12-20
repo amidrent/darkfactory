@@ -1280,6 +1280,33 @@ func TestRouteSimplifySeat(t *testing.T) {
 	}
 }
 
+func TestSimplifySeatLaunchability(t *testing.T) {
+	eng := Engine{Policy: Policy{Seats: []runtime.Seat{piFlashSeat, agyHeliumSeat, devinSweSeat, codexAstra}}}
+	q := map[string]int{key(piFlashSeat): 90, key(agyHeliumSeat): 80, key(devinSweSeat): 70, key(codexAstra): 60}
+	local := &runtime.Interactive{}
+	external := &runtime.Interactive{ExternalSandbox: true, Machine: "isolated"}
+	for _, tc := range []struct {
+		host          *runtime.Interactive
+		role, profile string
+		except        []string
+		want          runtime.Seat
+	}{
+		{local, "simplify_check", book.ProfileFeature, []string{"deepseek"}, codexAstra},
+		{local, "simplify_finder", book.ProfileHardened, nil, codexAstra},
+		{local, "simplify_check", book.ProfileFeature, []string{"deepseek", "openai"}, runtime.Seat{}},
+		{local, "simplify_apply", book.ProfileHardened, nil, agyHeliumSeat},
+		{external, "simplify_check", book.ProfileFeature, []string{"deepseek"}, agyHeliumSeat},
+		{external, "simplify_finder", book.ProfileHardened, nil, agyHeliumSeat},
+		{nil, "simplify_finder", book.ProfileHardened, nil, agyHeliumSeat}, // batch
+	} {
+		eng.Adapter = runtime.Gateway{Interactive: tc.host}
+		got, err := eng.routeSimplifySeat(tc.role, book.Task{Profile: tc.profile}, "", q, tc.except...)
+		if got != tc.want || (tc.want == (runtime.Seat{}) && err != errQuota) || (tc.want != (runtime.Seat{}) && err != nil) {
+			t.Errorf("%s/%s host=%+v except=%v: got %v, %v; want %v", tc.profile, tc.role, tc.host, tc.except, got, err, tc.want)
+		}
+	}
+}
+
 func TestRouteSimplifyPoolBoundaries(t *testing.T) {
 	eng := Engine{Policy: Policy{
 		Seats:         []runtime.Seat{piFlashSeat, agyHeliumSeat, codexAstra},

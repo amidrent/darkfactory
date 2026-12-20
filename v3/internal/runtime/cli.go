@@ -149,6 +149,31 @@ func (c Interactive) forSeat(s Seat) Interactive {
 	}
 	return c
 }
+
+// CanLaunch checks the seat and sandbox policy shared by routing and newLaunch.
+// Job-specific checks (including the selected backend) still run at launch.
+func (c Interactive) CanLaunch(role, profile string, seat Seat) bool {
+	if !seat.Interactive() || !seat.eligibleFor(Job{Role: role, Profile: profile}) {
+		return false
+	}
+	if c.ExternalSandbox {
+		return true
+	}
+	// Neither native client has a local sandbox for Simplify reviews.
+	if isSimplifyReview(role) && (seat.Provider == "agy" || seat.Provider == "devin") {
+		return false
+	}
+	return profile != book.ProfileHardened || seat.Provider != "pi"
+}
+
+// CanLaunch applies interactive restrictions only to jobs sent to a terminal.
+func (g Gateway) CanLaunch(role, profile string, seat Seat) bool {
+	if g.Interactive == nil || role == "check" {
+		return seat.eligibleFor(Job{Role: role, Profile: profile})
+	}
+	return g.Interactive.CanLaunch(role, profile, seat)
+}
+
 func (g Gateway) TerminalName(j Job) string {
 	if g.Interactive == nil || j.Role == "check" || !j.Seat.Interactive() {
 		return ""
@@ -183,14 +208,9 @@ func newLaunch(j Job, cfg Interactive) (*launch, error) {
 		"simplify_finder": "Поиск упрощений", "simplify_apply": "Упрощение", "simplify_check": "Проверка упрощений",
 	}[j.Role]
 	agent := map[string]string{"codex": "Codex", "devin": "Devin", "pi": "Pi", "agy": "AGY"}[j.Seat.Provider]
-	if role == "" || !j.Seat.Interactive() || !j.Seat.eligibleFor(j) || !regexp.MustCompile("^T[0-9]{1,12}$").MatchString(j.Task) ||
+	if role == "" || !cfg.CanLaunch(j.Role, j.Profile, j.Seat) || !regexp.MustCompile("^T[0-9]{1,12}$").MatchString(j.Task) ||
 		j.ReadOnly == IsWritableRole(j.Role) || j.MaxCostMicro != 0 || !slices.Contains([]string{"medium", "high", "xhigh", "persistent"}, j.Effort) ||
 		cfg.ExternalSandbox && cfg.Machine == "" {
-		return nil, book.ErrDenied
-	}
-	// These native clients have no local read-only wrapper. Never turn a
-	// Simplify review into an unrestricted interactive session on this host.
-	if isSimplifyReview(j.Role) && !cfg.ExternalSandbox && (j.Seat.Provider == "agy" || j.Seat.Provider == "devin") {
 		return nil, book.ErrDenied
 	}
 	if j.Profile != "" && !book.ValidProfile(j.Profile) {
@@ -287,9 +307,7 @@ func newLaunch(j Job, cfg Interactive) (*launch, error) {
 			// External confinement is opt-in for an enrolled isolated Core (e.g.
 			// rootless OCI). Local terminals always use Codex's own workspace sandbox.
 			sandbox := "workspace-write"
-			if isSimplifyReview(j.Role) {
-				sandbox = "read-only"
-			} else if cfg.ExternalSandbox {
+			if cfg.ExternalSandbox {
 				sandbox = "danger-full-access"
 			}
 			codexEffort := j.Effort
@@ -298,9 +316,8 @@ func newLaunch(j Job, cfg Interactive) (*launch, error) {
 			}
 			argv = append(argv, "--no-daemon", "--sandbox", sandbox, "--ask-for-approval", "never", "-c", fmt.Sprintf("model_reasoning_effort=%q", codexEffort))
 			if sandbox == "workspace-write" {
-				// Codex Linux bwrap+seccomp workspace-write blocks AF_UNIX connect() to
-				// DF3_RUN_RECEIPT unless sandbox_workspace_write.network_access=true.
-				// Writes outside the assigned worktree remain read-only.
+				// Native read-only blocks AF_UNIX connect() to DF_RUN_RECEIPT.
+				// Review verdicts still require the original SHA and a clean tree.
 				argv = append(argv, "-c", "sandbox_workspace_write.network_access=true")
 			}
 			if j.Profile != book.ProfileQuick && (j.Effort == "persistent" || j.Effort == "xhigh") {
@@ -314,9 +331,6 @@ func newLaunch(j Job, cfg Interactive) (*launch, error) {
 		argv = append(argv, "--process-model", "in-process", "--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--", prompt)
 	case "pi":
 		if !validExecName(cfg.PiRunnerBin) || !validExecName(cfg.PiCodexBin) {
-			return nil, book.ErrDenied
-		}
-		if j.Profile == book.ProfileHardened && !cfg.ExternalSandbox {
 			return nil, book.ErrDenied
 		}
 		if shouldUsePiPersistent(j) {
