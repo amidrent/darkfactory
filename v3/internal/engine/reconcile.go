@@ -28,6 +28,56 @@ func latestCompletedWorkerForSHA(s book.State, t book.Task, sha string) book.Run
 	return worker
 }
 
+// A pending flag alone is never permission to discard files. Bind the writable
+// run to this task's approved attempt, not an older run on the same task.
+func startedSimplifyApply(s book.State, t book.Task) bool {
+	if !t.SimplifyApplyStarted {
+		return false
+	}
+	origin := s.Runs[t.SimplifyFinderRunID]
+	if origin.ID == "" {
+		origin = latestCompletedWorkerForSHA(s, t, t.SimplifiedFromSHA)
+	} else if origin.Role != "simplify_finder" {
+		return false
+	}
+	if origin.Task != t.ID || origin.SHA != t.SimplifiedFromSHA {
+		return false
+	}
+	for _, r := range s.Runs {
+		if r.Task == t.ID && r.Role == "simplify_apply" && r.AttemptID == origin.AttemptID &&
+			r.ManifestSHA256 == origin.ManifestSHA256 && r.Start >= origin.End &&
+			(t.SimplifyApplyRunID == "" || t.SimplifyApplyRunID == r.ID) {
+			return true
+		}
+	}
+	return false
+}
+
+// Both recovery paths release their lease in this same Book transaction. No
+// scheduler can acquire the checkout between the check, reset and requeue.
+func (e *Engine) recoverSimplification(x *book.Tx, t book.Task) error {
+	if !pendingSimplification(t) || t.Project != e.Project {
+		return book.ErrDenied
+	}
+	for _, l := range x.Leases {
+		if l.Token != "" && (l.ID == t.ID || l.Project == t.Project && l.Branch == t.Branch || x.Tasks[l.ID].Worktree == t.Worktree) {
+			return book.ErrDenied
+		}
+	}
+	reason := "crash_before_apply"
+	if startedSimplifyApply(x.State, t) {
+		if err := e.restoreApproved(t, t.SimplifiedFromSHA); err != nil {
+			return err
+		}
+		t.SHA = t.SimplifiedFromSHA
+		reason = "rollback: crash_recovery"
+	}
+	skipSimplification(&t, reason)
+	t.Status, t.ResumeCheckSHA = "queued", ""
+	x.Put(t)
+	return nil
+}
+
 // The intent outlives its lease. Neither a failed ref read nor a ref that
 // landed without the expected checkout proves that it is safe to proceed.
 func (e *Engine) reconcileLocalMerge(x *book.Tx, t book.Task) error {
@@ -84,6 +134,12 @@ func (e *Engine) Reconcile(spool string) error {
 	return e.B.Change(0, "reconcile", func(x *book.Tx) error {
 		for _, id := range slices.Sorted(maps.Keys(x.Tasks)) {
 			t := x.Tasks[id]
+			if t.Project == e.Project && pendingSimplification(t) && x.Leases[id].Token == "" &&
+				slices.Contains([]string{"running", "reviewing", "checking", "queued"}, t.Status) && !runtime.Live(spool, t.SimplifyApplyRunID) {
+				if err := e.recoverSimplification(x, t); err != nil {
+					return err
+				}
+			}
 			if t.Project == e.Project && t.Status == "merging" && t.PendingMergeBranch != "" {
 				if err := e.reconcileLocalMerge(x, t); err != nil {
 					return err
@@ -118,10 +174,10 @@ func (e *Engine) Reconcile(spool string) error {
 					continue
 				}
 				out, err := runtime.Receipt(filepath.Join(spool, r.ID))
+				if (err != nil || pendingSimplification(t)) && runtime.Live(spool, r.ID) {
+					anyLive = true
+				}
 				if err != nil {
-					if runtime.Live(spool, r.ID) {
-						anyLive = true
-					}
 					anyMissingReceipt = true
 				}
 				open = append(open, openRun{run: r, out: out, err: err})
@@ -131,7 +187,7 @@ func (e *Engine) Reconcile(spool string) error {
 				x.Put(l)
 				continue
 			}
-			if (len(open) == 0 || anyMissingReceipt) && l.Until > time.Now().UnixMilli() {
+			if (pendingSimplification(t) || len(open) == 0 || anyMissingReceipt) && l.Until > time.Now().UnixMilli() {
 				continue
 			}
 			checksOnly := t.Status == "checking" && len(open) > 0 && t.SHA != ""
@@ -151,8 +207,14 @@ func (e *Engine) Reconcile(spool string) error {
 				}
 				x.Put(r)
 			}
-			l.Token = ""
+			l.Token, l.Until = "", 0
 			x.Put(l)
+			if pendingSimplification(t) {
+				if err := e.recoverSimplification(x, t); err != nil {
+					return err
+				}
+				continue
+			}
 			if checksOnly && latestCompletedWorker(x.State, t).ID != "" && runtime.Clean(t.Worktree, t.SHA) {
 				t.ResumeCheckSHA = t.SHA
 				t.Status = "queued"

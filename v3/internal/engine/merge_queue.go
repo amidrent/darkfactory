@@ -156,7 +156,12 @@ func (a *attempt) rebase(s book.State, p *book.Proof, curMain string, scope []st
 		return false, a.retry("BASE_MOVED · Base branch advanced on overlapping or unscoped paths")
 	}
 	prevHead := p.SHA
+	// Rebase the simplified target, never its original L2 input. Preserve
+	// the entire Simplify chain on p across this and subsequent rebases.
 	reviewed := cmp.Or(p.ReviewedSHA, prevHead)
+	if p.SimplifiedFrom != "" && s.Runs[p.SimplifyApply].SHA != reviewed {
+		return false, fault.New("PROOF_INVALID", "Rebase must preserve the verified simplification target")
+	}
 	from := cmp.Or(p.RebasedFrom, a.main)
 	replayBase := cmp.Or(p.RebasedReplayBase, stepBase)
 	digest := p.DiffSHA256

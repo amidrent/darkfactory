@@ -1243,6 +1243,62 @@ func TestGeneratedProductionFleetLegoToggles(t *testing.T) {
 	})
 }
 
+func TestRouteSimplifySeat(t *testing.T) {
+	piHelium := runtime.Seat{Provider: "pi", Family: "google", Model: "gemini-helium"}
+	ordered := []runtime.Seat{piFlashSeat, agyHeliumSeat, piHelium, codexAstra, agyNeonSeat}
+	eng := &Engine{Policy: Policy{Seats: append(slices.Clone(ordered), piZenDeepSeek, piProSeat)}}
+	slices.Reverse(eng.Seats)
+	for _, role := range []string{"simplify_finder", "simplify_apply", "simplify_check"} {
+		t.Run(role, func(t *testing.T) {
+			q := map[string]int{}
+			for _, seat := range ordered {
+				q[key(seat)] = 5
+			}
+			want := func(task book.Task, diff string, quota map[string]int, expected runtime.Seat, except ...string) {
+				t.Helper()
+				seat, err := eng.routeSimplifySeat(role, task, diff, quota, except...)
+				if seat != expected || (expected == (runtime.Seat{}) && err != errQuota) || (expected != (runtime.Seat{}) && err != nil) {
+					t.Fatalf("seat=%v err=%v, want %v", seat, err, expected)
+				}
+			}
+			feature := book.Task{Profile: book.ProfileFeature}
+			hardened := book.Task{Profile: book.ProfileHardened}
+			want(hardened, "", q, agyHeliumSeat)
+			want(hardened, "", map[string]int{key(piFlashSeat): 100, key(piHelium): 100}, runtime.Seat{})
+			want(feature, "", q, codexAstra, "deepseek", "google")
+			want(feature, "", map[string]int{key(piZenDeepSeek): 90, key(piProSeat): 90}, runtime.Seat{})
+			onlyOpenAI := map[string]int{key(codexAstra): 100}
+			want(book.Task{SecurityAudit: true}, "", onlyOpenAI, runtime.Seat{})
+			want(feature, "diff --git a/redteam/input b/redteam/input", onlyOpenAI, runtime.Seat{})
+			want(book.Task{Profile: book.ProfileHardened, SecurityAudit: true}, "", map[string]int{key(piFlashSeat): 90, key(codexAstra): 90, key(agyNeonSeat): 5}, agyNeonSeat)
+			for _, seat := range ordered {
+				want(feature, "", q, seat)
+				q[key(seat)] = 4
+			}
+			want(feature, "", q, runtime.Seat{})
+		})
+	}
+}
+
+func TestRouteSimplifyPoolBoundaries(t *testing.T) {
+	eng := Engine{Policy: Policy{
+		Seats:         []runtime.Seat{piFlashSeat, agyHeliumSeat, codexAstra},
+		RoleProviders: map[string][]string{"worker": {"codex"}, "critic": {"agy"}, "spec_critic": {"pi"}},
+	}}
+	q := map[string]int{key(piFlashSeat): 60, key(agyHeliumSeat): 70, key(codexAstra): 80}
+	for _, role := range []string{"simplify_finder", "simplify_check"} {
+		if s, err := eng.routeSimplifySeat(role, book.Task{}, "", q); err != nil || s != piFlashSeat {
+			t.Fatalf("%s missed preferred spec critic: %v %v", role, s, err)
+		}
+		if s, err := eng.routeSimplifySeat(role, book.Task{SecurityAudit: true}, "", q, "deepseek", "google"); err != errQuota || s != (runtime.Seat{}) {
+			t.Fatalf("%s bypassed audit exclusion on worker fallback: %v %v", role, s, err)
+		}
+	}
+	if s, err := eng.routeSimplifySeat("simplify_apply", book.Task{}, "", q); err != nil || s != codexAstra {
+		t.Fatalf("apply used a reviewer outside the worker pool: %v %v", s, err)
+	}
+}
+
 func TestD144EngineRoutingMatrix(t *testing.T) {
 	allSeats := []runtime.Seat{agyOpusSeat, agyNeonSeat, codexAstra, piFlashSeat, piProSeat, piZenDeepSeek, piAstraSeat}
 	roleProviders := map[string][]string{

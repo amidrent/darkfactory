@@ -302,6 +302,46 @@ func (e *Engine) routeReviewWithPreference(role string, t book.Task, diff string
 	return seat, nil
 }
 
+// Rank across the union, not within each pool: an eligible preferred worker
+// can serve as a finder/checker, but a critic-only seat must never write.
+func (e *Engine) routeSimplifySeat(role string, t book.Task, fullDiff string, quota map[string]int, hardExcept ...string) (runtime.Seat, error) {
+	if book.EffectiveProfile(t.Profile) == "" {
+		return runtime.Seat{}, errQuota
+	}
+	var pools []string
+	switch role {
+	case "simplify_finder", "simplify_check":
+		pools = []string{"critic", "spec_critic", "worker"}
+	case "simplify_apply":
+		pools = []string{"worker"}
+	default:
+		return runtime.Seat{}, errQuota
+	}
+	eligible := filterTaskSeats(t, e.pool(role))
+	var seats []runtime.Seat
+	for _, pool := range pools {
+		for _, seat := range e.pool(pool) {
+			if seat.Family == "deepseek" && key(seat) != piDeepSeekFlashSeatID {
+				continue // Only the enrolled paid Flash route is active (D-150).
+			}
+			if slices.Contains(eligible, seat) && !slices.Contains(seats, seat) {
+				seats = append(seats, seat)
+			}
+		}
+	}
+	// preferred moves each seat to the front, so promote the primary last.
+	for _, id := range []string{"codex/gpt-6.3-astra", "pi/gemini-helium", "agy/gemini-helium", piDeepSeekFlashSeatID} {
+		if seatInPool(seats, id) {
+			seats = preferred(seats, id)
+		}
+	}
+	seat, err := runtime.Route(seats, quota, d88ExcludedFamilies(t, fullDiff, hardExcept)...)
+	if err != nil {
+		return runtime.Seat{}, errQuota
+	}
+	return seat, nil
+}
+
 func (e *Engine) quota() map[string]int {
 	now := time.Now().UnixMilli()
 	q := maps.Clone(e.Limits.Quota)

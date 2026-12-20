@@ -394,6 +394,10 @@ func (a *attempt) retry(text string) error {
 		t := x.Tasks[a.t.ID]
 		t.Feedback = text
 		t.ResumeCheckSHA = ""
+		if t.Simplification == "done" {
+			// Rework supersedes this candidate, not the task's one-shot lock.
+			skipSimplification(&t, "superseded_by_rework")
+		}
 		t.ReviewedSHA, t.RebasedFrom, t.RebasedReplayBase, t.DiffSHA256 = "", "", "", ""
 		t.PendingMergeMain, t.PendingMergeBranch = "", ""
 		if kind == "question" {
@@ -553,6 +557,9 @@ type callOpts struct {
 	role               string
 	file               *verify.File
 	diff               string
+	scopeOverride      []string
+	feedbackOverride   string
+	compareBaseSHA     string
 	hardExcept         []string
 	preferExcept       []string
 	arbiterTargetRunID string
@@ -636,12 +643,12 @@ func (a *attempt) callWithOpts(ctx context.Context, opts callOpts) (book.Run, ru
 	}
 	maxTries := len(a.pool(role)) + 1
 	switch role {
-	case "check":
-		maxTries = 1
-	case "critic", "spec_critic":
+	case "check", "simplify_apply":
+		maxTries = 1 // Never rotate a writable simplifier after launch.
+	case "critic", "spec_critic", "simplify_finder", "simplify_check":
 		maxTries = len(a.Seats) + 1 // Include possible reserve rotations.
 	}
-	isReview := role == "critic" || role == "spec_critic" || role == "arbiter"
+	isReview := runtime.IsReviewRole(role)
 	reviewDiff := opts.diff
 	if isReview && reviewDiff == "" {
 		if a.reviewDiff != "" {
@@ -664,6 +671,10 @@ func (a *attempt) callWithOpts(ctx context.Context, opts callOpts) (book.Run, ru
 			seat, err = a.routeWorkerForTask(a.t, a.quota(), localExcluded)
 		case "check":
 			seat = a.Seats[0]
+		case "simplify_finder", "simplify_apply", "simplify_check":
+			hard := append(slices.Clone(opts.hardExcept), localExcluded...)
+			// D-137 needs the full diff even when the reviewer sees only hunks.
+			seat, err = a.routeSimplifySeat(role, a.t, cmp.Or(a.reviewDiff, reviewDiff), a.quota(), hard...)
 		case "critic", "spec_critic", "arbiter":
 			hard := append(slices.Clone(opts.hardExcept), localExcluded...)
 			seat, err = a.routeReviewWithPreference(role, a.t, reviewDiff, a.quota(), opts.preferExcept, hard...)
@@ -695,10 +706,12 @@ func (a *attempt) callWithOpts(ctx context.Context, opts callOpts) (book.Run, ru
 			Main: a.main, BaseBranch: a.baseBranch(), Branch: a.t.Branch, ScopeMode: scopeMode,
 			Project: a.Project, Space: a.Space, Profile: spec.Name,
 			ID: id, Task: a.t.ID, Role: role, Tree: a.t.Worktree, SHA: a.t.SHA,
-			Effort: effort, Seat: seat, ReadOnly: role != "worker",
+			Effort: effort, Seat: seat, ReadOnly: !runtime.IsWritableRole(role), CompareBaseSHA: opts.compareBaseSHA,
 		}
-		if role == "worker" {
+		if runtime.IsWritableRole(role) || role == "simplify_finder" {
 			job.BaseAfterDeps = a.t.BaseAfterDeps
+		}
+		if runtime.IsWritableRole(role) {
 			job.FastTrack = a.t.FastTrack
 			job.UrgentIncident = a.t.UrgentIncident
 		}
@@ -717,7 +730,10 @@ func (a *attempt) callWithOpts(ctx context.Context, opts callOpts) (book.Run, ru
 			job.WallBudgetSeconds = spec.WallBudgetSeconds
 			job.MaxContinuations = spec.MaxContinuations
 		}
-		if seat.Provider == "agy" && role == "worker" {
+		if role == "simplify_apply" {
+			job.Feedback = opts.feedbackOverride
+		}
+		if seat.Provider == "agy" && runtime.IsWritableRole(role) {
 			switch {
 			case a.headlessRotated:
 				job.AgyMode = runtime.AgyModeHeadlessPersist
@@ -730,11 +746,14 @@ func (a *attempt) callWithOpts(ctx context.Context, opts callOpts) (book.Run, ru
 		data, _ := json.Marshal([]string{a.request.Raw, a.request.Outcome, a.t.Title})
 		job.DataOnly = string(data)
 		job.Scope = slices.Clone(effectiveScope)
+		if opts.scopeOverride != nil {
+			job.Scope, job.ScopeMode = slices.Clone(opts.scopeOverride), "strict"
+		}
 		job.DisjointRebaseEligible = a.rebaseEligible(effectiveScope)
 		if role != "check" {
 			job.MaxCostMicro = a.CallCosts[key(seat)]
 		}
-		if isReview && !interactive(a.Adapter, job) {
+		if isReview && (role == "simplify_finder" || role == "simplify_check" || !interactive(a.Adapter, job)) {
 			if reviewDiff != "" {
 				job.Diff = reviewDiff
 			} else {
@@ -808,8 +827,14 @@ func (a *attempt) callWithOpts(ctx context.Context, opts callOpts) (book.Run, ru
 			switch role {
 			case "check":
 				t.Status = "checking"
-			case "critic", "spec_critic":
+			case "critic", "spec_critic", "simplify_finder", "simplify_check":
 				t.Status = "reviewing"
+			case "simplify_apply":
+				if !pendingSimplification(t) || t.SimplifyApplyStarted || t.SimplifiedFromSHA != job.SHA || !runtime.Clean(job.Tree, job.SHA) {
+					return errSimplifyDrift
+				}
+				// The immutable run and the authority to roll back must appear together.
+				t.Status, t.SimplifyApplyStarted, t.SimplifyApplyRunID = "running", true, id
 			case "arbiter":
 				t.Status = "arbitrating"
 			}
@@ -819,14 +844,21 @@ func (a *attempt) callWithOpts(ctx context.Context, opts callOpts) (book.Run, ru
 		if err != nil {
 			return r, result, f, err
 		}
+		if role == "simplify_apply" {
+			a.t.SimplifyApplyStarted, a.t.SimplifyApplyRunID = true, id
+		}
 		result, err = a.Adapter.Call(ctx, job)
 		complete := slices.Contains([]string{"DONE", "APPROVE", "REQUEST_CHANGES", "DEADLOCK"}, result.Verdict)
 		ok := err == nil && result.ID == id && result.TokensIn >= 0 && result.TokensOut >= 0 && result.CPU >= 0 && result.MiB >= 0 && result.CostMicro >= 0 && result.CostMicro <= job.MaxCostMicro && release.SHA.MatchString(result.SHA)
 		if !complete || job.ReadOnly {
 			ok = ok && result.SHA == job.SHA
 		}
-		if complete {
-			ok = ok && runtime.Clean(job.Tree, result.SHA)
+		// Do not lose the no-edit signal when an otherwise unchanged submission
+		// fails cleanliness: that path must preserve foreign files, not reset.
+		noEdits := role == "simplify_apply" && result.Verdict == "DONE" && result.SHA == job.SHA
+		noEditDrift := false
+		if complete && (ok || noEdits) && !runtime.Clean(job.Tree, result.SHA) {
+			noEditDrift, ok = noEdits, false
 		}
 		if ok && complete && role == "worker" {
 			scopeBase := job.BaseAfterDeps
@@ -935,6 +967,9 @@ func (a *attempt) callWithOpts(ctx context.Context, opts callOpts) (book.Run, ru
 		})
 		if err != nil {
 			return r, result, f, err
+		}
+		if noEditDrift {
+			return r, result, f, errSimplifyDrift
 		}
 		if canRotateHeadless {
 			a.headlessRotated = true
@@ -1047,7 +1082,8 @@ func reconstructGreenProof(s book.State, t book.Task, main, base, branch string,
 	if !release.SHA.MatchString(t.SHA) || len(files) == 0 {
 		return book.Proof{}, false
 	}
-	reviewed := cmp.Or(t.ReviewedSHA, t.SHA)
+	simplifyTarget := cmp.Or(t.ReviewedSHA, t.SHA)
+	reviewed := cmp.Or(t.SimplifiedFromSHA, simplifyTarget)
 	worker := latestCompletedWorkerForSHA(s, t, reviewed)
 	if worker.ID == "" {
 		return book.Proof{}, false
@@ -1056,7 +1092,7 @@ func reconstructGreenProof(s book.State, t book.Task, main, base, branch string,
 	// an intermediate rebased SHA is neither the reviewed nor the final SHA.
 	var runs []book.Run
 	for _, r := range s.Runs {
-		if r.Task == t.ID && r.Start >= worker.End && r.Status == "ok" && (r.SHA == reviewed || r.SHA == t.SHA) &&
+		if r.Task == t.ID && r.Start >= worker.End && r.Status == "ok" && (r.SHA == reviewed || r.SHA == simplifyTarget || r.SHA == t.SHA) &&
 			r.AttemptID == worker.AttemptID && r.ManifestSHA256 == worker.ManifestSHA256 {
 			runs = append(runs, r)
 		}
@@ -1129,6 +1165,12 @@ func reconstructGreenProof(s book.State, t book.Task, main, base, branch string,
 		p.L2Spec, p.SpecArbiter = specCritic.ID, specArb.ID
 		p.SharedCriticFamily = specCritic.Family == critic.Family
 	}
+	if t.Simplification == "done" {
+		p.SimplifiedFrom, p.SimplifyDiffSHA256 = t.SimplifiedFromSHA, t.SimplifyDiffSHA256
+		p.SimplifyFinder, p.SimplifyApply, p.SimplifyCheck = t.SimplifyFinderRunID, t.SimplifyApplyRunID, t.SimplifyCheckRunID
+		p.SimplifyL1, _ = checks(simplifyTarget, s.Runs[p.SimplifyApply].End)
+		reviewEnd = s.Runs[p.SimplifyCheck].End
+	}
 	if t.ReviewedSHA != "" {
 		p.RebaseL1, _ = checks(t.SHA, reviewEnd)
 	}
@@ -1176,6 +1218,16 @@ func (a *attempt) execute(s book.State) error {
 	if !CanExecuteCodeTask(s, a.t, a.Stage3CutoverAt) {
 		return fault.New("STAGE3_REQUIRED", "Task requires a passing Stage 3 spec review or valid fast-track before execution")
 	}
+	if pendingSimplification(a.t) {
+		// A newly dispatched lease can encounter an interrupted attempt before
+		// prepare checks HEAD. Recover under that fence and yield to the next tick.
+		return a.change("simplify_recovery", true, func(x *book.Tx) error {
+			if l := x.Leases[a.t.ID]; l.Run != "" || len(l.Runs) != 0 {
+				return book.ErrDenied // Never consume the previous writer's own lease.
+			}
+			return a.recoverSimplification(x, x.Tasks[a.t.ID])
+		})
+	}
 	if err := a.prepare(s); err != nil {
 		return err
 	}
@@ -1197,14 +1249,11 @@ func (a *attempt) execute(s book.State) error {
 		return err
 	}
 	if p, ok := reconstructGreenProof(s, a.t, a.main, a.base, a.baseBranch(), a.checks()); ok {
-		if err := runtime.Inspect(a.t.Worktree, a.main, p.SHA); err != nil {
-			return err
-		}
 		a.attemptID = p.AttemptID
-		return a.integrateAccepted(s, p, effectiveScope)
+		return a.finishGreen(s, p, effectiveScope)
 	}
-	if a.t.ReviewedSHA != "" {
-		return fault.New("PROOF_INVALID", "Cannot resume the rebased candidate without its exact review and check receipts")
+	if a.t.ReviewedSHA != "" || a.t.Simplification == "done" {
+		return fault.New("PROOF_INVALID", "Cannot resume the transformed candidate without its exact review and check receipts")
 	}
 	w, err := a.workerRun(s)
 	if err != nil {
@@ -1396,7 +1445,15 @@ func (a *attempt) execute(s book.State) error {
 	if err != nil || !release.Green(s, p) {
 		return fault.New("PROOF_INVALID", "Check ordered L1 results, review family and exact candidate SHA")
 	}
-	if err = runtime.Inspect(a.t.Worktree, a.main, p.SHA); err != nil {
+	return a.finishGreen(s, p, effectiveScope)
+}
+
+func (a *attempt) finishGreen(s book.State, p book.Proof, effectiveScope []string) error {
+	if err := runtime.Inspect(a.t.Worktree, a.main, p.SHA); err != nil {
+		return err
+	}
+	s, p, err := a.simplify(s, p, effectiveScope)
+	if err != nil {
 		return err
 	}
 	return a.integrateAccepted(s, p, effectiveScope)

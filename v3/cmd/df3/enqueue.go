@@ -16,7 +16,7 @@ import (
 
 func runEnqueue(_ context.Context, args []string, out io.Writer) error {
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
-		fmt.Fprintln(out, `dfc enqueue --write --book DB [--fleet PATH] --project ID --plan-file PATH [--spec-review-id SR_ID | --fast-track --fast-track-reason TEXT [--urgent-decision-id D_ID]] [--request-id R_ID] [--json]
+		fmt.Fprintln(out, `dfc enqueue --write --book DB [--fleet PATH] --project ID --plan-file PATH [--spec-review-id SR_ID | --fast-track --fast-track-reason TEXT [--urgent-decision-id D_ID]] [--request-id R_ID] [--simplify] [--json]
 
 --plan-file plan.json (strict JSON; unknown and duplicate keys are rejected):
 {
@@ -30,6 +30,9 @@ func runEnqueue(_ context.Context, args []string, out io.Writer) error {
   }]
 }
 project must match --project; profile: quick | feature | hardened | research.
+--simplify opts into one post-approval simplification (default on for feature and
+hardened, off for quick, research and --fast-track). Optional "simplify" boolean
+on a ticket overrides the plan's "simplify", which overrides the CLI and default.
 spec_path is required except with --fast-track (omit it then). Optional: tickets_path.
 tickets: 1–25; unique id_ref; allowed_paths: non-empty repo-relative paths.
 priority: 1–5; field: brownfield | bluefield | greenfield.
@@ -53,6 +56,7 @@ security_audit (boolean), new_service (boolean), exception and preferred_model (
 	planFile := f.String("plan-file", "", "path to plan.json")
 	specReviewID := f.String("spec-review-id", "", "latest passing Stage 3 SpecReview ID")
 	fastTrack := f.Bool("fast-track", false, "fast-track single-ticket enqueue without spec_path")
+	simplify := f.Bool("simplify", false, "opt into one post-approval simplification")
 	fastTrackReason := f.String("fast-track-reason", "", "non-empty reason required for --fast-track")
 	urgentDecisionID := f.String("urgent-decision-id", "", "single-use owner urgent_fast_track Decision ID")
 	requestID := f.String("request-id", "", "optional existing Request ID to transition to active")
@@ -108,6 +112,7 @@ security_audit (boolean), new_service (boolean), exception and preferred_model (
 		PlanFile:         *planFile,
 		SpecReviewID:     *specReviewID,
 		FastTrack:        *fastTrack,
+		Simplify:         *simplify,
 		FastTrackReason:  *fastTrackReason,
 		UrgentDecisionID: *urgentDecisionID,
 		RequestID:        *requestID,

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"df3/internal/book"
 	"df3/internal/fault"
@@ -48,6 +49,7 @@ type EnqueueConfig struct {
 type EnqueueRequest struct {
 	PlanFile         string
 	SpecReviewID     string
+	Simplify         bool
 	FastTrack        bool
 	FastTrackReason  string
 	UrgentDecisionID string
@@ -62,6 +64,7 @@ type EnqueuePlan struct {
 	Outcome     string          `json:"outcome"`
 	SpecPath    string          `json:"spec_path,omitempty"`
 	TicketsPath string          `json:"tickets_path,omitempty"`
+	Simplify    *bool           `json:"simplify,omitempty"`
 	Tickets     []EnqueueTicket `json:"tickets"`
 }
 
@@ -80,6 +83,7 @@ type EnqueueTicket struct {
 	PreferredModel string   `json:"preferred_model,omitempty"`
 	ReviewMode     string   `json:"review_mode,omitempty"`
 	SecurityAudit  bool     `json:"security_audit,omitempty"`
+	Simplify       *bool    `json:"simplify,omitempty"`
 }
 
 // EnqueueTaskSummary describes one task created (or returned idempotently) by Enqueue.
@@ -100,6 +104,7 @@ type EnqueueTaskSummary struct {
 	Stage3Required    bool     `json:"stage3_required"`
 	FastTrack         bool     `json:"fast_track"`
 	UrgentIncident    bool     `json:"urgent_incident"`
+	Simplify          bool     `json:"simplify"`
 }
 
 // EnqueueResult is returned by Enqueue and emitted by `dfc enqueue --json`.
@@ -123,6 +128,7 @@ type enqueueIdempotencyKey struct {
 	FastTrackReason  string `json:"fast_track_reason"`
 	ManifestSHA256   string `json:"manifest_sha256"`
 	RequestID        string `json:"request_id"`
+	Simplify         bool   `json:"simplify,omitempty"`
 	SpecReviewID     string `json:"spec_review_id"`
 	UrgentDecisionID string `json:"urgent_decision_id"`
 }
@@ -133,6 +139,7 @@ type enqueueReceipt struct {
 	PlanID    string            `json:"plan_id"`
 	Profile   string            `json:"profile"`
 	Manifest  string            `json:"manifest_sha256"`
+	Simplify  bool              `json:"simplify,omitempty"`
 	TaskRefs  []enqueueTaskPair `json:"task_refs"`
 }
 
@@ -144,10 +151,17 @@ type enqueueTaskPair struct {
 // EnqueueDigest computes the canonical RFC 8785 / sorted-key SHA-256 digest binding
 // (RequestID, SpecReviewID, ManifestSHA256, FastTrackReason, UrgentDecisionID).
 func EnqueueDigest(requestID, specReviewID, manifestSHA256, fastTrackReason, urgentDecisionID string) string {
+	return enqueueDigest(requestID, specReviewID, manifestSHA256, fastTrackReason, urgentDecisionID, false)
+}
+
+// Omit a false CLI opt-in to preserve historical receipt bytes. Plan and ticket
+// overrides are already bound by the manifest, independently of the CLI flag.
+func enqueueDigest(requestID, specReviewID, manifestSHA256, fastTrackReason, urgentDecisionID string, simplify bool) string {
 	payload := enqueueIdempotencyKey{
 		FastTrackReason:  fastTrackReason,
 		ManifestSHA256:   manifestSHA256,
 		RequestID:        requestID,
+		Simplify:         simplify,
 		SpecReviewID:     specReviewID,
 		UrgentDecisionID: urgentDecisionID,
 	}
@@ -265,13 +279,7 @@ func Enqueue(cfg EnqueueConfig, req EnqueueRequest) (EnqueueResult, error) {
 		ticketsBytes,
 	)
 
-	digest := EnqueueDigest(
-		reqRequestID,
-		reqSpecReviewID,
-		manifestSHA,
-		reqFastTrackReason,
-		reqUrgentID,
-	)
+	digest := enqueueDigest(reqRequestID, reqSpecReviewID, manifestSHA, reqFastTrackReason, reqUrgentID, req.Simplify)
 
 	mainSHA, err := runtime.Git(realRepo, "rev-parse", "refs/heads/"+baseBranch)
 	if err != nil {
@@ -297,7 +305,7 @@ func Enqueue(cfg EnqueueConfig, req EnqueueRequest) (EnqueueResult, error) {
 			if json.Unmarshal([]byte(existingSig.Ref), &rec) != nil || rec.Digest == "" {
 				return fault.New("ENQUEUE_CONFLICT", "Existing enqueue receipt for plan_id is corrupt or conflicting")
 			}
-			if rec.Digest != digest {
+			if rec.Digest != digest || rec.Simplify != req.Simplify {
 				return fault.New("ENQUEUE_CONFLICT", "Plan ID was already enqueued with different parameters, request-id, or manifest")
 			}
 			result = buildIdempotentResult(x.State, project, plan, rec, reqSpecReviewID, reqFastTrackReason, reqUrgentID, req.FastTrack)
@@ -410,6 +418,10 @@ func Enqueue(cfg EnqueueConfig, req EnqueueRequest) (EnqueueResult, error) {
 			// Per D-137, SecurityAudit is strictly opt-in via explicit ticket metadata (or offensive harness paths checked by IsSecurityAudit), NOT auto-set on ProfileHardened.
 			secAudit := tk.SecurityAudit
 			urgentIncident := req.FastTrack && reqUrgentID != ""
+			simplify := req.Simplify || !req.FastTrack && book.DefaultSimplify(plan.Profile)
+			if override := cmp.Or(tk.Simplify, plan.Simplify); override != nil {
+				simplify = *override
+			}
 
 			task := book.Task{
 				ID:                taskID,
@@ -436,6 +448,7 @@ func Enqueue(cfg EnqueueConfig, req EnqueueRequest) (EnqueueResult, error) {
 				UrgentDecisionID:  reqUrgentID,
 				RequireSpecReview: requireSpecReview,
 				SecurityAudit:     secAudit,
+				Simplify:          simplify,
 				FastTrack:         req.FastTrack,
 				UrgentIncident:    urgentIncident,
 				Stage3Required:    true, // Unconditionally true on every enqueued task (R5-03).
@@ -453,6 +466,7 @@ func Enqueue(cfg EnqueueConfig, req EnqueueRequest) (EnqueueResult, error) {
 			PlanID:    plan.PlanID,
 			Profile:   plan.Profile,
 			Manifest:  manifestSHA,
+			Simplify:  req.Simplify,
 			TaskRefs:  taskPairs,
 		}
 		recBytes, err := json.Marshal(rec)
@@ -925,6 +939,7 @@ func taskToSummary(idRef string, t book.Task) EnqueueTaskSummary {
 		ReviewMode:        t.ReviewMode,
 		RequireSpecReview: t.RequireSpecReview,
 		SecurityAudit:     t.SecurityAudit,
+		Simplify:          t.Simplify,
 		Stage3Required:    t.Stage3Required,
 		FastTrack:         t.FastTrack,
 		UrgentIncident:    t.UrgentIncident,

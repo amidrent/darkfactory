@@ -399,6 +399,66 @@ func TestEnqueueDigestCanonicalRFC8785(t *testing.T) {
 	}
 }
 
+func TestEnqueueSimplifyPolicyAndReceipts(t *testing.T) {
+	on, off := true, false
+	for _, tc := range []struct {
+		name, profile string
+		fast, flag    bool
+		plan, ticket  *bool
+		want          bool
+	}{
+		{"feature", book.ProfileFeature, false, false, nil, nil, true},
+		{"hardened", book.ProfileHardened, false, false, nil, nil, true},
+		{"quick", book.ProfileQuick, false, false, nil, nil, false},
+		{"research", book.ProfileResearch, false, false, nil, nil, false},
+		{"fast", book.ProfileFeature, true, false, nil, nil, false},
+		{"fast_flag", book.ProfileFeature, true, true, nil, nil, true},
+		{"fast_plan", book.ProfileQuick, true, false, &on, nil, true},
+		{"ticket_opt_in", book.ProfileResearch, false, false, &off, &on, true},
+		{"ticket_opt_out", book.ProfileFeature, false, true, &on, &off, false},
+		{"plan_over_flag", book.ProfileQuick, false, true, &off, nil, false},
+		{"quick_flag", book.ProfileQuick, false, true, nil, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newEnqueueTestEnv(t)
+			plan := validNormalPlan()
+			plan.Tickets, plan.TicketsPath = plan.Tickets[:1], ""
+			plan.Profile, plan.Simplify, plan.Tickets[0].Simplify = tc.profile, tc.plan, tc.ticket
+			req := EnqueueRequest{PlanFile: "plan.json", FastTrack: tc.fast, Simplify: tc.flag}
+			if tc.fast {
+				plan.SpecPath, req.FastTrackReason = "", "Small change"
+			}
+			env.writeRepoFile(req.PlanFile, marshalPlan(t, plan))
+			if !tc.fast {
+				env.writeRepoFile(plan.SpecPath, []byte("# Spec\n"))
+				sr, _ := env.recordSpecReview(plan.Project, plan.SpecPath, req.PlanFile, "", plan.Profile, "pass", 0, "", "", 1)
+				req.SpecReviewID = sr.ID
+			}
+			res, err := Enqueue(env.cfg(), req)
+			if err != nil || len(res.Tasks) != 1 || res.Tasks[0].Simplify != tc.want {
+				t.Fatalf("initial enqueue: %+v, %v", res, err)
+			}
+			state, err := env.book.View(0)
+			if err != nil || state.Tasks[res.Tasks[0].TaskID].Simplify != tc.want {
+				t.Fatalf("persisted task: %+v, %v", state.Tasks, err)
+			}
+			var receipt enqueueReceipt
+			raw := state.Signals[enqueueSignalID(plan.Project, plan.PlanID)].Ref
+			legacy := EnqueueDigest("", req.SpecReviewID, res.ManifestSHA256, req.FastTrackReason, "")
+			if json.Unmarshal([]byte(raw), &receipt) != nil || receipt.Simplify != tc.flag || (receipt.Digest == legacy) == tc.flag {
+				t.Fatalf("incorrect flag binding: %s", raw)
+			}
+			again, err := Enqueue(env.cfg(), req)
+			if err != nil || !again.Idempotent || again.Tasks[0].Simplify != tc.want || again.Digest != res.Digest {
+				t.Fatalf("replay: %+v, %v", again, err)
+			}
+			req.Simplify = !req.Simplify
+			_, err = Enqueue(env.cfg(), req)
+			assertFaultCode(t, err, "ENQUEUE_CONFLICT")
+		})
+	}
+}
+
 func TestEnqueueStrictJSONDecoding(t *testing.T) {
 	env := newEnqueueTestEnv(t)
 	env.writeRepoFile("docs/spec.md", []byte("# Spec\n"))
