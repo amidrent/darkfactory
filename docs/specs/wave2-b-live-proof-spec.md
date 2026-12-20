@@ -1,6 +1,6 @@
 # Wave 2-B Live Parallelism Diamond Proof & Docs Alignment (`D-118`, `D-148`)
 
-**Status:** Stage 3 Round 2 (`dfc spec-review --previous-id SR85`, closing `W2B-LP-LIVE-STATUS`, `W2B-LP-RUN-EVIDENCE`, `W2B-LP-DIAMOND`)
+**Status:** Stage 3 Final Round 3 (`dfc spec-review --previous-id SR86`, closing `W2B-LP-LIVE-GC`)
 **Project:** `darkfactory` (`~/projects/darkfactory`)
 **Purpose:** Execute a real 4-ticket **Diamond Plan** (`W2B-LP-00` Contract -> parallel disjoint `W2B-LP-01` + `W2B-LP-02` -> `W2B-LP-03` Join) natively inside the deployed Wave B `dfc` (`slots: 4`, `local_merge: true`) to close two real documentation drifts (`docs/lead-intake.md` `D-88/D-137` wording and `docs/STATUS.md` current v3 Go baseline) while exercising live concurrency, mechanical auto-rebase, `local_merge`, Worktree GC, and Join-only request closure without adding any new factory features (`D-148`).
 
@@ -38,7 +38,7 @@ After the enqueued request completes in live `dfc`, the Team Lead MUST independe
 2. `W2B-LP-00` (Contract) landed first via `local_merge`, leaving `Request.Status == "active"` (`Closed == 0`).
 3. Parallel branches `W2B-LP-01` and `W2B-LP-02` had overlapping live task intervals (`t1.Start < t2.End && t2.Start < t1.End`).
 4. First branch fast-forwarded local `main` `M0 -> M1` with `Request.Status` still `"active"`.
-5. Second branch completed WITHOUT `BASE_MOVED` and WITHOUT repeat worker or `5A`/`5B` LLM runs, recording an immutable `book.Proof` with `ReviewedSHA != SHA`, `RebasedFrom == M0`, `RebasedReplayBase`, `Main == M1`, `Merge == SHA`, green `RebaseL1`, and matching `DiffSHA256` verified reproducible from `git diff --binary --no-ext-diff --no-textconv --no-renames --ignore-submodules=none` after worktree cleanup + `git gc --prune=now`, while `Request.Status` remained `"active"`.
+5. Second branch completed WITHOUT `BASE_MOVED` and WITHOUT repeat worker or `5A`/`5B` LLM runs, recording an immutable `book.Proof` with `ReviewedSHA != SHA`, `RebasedFrom == M0`, `RebasedReplayBase`, `Main == M1`, `Merge == SHA`, green `RebaseL1`, and matching `DiffSHA256` verified by reproducing BOTH `RebasedReplayBase..ReviewedSHA` and `Main..SHA` via `git diff --binary --no-ext-diff --no-textconv --no-renames --ignore-submodules=none` on the live repo (with safe non-destructive live worktree GC and durable `refs/df-reviewed/*` anchor present; any aggressive `git reflog expire --expire=now --all && git gc --prune=now` check runs strictly in a disposable independent clone preserving the live refs, NEVER on the live repository), while `Request.Status` remained `"active"`.
 6. Thin Join `W2B-LP-03` merged onto the post-branch `main`, transitioning `Request.Status` to `"done"` and setting `Request.Closed > 0` **exactly once**.
 7. `dfc hygiene-check --repo . --range <pre-diamond-sha>..HEAD` returns `0 hits`.
 8. **DeepSeek `D-118` Gate:** Wave B acceptance remains honestly **`[PARTIAL — AWAITING_LIVE_OPENCODE_USAGE_FEED]`** until fresh `<= 5 min` rolling/weekly/monthly `~/.local/state/darkfactory/opencode-usage.json` AND completed live `book.db` worker + `5A`/`5B` run IDs on `pi/deepseek-v4.1-flash` are evidenced.
