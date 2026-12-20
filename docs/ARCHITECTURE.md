@@ -24,6 +24,8 @@ flowchart LR
 - **6-Stage SDLC (`D-133`):** Stage 1 Grill -> Stage 2 Spec + atomic `plan.json` (`AllowedPaths`, `D-103`) -> Stage 3 Blind cross-family `dfc spec-review` (hard cap `MaxSpecReviewRounds = 3`, mounted `reviewer.md` checklist) -> Stage 4 Isolated `git worktree` worker (`dfc submit` + L1 Docker/local check + Hygiene) -> Stage 5 Parallel blind cross-family `5A (spec_critic) + 5B (critic)` -> immutable `book.Proof` -> Stage 6 Live verification (`D-118`).
 - **Fail-closed isolation:** Workers run in `bwrap-rw` (repo worktree + single-provider filtered `auth.json` + RO verified `agent-catalog` release skills); reviewers (`5A`/`5B`/Stage 3) run in `bwrap-ro`; L1 tests run in pinned Docker image (`df3-l1-sandbox:local`).
 - **Narrow `D-88/D-137`:** `openai` is excluded ONLY for live offensive red-team / prompt-injection fuzzing / CVE-exploit harnesses; ordinary defensive code, sandboxes, auth, and code review are allowed on OpenAI.
+- **Wave B acceptance (`D-118`):** `[PARTIAL — AWAITING_LIVE_OPENCODE_USAGE_FEED]`. See the [live proof ledger](specs/wave2-b-live-proof-ledger.md) for outstanding checks.
+- **[Stage 2 Diamond Plan](lead-intake.md#stage-2--diamond-plan-ромб):** Contract → 2–4 parallel branches with disjoint `AllowedPaths` → thin Join.
 
 ---
 
