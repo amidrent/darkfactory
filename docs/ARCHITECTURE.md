@@ -1,84 +1,133 @@
-# Darkfactory Architecture Notes
+# Darkfactory Architecture (`v3/` Go · Glass-Box Blueprint)
 
-See [ARCHITECTURE.generated.md](ARCHITECTURE.generated.md) for the deterministic wiring census and [STATUS.md](STATUS.md) for the verified baseline.
+> **Status:** Current live architecture on `cloud-worker` (`dfc` binary `~/.local/bin/dfc`, compat symlink `df3 -> dfc`). Replaces the retired v2 Node.js (`board_pipeline/*.mjs`, `D-123`) architecture notes. See [STATUS.md](STATUS.md) for active sprint state and [DEPRECATED.md](DEPRECATED.md) for retired modules.
 
-## Contract-First Disjoint-Scope Parallelism
+---
 
-When executing multi-module sprints on Darkfactory itself, independent blocks may fan out in parallel across isolated git worktrees only under strict contract-first boundaries:
+## 1. System Overview
 
-1. **Disjoint Scope Fences:** Every parallel block pins an explicit `allowed_paths` set such that `allowed_paths_A intersection allowed_paths_B = empty`. No two parallel writers may touch the same file or directory prefix.
-2. **Frozen Hot Core:** Shared hot seams (`board_pipeline/controller.mjs`, `board_pipeline/dispatcher.mjs`, `board_pipeline/run-isolated.mjs`, `board_pipeline/acceptance.mjs`, `board_pipeline/merge-queue.mjs`, `package.json`, `package-lock.json`) remain strictly frozen during parallel fan-out; workers implement standalone modules against pinned interface contracts (`specs/`) and offline unit tests.
-3. **Single Seam Integration Pass:** After all disjoint blocks pass isolated verification, a single integrator merges the blocks on an integration branch, wires the hot seams with full backward compatibility, and adds cross-pillar end-to-end seam tests (`board_pipeline/reliability-seams.test.mjs`).
-4. **Mandatory Integration Gates Before Merge:** Integration branches must pass full deterministic L1 (`npm test`, core purity, ASCII/English prompt invariants), formal TLA+ verification (`npm run test:tla`), L3 holdout/visual checks, and independent cross-family L2 review on the exact candidate SHA before merge.
-5. **Canonical Product Repo Boundary:** Product repositories are never developed via ad-hoc parallel branches outside the queue; all product work routes strictly through the canonical Board + Dispatcher + Scope-Lock Scheduler pipeline.
+Darkfactory is a single-binary Go controller (`v3/cmd/df3` -> `dfc`) backed by an append-only, hash-chained SQLite WAL fact ledger (`book.db`) and interactive isolated terminals managed by Herdr Core (`hc`) + `bwrap` (`ops/bin/pi-runner`).
 
-## Wave V21 Runtime Architecture
+```mermaid
+flowchart LR
+  Lead["Team Lead / CLI (dfc spec-review, dfc enqueue, dfc decide)"] --> Book["book.db (SQLite WAL, SHA-256 chain)"]
+  Daemon["df3-daemon (dfc run --portfolio)"] <--> Book
+  Daemon --> Herdr["Herdr Core (hc) + bwrap (pi-runner / Docker L1)"]
+  Herdr --> WT["Isolated git worktrees (~/.local/state/df3-live/trees/<project>/T*)"]
+  Serve["df3-live-serve (dfc serve :7313 + React Control Room)"] --> Book
+  Meter["df3-meter (dfc meter)"] --> Serve
+  Bridge["df3-hilbert-bridge (dfc bridge :18741)"] <--> Book
+```
 
-Wave V21 operationalizes bounded multi-writer parallelism inside the canonical pipeline with fail-closed isolation across dispatch, execution, verification, merging, enqueue, and Control Room observability.
+### Core Invariants
+- **Single source of truth:** `book.db` (`book_events` table, monotonic `seq`, `sha256_prev` -> `sha256` hash chain, single deterministic Go reducer for every projection).
+- **6-Stage SDLC (`D-133`):** Stage 1 Grill -> Stage 2 Spec + atomic `plan.json` (`AllowedPaths`, `D-103`) -> Stage 3 Blind cross-family `dfc spec-review` (hard cap `MaxSpecReviewRounds = 3`, mounted `reviewer.md` checklist) -> Stage 4 Isolated `git worktree` worker (`dfc submit` + L1 Docker/local check + Hygiene) -> Stage 5 Parallel blind cross-family `5A (spec_critic) + 5B (critic)` -> immutable `book.Proof` -> Stage 6 Live verification (`D-118`).
+- **Fail-closed isolation:** Workers run in `bwrap-rw` (repo worktree + single-provider filtered `auth.json` + RO verified `agent-catalog` release skills); reviewers (`5A`/`5B`/Stage 3) run in `bwrap-ro`; L1 tests run in pinned Docker image (`df3-l1-sandbox:local`).
+- **Narrow `D-88/D-137`:** `openai` is excluded ONLY for live offensive red-team / prompt-injection fuzzing / CVE-exploit harnesses; ordinary defensive code, sandboxes, auth, and code review are allowed on OpenAI.
 
-### 1. Fail-Closed Disjoint-Scope Scheduling (`board_pipeline/scope-disjoint.mjs`, `board_pipeline/dispatcher.mjs`)
+---
 
-- **Default Single-Writer Posture:** `createDispatcher` defaults `maxDisjointWritersPerRepo` to `1`. Parallel writers on a single `repo_id` are strictly opt-in (`maxDisjointWritersPerRepo >= 2`).
-- **POSIX Scope Disjointness:** `normalizeScopePattern`, `scopesOverlap`, `touchesHotCore`, `areScopesDisjoint`, and `selectDisjointBatch` prove pairwise disjointness before admitting multiple writers on one repository. Any malformed pattern (control characters, wildcards, `..`, `.`, `~`, `\`, absolute paths, drive letters, `//`, or empty sets), overlapping path/prefix, or touch of `DEFAULT_HOT_CORE_PATHS` fails closed and forces exclusive single-writer serialization.
-- **Zero Reverse Core Leaks:** Core scheduling primitives live in `board_pipeline/`; operational wrappers (`ops/`) import from `board_pipeline/`, never the reverse (`ops/core-purity.test.mjs`).
+## 2. Live Go Package Map (`v3/`)
 
-### 2. Ephemeral Per-Task Worktrees (`board_pipeline/slot.mjs`, `board_pipeline/dispatcher.mjs`)
+| Package | Responsibility |
+|---|---|
+| `v3/cmd/df3` | Unified CLI (`dfc`): `run --portfolio`, `spec-review`, `enqueue`, `decide`, `serve`, `bridge`, `meter`, `status`, `scorecard`, `hygiene-check`, `import-fleet`, `snapshot`, plus worktree-side `context`, `plan`, `submit`, `verdict`. |
+| `v3/internal/book` | Append-only SQLite WAL `Book`, SHA-256 event chain, deterministic state reducer (`Project`, `Request`, `Task`, `Run`, `Check`, `Lease`, `Question`, `Decision`, `SpecReview`, `Proof`, `Signal`, `Queue`, `Sample`), profile definitions (`quick`/`feature`/`hardened`/`research`), `MaxSpecReviewRounds = 3` + `ROUND_CAP` reopen validator. |
+| `v3/internal/specreview` | Stage 3 controller (`dfc spec-review`), unabridged session-log ingestion, immutable spec/plan/report manifest hashing (`ManifestSHA256`), verified RO `reviewer.md` catalog mount, blind cross-family seat selection. |
+| `v3/internal/engine` | Portfolio runner (`Portfolio.Run`), per-project `Engine`, `dfc enqueue` DAG admission, worker/check/dual-review (`5A+5B` + arbiter) orchestration, quota collector (`collector.go`, `windows.go`, `quota.go`), crash reconciliation (`reconcile.go`), and (Wave B) Disjoint-`AllowedPaths` Merge Queue + Worktree GC. |
+| `v3/internal/scheduler` | Priority-boosted DAG ranker, global & per-project slot allocator, RAM guard (`SlotMiB`), lease grant/renew (`queue.go`). |
+| `v3/internal/runtime` | Git confinement (`git_linux.go`), Scope Fence & hygiene gates (`gates.go`, `run.go`), signed receipt validation (`submit.go`), provider seat registry & routing (`policy.go`), Stage 5 verified catalog prompts (`cli.go`), Herdr interactive runner + `pi-runner` / `bwrap` execution (`core.go`, `sandbox.go`). |
+| `v3/internal/release` | Immutable `book.Proof` validator (`Green`, `Verified`), `Allowed(project)` private-repo lock (`personal-intel`, `moml-course`), fast-forward merge + release transport (`Execute`, `Record`). |
+| `v3/internal/verify` | Trusted L1 check runner & structured test-result parser (Go, Node, pytest, Playwright, custom `l1_cmd`). |
+| `v3/internal/api` & `v3/web` | HTTP/SSE Control Room API (`/healthz`, `/api/state`, `/api/scorecard`, `/api/factory-events`, `/api/decide`) and embedded React 19 + Vite + Tailwind thin-shell UI. |
+| `v3/internal/bridge` | Local Hilbert/control bridge (`127.0.0.1:18741`, token-authenticated pause/resume/status/webhook notifications). |
+| `v3/internal/telemetry` & `v3/internal/scorecard` | Machine RAM/CPU/disk sampling (`meter`), memory guards, and rolling 24h/7d/30d factory scorecard. |
+| `v3/internal/diagnostics`, `telegram`, `fleet`, `fault`, `strict`, `htmlsnap`, `notify`, `demo` | Diagnostic views, Telegram card formatting, fleet import, typed error codes, strict JSON parsing, HTML snapshots, demo mode. |
 
-- When `maxDisjointWritersPerRepo > 1` admits a non-exclusive candidate with a strict positive numeric task ID (`^[1-9]\d*$`), `resolveTaskWorktreePath(baseWorktree, taskId, { concurrent: true })` allocates an isolated ephemeral worktree path `<baseWorktree>-t<taskId>`.
-- Invalid base paths, non-numeric task IDs, or active worktree collisions fail closed and fall back to exclusive single-writer admission rather than sharing a working directory between two writers.
+### Supporting Runtime Assets Outside `v3/`
+- `ops/bin/pi-runner`: Canonical `bwrap-rw` / `bwrap-ro` Pi sandbox wrapper (filters `auth.json` to the single target provider, mounts verified RO `agent-catalog` release skills).
+- `v3/ops/cutover/fleet-prod.json` & `generate-fleet.sh`: Declarative fleet config -> `~/.config/df3/fleet-prod.yaml` (1-line Lego provider switches, project slots, `l1_cmd`, Docker sandbox digest).
+- `ops/herdr/`: Herdr desktop app mods (`factory-map`, `df-status`, `df-menu`, `new-menu`, `spaces`), `pi-gemini-ultra-telemetry.mjs`, and comment-aware `deploy-herdr.mjs` gate.
 
-### 3. Host-Wide Heavy-Gate Semaphore (`board_pipeline/dispatcher.mjs`)
+---
 
-- `createHeavyGateSemaphore({ maxConcurrent })` (default `maxHeavyGates = 1`) bounds concurrent heavy verification runs (such as Docker L1 test suites) across all active writers on the host.
-- Waiters acquire permits in FIFO order, `release()` is idempotent, and `AbortSignal` cancels queued waiters cleanly without leaking permits or oversubscribing host RAM/CPU.
+## 3. Live Runtime Services (`cloud-worker`)
 
-### 4. Serialized Merge-Queue and Post-Rebase Re-Verification (`board_pipeline/merge-queue.mjs`)
+All 4 core services run the exact same compiled `dfc` binary (`~/.local/bin/dfc`, `df3 -> dfc`) under user `systemd`:
 
-- `localIntegrationQueue` serializes candidate integrations per integration branch through a FIFO queue and compare-and-swap ref updates (`git update-ref` with `expectedHead`).
-- **Fast-Forward Scope Proof:** Fast-forward candidates verify every changed path against `allowed_paths` (`scope_violation` returns to the worker without moving the ref).
-- **Rebase and Reverify:** Non-fast-forward candidates rebase onto the current integration head in a temporary detached worktree, re-check the rebased diff against `allowed_paths`, and execute mandatory post-rebase `reverify` / `runSmokeCheck` before advancing the integration branch. Protected branches (`main`, `master`, `production`, `release/*`) continue to require cryptographic owner approval.
+| Service | Command | Role & State Path |
+|---|---|---|
+| `df3-daemon.service` | `dfc run --portfolio --fleet ~/.config/df3/fleet-prod.yaml --book ~/.local/state/df3-live/book.db` | Portfolio scheduler, quota collector, worktree/Herdr worker & 5A/5B orchestrator. Kill-switch: `~/.local/state/df3-live/STOP`. |
+| `df3-live-serve.service` | `dfc serve --book ~/.local/state/df3-live/book.db --addr 127.0.0.1:7313 --write` | Control Room SPA + authenticated HTTP/SSE API (owner key in `~/.local/state/df3-live/serve.env`). |
+| `df3-hilbert-bridge.service` | `dfc bridge --book ~/.local/state/df3-live/book.db --addr 127.0.0.1:18741 --write` | Authenticated local bridge for external tools and webhook alerts. |
+| `df3-meter.service` | `dfc meter --url http://127.0.0.1:7313/api/sample --herdr` | Periodic host RAM/CPU/Herdr telemetry sampler. |
+| `herdr-core.service` | `herdr-core` daemon | Persistent interactive terminal multiplexer (`hc`) backing visible Herdr Space tabs. |
 
-### 5. Contract-First Wave Enqueue (`ops/factory-enqueue.mjs`)
+### Active Provider Pool (`fleet-prod.json`, 4 Families)
+- **Active seats:** `codex/gpt-6.3-astra` (`openai`), `agy/gemini-helium` (`google`, default worker/5A/5B/spec_review), `agy/gemini-4-neon` (`google`, strictly `teamlead` + fallback `arbiter`), `agy/claude-opus-5.5` (`anthropic`), `pi/deepseek-v4.1-flash` (`deepseek`, paid `OpenCode Go`, gated on fresh 3-window `~/.local/state/darkfactory/opencode-usage.json`).
+- **Parked seats (`enabled: false`):** `devin/swe-2.1` (`D-141`), `pi/deepseek-v4-pro`.
 
-- `ops/factory-enqueue.mjs` accepts optional `--contract-digest <64-hex-sha256>` validated strictly against `/^[0-9a-f]{64}$/` (rejecting invalid or duplicate values with `contract_digest_invalid` before calling `vb`) and emits the Board label `contract_digest=<sha>` so parallel wave cards pin a shared contract digest.
-- `contract_digest` is a reserved label: raw `--label contract_digest=...` spoofing is rejected fail-closed with `label_invalid`.
+---
 
-### 6. Disjoint-Aware Control Room Visibility (`ops/control-room/aggregator.mjs`)
+## 4. Onboarding & Running an External Project Through `dfc`
 
-- `classifyRepoSlots` imports `areScopesDisjoint` from `board_pipeline/scope-disjoint.mjs` to evaluate concurrent active writers (`running` / `rework`) per `repo_id`.
-- When `>= 2` active tasks run on one `repo_id`, Control Room suppresses false `multiWriterWarnings` and reports them under `repoSlots.disjointParallelSlots` only when every concurrent pair has proven disjoint `allowed_paths` (excluding hot-core paths) and distinct, non-nested worktree paths (observed from live controller events/slots, BB thread `environmentPath` / `bb thread show` `environment.path`, or fallback task metadata when no live thread is bound).
-- Any overlapping scope, hot-core touch, missing/invalid scope, shared/nested/missing worktree, or live BB thread with an unallocated (`null`) environment fails closed with a hard entry in `repoSlots.multiWriterWarnings` instead of falling back to static base worktree labels.
+Every enrolled project runs in its own isolated `git worktree` root (`~/.local/state/df3-live/trees/<project>/`), CLI home (`~/.local/state/df3-live/cli/<project>/`), spool, and dedicated Herdr Space.
 
-## Wave V22 & Reliability Hardening
+### Step 1 — Enroll the Project in `fleet-prod.json`
+Add (or verify) the project entry in `v3/ops/cutover/fleet-prod.json` with:
+- `project` (slug matching `^[a-z0-9][a-z0-9-]*$`), `repo_rel` (checkout path under `$HOME`), `branch` (`main` or `master`),
+- `space` (unique Herdr Space ID), `slots`, `default_profile` (`quick`/`feature`/`hardened`/`research`),
+- `l1_cmd` (deterministic trusted test command runnable in the worktree), `scope_mode` (`strict` or `warn`), `publish: false` (keep external `git push` governed by `D-116`).
 
-Wave V22 hardens the canonical pipeline end to end: workers receive deterministic repository context before the first edit, specification quality is audited before execution, visual and performance regressions can be gated opt-in, infrastructure-only holds no longer discard verified work, and promotion to GitHub is split into two secret-scanned stages.
+Regenerate and reload the live fleet:
+```bash
+bash v3/ops/cutover/generate-fleet.sh --resolve-image --output ~/.config/df3/fleet-prod.yaml.new
+chmod 0600 ~/.config/df3/fleet-prod.yaml.new && mv -f ~/.config/df3/fleet-prod.yaml.new ~/.config/df3/fleet-prod.yaml
+systemctl --user restart df3-daemon.service
+```
 
-### 1. 1-Hop `code-context` Map in Worker Intake (`board_pipeline/code-context.mjs`)
+### Step 2 — Author Spec & Atomic `plan.json` in the Target Repo
+Commit a concise spec (`docs/specs/<epic>-spec.md`) and a validated `plan.json` (`plan_id`, `project`, `profile`, `outcome`, `spec_path`, `tickets[]` with explicit `allowed_paths`, `dod`, `deps`, `review_mode: "dual"`). Keep plans in a **Diamond** shape (`Contract -> 2–4 disjoint subsystems -> thin Join`).
 
-- Worker intake prompts carry a deterministic, bounded 1-hop map of the code surrounding the task's blast radius: direct importers, direct imports, and exported symbols of the affected modules.
-- The builder is pure-ESM with zero external dependencies, never executes candidate code, never follows symlinks, rejects path traversal outside the repo root, and caps output size (`DEFAULT_MAX_FILES`, `DEFAULT_MAX_CHARS`) so the prompt stays within budget.
-- Workers therefore start from verified repository facts instead of re-deriving the dependency graph by trial and error, reducing scope drift and rework rounds.
+### Step 3 — Run Mandatory Stage 3 Blind Spec Review (`<= 3` Rounds)
+```bash
+dfc spec-review \
+  --book ~/.local/state/df3-live/book.db \
+  --fleet ~/.config/df3/fleet-prod.yaml \
+  --project <project-id> \
+  --spec docs/specs/<epic>-spec.md \
+  --plan docs/specs/<epic>-plan.json \
+  --case-id <case-id> \
+  --session-id <session-id> \
+  --session-log <path-to-unabridged-transcript_full.jsonl> \
+  --author-family <lead-family> \
+  --repo ~/projects/<project-repo> \
+  --write --json
+```
+Close any `User decision needed` findings with `dfc decide --write ...`, then re-run with `--previous-id <SR_ID>` until `Status: "pass"` (`OpenFindings: 0`).
 
-### 2. Stage-2 `spec-audit` Contract (`board_pipeline/spec-audit.mjs`)
+### Step 4 — Enqueue & Observe Execution to `book.Proof`
+```bash
+dfc enqueue --write \
+  --book ~/.local/state/df3-live/book.db \
+  --fleet ~/.config/df3/fleet-prod.yaml \
+  --project <project-id> \
+  --plan-file ~/projects/<project-repo>/docs/specs/<epic>-plan.json \
+  --spec-review-id <SR_PASS_ID> \
+  --json
+```
+Monitor progress via `dfc status --book ~/.local/state/df3-live/book.db --json`, Control Room (`:7313`), and visible Herdr Space tabs. Every ticket runs `worker -> L1 + hygiene -> parallel blind 5A+5B -> book.Proof`.
 
-- Before execution, a clean-session read-only audit inspects the draft specification against the owner source words on exactly four axes: `contradiction`, `unilateral_decision`, `ambiguity`, `requirement_conflict`.
-- The audit contract is fail-closed: verdicts are limited to `PASS` / `REWORK_SPEC`, blocking severities (`P0`, `P1`) force spec rework, and malformed or truncated auditor output never passes silently.
-- A fast deterministic static validator additionally rejects placeholder markers (`TBD`/`TODO`/`FIXME`) and malformed `invariant-spec` blocks before any model call, keeping the audit cheap and reproducible.
+### Step 5 — Integrate, Verify Live (`D-118`) & Push (`D-116`)
+After all tickets record green `book.Proof` receipts (or auto-integrate locally when `local_merge: true`), run project L1 + `dfc hygiene-check` (`0 hits`), perform live post-deploy verification (`D-118`), and push only if the repository is authorized under `D-116`.
 
-### 3. Optional L3 Visual + Performance Regression Gate (`board_pipeline/l3-visual-gate.mjs`)
+---
 
-- `[CODE ONLY — opt-in]` The L3 gate renders the candidate UI at desktop (`1440x900`) and mobile (`390x844`) viewports and compares performance timings against the baseline with a default maximum regression budget of 10% (`DEFAULT_MAX_REGRESSION_PCT`).
-- A regression is flagged only when both inclusive conditions hold: the relative increase reaches or exceeds the percentage threshold and the absolute delta reaches or exceeds the 25 ms noise floor (`DEFAULT_MIN_ABSOLUTE_DELTA_MS`) — both comparisons are `>=`, so exactly +10% with exactly +25 ms is already a regression (`ok=false`). For example, baseline 100 ms → candidate 115 ms is a 15% increase but only 15 ms absolute, so `evaluatePerfRegression` returns `ok=true`; this keeps the gate deterministic rather than flaky on small absolute timing noise.
-- The gate fails closed on invalid URLs, malformed runner payloads, timeouts, and runner errors.
-- The gate is strictly opt-in and is not enabled across all fleets by default; the mandatory-proof pipeline requires it only when `profile.l3Visual.enabled === true`, and an enabled gate without a runner fails closed with `l3_visual_runner_missing` rather than passing silently.
+## 5. Local Build & Verification
 
-### 4. Fail-Closed Infra-Hold Candidate Resume (`board_pipeline/candidate-resume.mjs`)
-
-- Candidates stopped by infrastructure-only holds (`provider_quota_exhausted`, `local_checks_error`, L2 review or mandatory-proof infrastructure errors) are persisted controller-side and resumed in a dedicated `df-resume-<hash>` thread instead of losing the verified work.
-- Resume is bounded (`DEFAULT_MAX_CANDIDATE_RESUMES = 2`) and fail-closed: hold reasons outside the explicit infrastructure set never resume, task IDs, SHAs, and digests are strictly validated, and persistence is atomic (write-then-rename) so a crash mid-write cannot corrupt the resume envelope.
-
-### 5. Two-Stage Local + `cloud-hub` Secret-Scanned GitHub Promotion (`ops/df-auto-promote.mjs`)
-
-- Stage one runs locally on `cloud-worker`: `ops/df-auto-promote.mjs` promotes verified branches locally only while the host is idle, scans the diff for secret patterns (API keys, tokens, private keys), and executes a smoke check with automatic rollback on failure. With the default `pushAllowed = false` the script returns `promoted` without calling `git push`: the secret-scanned GitHub push is reserved for `cloud-hub`. (The script does support an opt-in push — fail-closed to allowlisted GitHub SSH remotes under `amidrent/<repo>` with an explicit blocklist — but that is not the worker's role in this deployment.)
-- Stage two runs on `cloud-hub`: GitHub-bound promotion repeats the secret scan on exactly the commits being promoted, so no candidate reaches the remote without an independent scan on the hub side.
-- Both stages are idle-safe and fail-closed: dirty worktrees, active git lock files, unreachable remotes, or non-allowlisted targets defer or reject the promotion instead of forcing it, and protected-branch merges continue to require explicit owner approval.
+```bash
+cd v3 && go vet ./... && go test -race -count=1 ./...          # Go unit + race suite
+cd v3 && go test -race -count=1 -tags=bwrap ./internal/runtime/...  # Real Linux bwrap suite
+cd v3 && make check                                           # Full Go + Web + 42 Playwright E2E + smoke + meter
+node --test ops/herdr/*.test.mjs                              # Herdr desktop mods & deploy gates
+```
