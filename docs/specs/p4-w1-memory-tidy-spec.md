@@ -31,24 +31,24 @@ Stage 3 spec review of Wave 1A may proceed independently, **but Stage 4 `dfc enq
 - Binary: `df-memory-tidy` built from `ops/memory-tidy/`.
 - Exit codes (deterministic, fail-closed):
   - `0`: success (`ok`, `noop`, or `dry_run` with zero mutations).
-  - `2`: invalid arguments, unapproved/banned model or provider destination, forbidden/hard-excluded path, or non-owned / non-canonical target.
+  - `2`: invalid arguments, unrecognized/missing host identity, unapproved/banned model or provider destination, forbidden/hard-excluded path, or non-owned / non-canonical target.
   - `3`: provider HTTP error, redirect rejection, timeout, malformed JSON, schema violation, or cap rejection (fail-closed, zero source mutations).
-  - `4`: `secret_detected` pre-flight abort (zero HTTP calls, zero filesystem writes — not even lock creation).
+  - `4`: `secret_detected` abort — zero HTTP calls and zero new tidy commit/backup/journal/frame/receipt writes (Phase 0 pre-flight abort performs strictly zero filesystem writes including no lock creation; Phase 1 post-lock abort occurs only if a secret is injected into a previously clean file between Phase 0 and the locked post-recovery snapshot, in which case only lock acquisition and any pre-existing prior-run recovery may have occurred).
   - `5`: `unsafe_path` symlink, hardlink (`st_nlink != 1`), non-regular file, permissive file/dir mode (`!= 0600`/`0700`), or out-of-scope auxiliary/journal destination.
   - `6`: `aborted_concurrent_edit` (early or late full-snapshot CAS mismatch) or `recovery_diverged` (unknown post-crash source hash).
-- Production CLI subcommands (NO production CLI flags to override `--hub-root`, `--state-root`, `--receipts`, or `--endpoint` — fixture overrides live strictly on the internal Go `Config` struct used by `tidy_test.go` so production callers cannot spoof host roots, redirect receipts to another project's `LESSONS.md`, or exfiltrate credentials to an arbitrary URL!):
+- Production CLI subcommands (NO production CLI flags or caller-spoofable env vars to override host role, `--hub-root`, `--state-root`, `--receipts`, or `--endpoint` — fixture overrides live strictly on the internal Go `Config` struct used by `tidy_test.go` so production callers cannot spoof host identity, redirect receipts to another project's `LESSONS.md`, or exfiltrate credentials to an arbitrary URL!):
   1. **`df-memory-tidy append <target> --entry "<text>" [--json]`:**
-     - Resolves trusted host role (`DF_TIDY_HOST_ROLE` env: `worker` or `hub`, default `worker`; rejects unknown values with `exit 2`).
-     - Runs read-only validation BEFORE lock creation: target ownership & canonical repo check (`exit 2`), secret scan on `--entry` (`exit 4`) and empty-entry check (`exit 2`), existing parent/target mode & dirfd `O_NOFOLLOW` / `S_ISREG` / `st_nlink == 1` check (`exit 5`).
+     - Resolves trusted production host identity solely from `os.Hostname()` (`cloud-hub` -> `hub`, `cloud-worker` -> `worker`; any unrecognized/empty hostname fails closed with `exit 2`, ignoring any caller env vars like `DF_TIDY_HOST_ROLE`).
+     - Runs read-only validation BEFORE lock creation: trusted host ownership & canonical repo check (`exit 2`), secret scan on `--entry` (`exit 4`) and empty-entry check (`exit 2`), existing parent/target mode & dirfd `O_NOFOLLOW` / `S_ISREG` / `st_nlink == 1` check (`exit 5`).
      - Acquires exclusive `flock` on dirfd-opened `<target>.tidy.lock` (`0600`).
-     - Resolves any pending `.tidy-tx-*.json` under lock via the exact 3-boundary recovery protocol (§3.4.1) BEFORE appending — if recovery finds a diverged/unknown source hash, refuses to append (`exit 6`) while preserving all committed frames!
+     - Resolves any pending `.tidy-tx-*.json` under lock via the exact 3-boundary recovery protocol (§3.4.2) BEFORE appending — if recovery finds a diverged/unknown source hash, refuses to append (`exit 6`) while preserving all committed frames!
      - Normalizes entry as a logical top-level Markdown bullet (`- ...`), writes temp file (`0600`, `fsync`), re-verifies target stat, atomically `renameat` + `fsync(parent_dirfd)`, releases lock, and prints JSON receipt.
   2. **`df-memory-tidy tidy <target> [--dry-run] [--model deepseek-v4.1-flash] [--json]`:**
-     - Runs the exact precedence and Fail-Closed Tidy Protocol (§3.4).
+     - Resolves trusted production host identity solely from `os.Hostname()` (`cloud-hub` -> `hub`, `cloud-worker` -> `worker`; unknown hostname -> `exit 2`) and runs the exact precedence and Fail-Closed Tidy Protocol (§3.4).
   3. **`df-memory-tidy tidy-all [--dry-run] [--json]`:**
-     - Deterministic nightly runner used by `df-memory-tidy.service`:
-       - When host role is `worker`: scans canonical Git repositories under `~/projects/` (resolving each canonical repo basename via `git -C <dir> rev-parse --git-common-dir`), selects every enrolled project whose `~/.local/state/<repo_slug>/LESSONS.md` exists (ignoring legacy aliases like `armwrestling`), runs `tidy` sequentially on each, and prints a JSON array of per-target results (host, target, timestamp, status/outcome including `noop`).
-       - When host role is `hub`: runs `tidy` on `~/darkfactory-hub/LESSONS.md` and prints the structured result.
+     - Resolves trusted production host identity solely from `os.Hostname()` (`cloud-hub` -> `hub`, `cloud-worker` -> `worker`; unknown hostname -> `exit 2`):
+       - On `cloud-worker` (`worker` role): scans canonical Git repositories under `~/projects/` (resolving each canonical repo basename via `git -C <dir> rev-parse --git-common-dir`), selects every enrolled project whose `~/.local/state/<repo_slug>/LESSONS.md` exists (ignoring legacy aliases like `armwrestling`), runs `tidy` sequentially on each, and prints a JSON array of per-target results (host, target, timestamp, status/outcome including `noop`).
+       - On `cloud-hub` (`hub` role): runs `tidy` on `~/darkfactory-hub/LESSONS.md` and prints the structured result.
 
 ### 3.2. Single-Writer Host Ownership, Canonical Repo Mapping & Output Scope (`exit 2` / `exit 5`)
 - **Hard-excluded paths (NEVER writable regardless of host role, `exit 2`):**
@@ -80,15 +80,16 @@ Execution order is strictly deterministic:
    - Open target parent dirfd (`O_DIRECTORY | O_NOFOLLOW`, verify `0700`) and target source (`O_RDONLY | O_NOFOLLOW`, verify `S_ISREG`, `st_nlink == 1`, `0600`). Snapshot full bytes and `(pre_sha256, st_ino, st_size, st_mtime_ns)`.
    - Run full-file secret pre-flight scan (exact `personal-intel/src/memory/sanitize.mjs` regex set: PEM private keys, `Bearer`/`Basic` auth patterns, embedded URL credentials, key/token/password/secret assignments, provider prefixes `AIza`/`sk-`/`gh[pousr]_`/`github_pat_`/`glpat-`/`xox[baprs]-`, AWS `AKIA`/`ASIA`, JWT `eyJ...`, Telegram bot tokens). Any hit aborts immediately with `exit 4` (`secret_detected`), **zero files created/modified (not even `.tidy.lock`) and zero HTTP requests**.
    - If `--dry-run`: scan parent dirfd read-only for any pending `.tidy-tx-*.json`. If a pending journal exists during `--dry-run`, do **NOT** append receipts or unlink the journal — emit `status: "dry_run_pending_tx"` with **zero filesystem mutations** and exit `0`! Otherwise proceed to Parse -> HTTP Proposal -> Schema/Cap Validation -> emit `status: "dry_run"` with **zero filesystem mutations (not even creating a missing `.tidy.lock`)** and exit `0`.
-2. **Phase 1 — Exclusive Lock & 3-Boundary Crash Recovery (mutating runs only):**
+2. **Phase 1 — Exclusive Lock, Shared Receipt Lock & 3-Boundary Crash Recovery (mutating runs only):**
    - Acquire exclusive `flock` on dirfd-opened `<target>.tidy.lock` (`0600`, `fsync(parent_dirfd)` if newly created).
    - Scan parent dirfd for any leftover `.tidy-tx-<prev_run_id>.json` (`^\.tidy-tx-[A-Za-z0-9_-]+\.json$`). Validate all stored filenames inside the journal against §3.2 rules (`exit 5` on invalid names). Each journal records full deterministic receipt metadata: `{run_id, target, host_role, receipt_path, pre_sha256, post_sha256, total_entries, total_removed, total_demoted, protected_overflow, started_utc, archive_file, archive_block_sha256, demote_targets: [{file, block_sha256}]}`.
-   - Check the canonical receipt file (`receipt_path` must equal the host's fixed canonical receipts path; if the file ends with a torn/incomplete trailing JSONL line lacking `\n` or failing JSON parse, safely truncate only the torn incomplete tail via temp+`fsync`+`renameat`+`fsync(receipts_dirfd)` before scanning for `prev_run_id`):
-     - **Boundary 3 (post-receipt, pre-cleanup):** If `prev_run_id` is already recorded as a complete JSONL line in the canonical receipt file -> `unlinkat(parent_dirfd, tx_name)` + `fsync(parent_dirfd)`.
-     - **Boundary 2 (post-rename, pre-receipt):** Else if current target `sha256 == tx.post_sha256` -> append the exact idempotent receipt from the journal (`0600`, `fsync(receipts)` + `fsync(receipts_dirfd)`) and `unlinkat(tx_name)` + `fsync(parent_dirfd)` WITHOUT re-appending archive/demote frames!
-     - **Boundary 1 (proven pre-rename crash):** Else if current target `sha256 == tx.pre_sha256` -> for `tx.archive_file` and every `tx.demote_targets[]`, remove any partial or complete `<!-- tidy-run:<prev_run_id>:begin -->` .. `<!-- tidy-run:<prev_run_id>:end sha256=<hex> -->` frame cleanly via temp+`fsync`+`renameat`+`fsync(dirfd)` (preserving all prior bytes), then `unlinkat(tx_name)` + `fsync(parent_dirfd)`.
-     - **Diverged/Unknown Hash (`current_sha != tx.pre_sha256 && current_sha != tx.post_sha256`):** NEVER delete committed archive/demote frames or backups! Preserve all archive/demote frames, backup, and journal intact and abort fail-closed with `exit 6` (`recovery_diverged`) so zero committed lessons or new manual edits can ever be lost!
-   - Re-snapshot `(pre_sha256, st_ino, st_size, st_mtime_ns)` after recovery (in case recovery completed a prior run's cleanup) and re-run secret pre-flight if bytes changed.
+   - **Shared Receipt Lock Serialization:** Acquire exclusive `flock` on dirfd-opened `<state_root>/darkfactory/tidy-up-receipts.lock` (`0600`, `O_NOFOLLOW`, `S_ISREG`, `st_nlink == 1`, `fsync(receipts_dirfd)` if created) around EVERY receipt tail-repair, `run_id` lookup, and append across BOTH crash recovery AND normal commits (so concurrent targets A and B can NEVER interleave or append onto a torn prefix!).
+   - Under `tidy-up-receipts.lock`, validate `tx.receipt_path` equals the host's fixed canonical receipts path; if the canonical receipt file ends with a torn/incomplete trailing JSONL line (lacking `\n` or failing JSON parse), safely truncate ONLY that malformed trailing line via temp+`fsync`+`renameat`+`fsync(receipts_dirfd)` before scanning for `prev_run_id`:
+     - **Boundary 3 (post-receipt, pre-cleanup):** If `prev_run_id` is already recorded as a complete JSONL line in the canonical receipt file -> durably **`fsync(receipts_fd)` AND `fsync(receipts_dirfd)`** (closing any complete-but-unsynced page-cache window; if either sync fails, abort WITHOUT unlinking the journal!), release `tidy-up-receipts.lock`, and ONLY THEN `unlinkat(parent_dirfd, tx_name)` + `fsync(parent_dirfd)`.
+     - **Boundary 2 (post-rename, pre-receipt):** Else if current target `sha256 == tx.post_sha256` -> append the exact idempotent receipt from the journal (`0600`, `fsync(receipts_fd)` + `fsync(receipts_dirfd)`), release `tidy-up-receipts.lock`, and ONLY THEN `unlinkat(tx_name)` + `fsync(parent_dirfd)` WITHOUT re-appending archive/demote frames!
+     - **Boundary 1 (proven pre-rename crash):** Else if current target `sha256 == tx.pre_sha256` -> release `tidy-up-receipts.lock`, remove any partial or complete `<!-- tidy-run:<prev_run_id>:begin -->` .. `<!-- tidy-run:<prev_run_id>:end sha256=<hex> -->` frame from `tx.archive_file` and every `tx.demote_targets[]` cleanly via temp+`fsync`+`renameat`+`fsync(dirfd)` (preserving all prior bytes), then `unlinkat(tx_name)` + `fsync(parent_dirfd)`.
+     - **Diverged/Unknown Hash (`current_sha != tx.pre_sha256 && current_sha != tx.post_sha256`):** Release `tidy-up-receipts.lock`; NEVER delete committed archive/demote frames or backups! Preserve all archive/demote frames, backup, and journal intact and abort fail-closed with `exit 6` (`recovery_diverged`) so zero committed lessons or new manual edits can ever be lost!
+   - Re-snapshot `(pre_sha256, st_ino, st_size, st_mtime_ns)` after recovery and re-run secret pre-flight if bytes changed: if a secret was injected between Phase 0 and Phase 1, abort fail-closed with `exit 4` (`secret_detected_post_lock`), zero HTTP calls, and zero new backup/journal/frame/source/receipt writes for the current run!
 3. **Phase 2 — Logical-Entry Parser & Closed `keep(entry)` Predicate:**
    - Parse target into immutable structural blocks (headings `#`..`###`, blockquotes, blank separators) and logical bullet entries (top-level `- ` line plus immediately following indented continuation lines).
    - Assign deterministic ID `E<idx>#<sha256_first6>` (1-based `idx`, first 6 lowercase hex chars of SHA-256 of exact entry text).
@@ -110,21 +111,21 @@ Execution order is strictly deterministic:
      - `total_removed` (= sum of `len(entries)-1` for `merge` + count of `retire`) `<= (0 if N <= 5 else 2 if N < 20 else floor(0.15 * N))`.
      - `total_demoted` (= sum of `len(entries)` for `demote`) `<= (0 if N <= 5 else max(2, floor(0.25 * N)))`.
    - If `len(ops) == 0`: release lock, emit JSON summary (`status: "noop"`, `protected_overflow`), exit `0` with zero source/archive/backup mutations.
-6. **Phase 5 — Early CAS + Durable Two-Phase Commit + Late CAS:**
+6. **Phase 5 — Early CAS + Durable Backup-First Two-Phase Commit + Late CAS:**
    - **Early CAS (before ANY backup, journal, or frame write):** Re-open/re-stat/re-hash target source via confined dirfd (`O_NOFOLLOW`, `0600`). If `(sha256, st_ino, st_size, st_mtime_ns)` differs from Phase 1 snapshot -> abort cleanly with `exit 6` (`aborted_concurrent_edit`) and **ZERO backup/journal/frame/source writes**!
-   - **Durability Fence 1 (Journal First):** Compute `post_sha256` and exact framed blocks (`<!-- tidy-run:<run_id>:begin -->\n<content>\n<!-- tidy-run:<run_id>:end sha256=<block_sha256> -->\n`). Write `.tidy-tx-<run_id>.json` (`0600`, `fsync(tx)`) and **`fsync(parent_dirfd)`** BEFORE writing any backup or archive/demote frame!
-   - **Durability Fence 2 (Backup + Framed Destinations + Read-Back):**
-     - Ensure `.tidy-backups/` (`mkdirat(..., 0700)` + `fsync(parent_dirfd)` if newly created) and write `.tidy-backups/<stem>.<run_id>.bak` (`0600`, `fsync(bak)` + `fsync(backups_dirfd)`).
+   - **Durability Fence 1 (Durable Backup First — per master contract §1.3):** Ensure `.tidy-backups/` (`mkdirat(..., 0700)` + `fsync(parent_dirfd)` if newly created) and write original source bytes to `.tidy-backups/<stem>.<run_id>.bak` (`0600`, `fsync(bak)` + `fsync(backups_dirfd)`) BEFORE publishing any transaction journal!
+   - **Durability Fence 2 (Durable Journal Second):** Compute `post_sha256` and exact framed blocks (`<!-- tidy-run:<run_id>:begin -->\n<content>\n<!-- tidy-run:<run_id>:end sha256=<block_sha256> -->\n`). Write `.tidy-tx-<run_id>.json` (`0600`, `fsync(tx)`) and **`fsync(parent_dirfd)`** BEFORE writing any archive or demote frame!
+   - **Durability Fence 3 (Durable Framed Destinations + Read-Back Third):**
      - Append framed archive block to `LESSONS.archive.md` (`0600`, `fsync(archive)` + `fsync(parent_dirfd)`).
      - For each demote target, ensure `memory/` (`mkdirat(..., 0700)` + `fsync(parent_dirfd)` if newly created) and append framed block to `memory/<topic>.md` (`0600`, `fsync(topic)` + `fsync(memory_dirfd)`).
      - **Read back from disk and verify** exact `:begin`..`:end sha256=<expected_hex>` framing and SHA-256 on every written archive/topic file BEFORE touching source!
-   - **Durability Fence 3 (Late CAS + Atomic Source Swap):**
+   - **Durability Fence 4 (Late CAS + Atomic Source Swap Fourth):**
      - Write new source to `<target>.tmp.<run_id>` (`O_NOFOLLOW`, `0600`, `fsync(tmp)`).
      - **Late CAS:** Re-stat live target source right before `renameat` — if `(st_ino, st_size, st_mtime_ns)` changed (unlocked concurrent manual edit) -> `unlinkat(tmp)` + `fsync(parent_dirfd)`, leave `.bak` and `.tidy-tx` intact for safe inspection/recovery (never overwriting the manual edit!), and abort with `exit 6` (`aborted_concurrent_edit`).
      - Atomically `renameat(parent_dirfd, tmp, parent_dirfd, target_name)` + **`fsync(parent_dirfd)`**.
-   - **Durability Fence 4 (Receipt Before Journal Removal):**
-     - Ensure canonical receipts dir (`0700`, `fsync` if created), append JSONL receipt (`0600`, `fsync(receipts)` + **`fsync(receipts_dirfd)`**).
-     - `unlinkat(parent_dirfd, tx_name)` + **`fsync(parent_dirfd)`**.
+   - **Durability Fence 5 (Shared-Lock Receipt Repair + Durable Receipt Fifth -> Unlink Journal Sixth):**
+     - Ensure canonical receipts dir (`0700`, `fsync` if created), acquire exclusive `flock` on `tidy-up-receipts.lock`, repair any torn trailing JSONL line if present, append JSONL receipt (`0600`, `fsync(receipts_fd)` + **`fsync(receipts_dirfd)`**), release `tidy-up-receipts.lock`.
+     - ONLY after receipt file and directory durability succeed: `unlinkat(parent_dirfd, tx_name)` + **`fsync(parent_dirfd)`**.
 
 ### 3.5. `D-150` Runtime Cleanup (`v3/internal/runtime/cli.go`)
 - Remove `"deepseek-v4-pro"` from `PiModelSpec` in `v3/internal/runtime/cli.go` so ONLY `"deepseek-v4.1-flash"` maps to `"opencode-go/" + s.Model` (preserving `"deepseek-v4.1-flash-free"` -> `"opencode-zen/"`).
