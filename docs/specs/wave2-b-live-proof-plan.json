@@ -1,16 +1,32 @@
 {
-  "plan_id": "wave2-b-live-proof-v1",
+  "plan_id": "wave2-b-live-proof-v2",
   "project": "darkfactory",
   "profile": "feature",
-  "outcome": "Align docs/lead-intake.md with narrowed D-88/D-137 and prepend current v3 Go live baseline (Wave A, Wave B, D-148 moratorium) to docs/STATUS.md in two parallel disjoint tickets, proving live Wave B concurrency, mechanical auto-rebase, and local_merge in dfc (D-118).",
+  "outcome": "Execute a 4-ticket diamond (Contract -> parallel disjoint lead-intake.md + STATUS.md -> ARCHITECTURE.md Join) natively in deployed Wave B dfc to align D-88/D-137 and honest PARTIAL v3 baseline docs while gathering Stage 6 live book.db/Git concurrency, auto-rebase, local_merge, and Join-closure evidence.",
   "spec_path": "docs/specs/wave2-b-live-proof-spec.md",
   "tickets": [
     {
+      "id_ref": "W2B-LP-00",
+      "title": "W2B-LP-00 (Contract): Create Wave A/B/D-148 honest status ledger",
+      "dod": "Per docs/specs/wave2-b-live-proof-spec.md (W2B-LP-00): (1) Create concise docs/specs/wave2-b-live-proof-ledger.md recording Wave A-1 (024cb377), Wave A-2 (69c4c9c1), Glass-Box docs/ARCHITECTURE.md (7d6ad7cc), Wave B (ec083386, explicitly marked [PARTIAL — AWAITING_LIVE_OPENCODE_USAGE_FEED] — NOT [LIVE] and NOT triggering D-146 until fresh <=5 min 3-window opencode-usage.json on cloud-worker AND completed live book.db worker + 5A/5B run IDs on pi/deepseek-v4.1-flash are evidenced alongside all D-118 checks), and the D-148 moratorium targeting combat onboarding and real ticket runs on >=2 external projects with live merges into their own branches; (2) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/book/... and dfc hygiene-check --repo . --range <base>..HEAD pass with 0 hits.",
+      "allowed_paths": [
+        "docs/specs/wave2-b-live-proof-ledger.md"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "bluefield",
+      "preferred_model": "codex/gpt-6.3-astra",
+      "review_mode": "dual"
+    },
+    {
       "id_ref": "W2B-LP-01",
-      "title": "W2B-LP-01: Align docs/lead-intake.md Stage 3 & Stage 5 rows with narrowed D-88/D-137",
-      "dod": "Per docs/specs/wave2-b-live-proof-spec.md (W2B-LP-01): (1) Update Stage 3 and Stage 5 descriptions in docs/lead-intake.md so they accurately state the narrowed D-88/D-137 rule (openai excluded ONLY for live offensive red-team, prompt-injection fuzzing, or CVE-exploit harnesses; ordinary defensive code, sandboxes, auth, webhooks, and code review are allowed on OpenAI), matching AGENTS.md and docs/TEAM_LEAD_ROLE_CONTRACT.md; (2) Preserve all other sections, links, and Stage 2 Diamond Plan untouched; (3) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/book/... and dfc hygiene-check pass with 0 hits.",
+      "title": "W2B-LP-01 (Branch A): Align docs/lead-intake.md Stage 3 & Stage 5 rows with narrowed D-88/D-137",
+      "dod": "Per docs/specs/wave2-b-live-proof-spec.md (W2B-LP-01): (1) Update Stage 3 and Stage 5 descriptions in docs/lead-intake.md so they accurately state the narrowed D-88/D-137 rule (openai excluded ONLY for live offensive red-team, prompt-injection fuzzing, or CVE-exploit harnesses; ordinary defensive code, sandboxes, auth, webhooks, and code review are allowed on OpenAI), matching AGENTS.md and docs/TEAM_LEAD_ROLE_CONTRACT.md; (2) Preserve all other sections, links, and Stage 2 Diamond Plan untouched; (3) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/book/... and dfc hygiene-check --repo . --range <base>..HEAD pass with 0 hits.",
       "allowed_paths": [
         "docs/lead-intake.md"
+      ],
+      "deps": [
+        "W2B-LP-00"
       ],
       "priority": 1,
       "stack": "go",
@@ -20,10 +36,30 @@
     },
     {
       "id_ref": "W2B-LP-02",
-      "title": "W2B-LP-02: Prepend live v3 Go baseline (Wave A, Wave B, D-148 moratorium) to docs/STATUS.md",
-      "dod": "Per docs/specs/wave2-b-live-proof-spec.md (W2B-LP-02): (1) Prepend a concise live v3 Go (dfc + book.db + Herdr) status section at the top of docs/STATUS.md recording Wave A-1 (024cb377), Wave A-2 (69c4c9c1, with OpenCode Go daemon routing honestly marked AWAITING_LIVE_OPENCODE_USAGE_FEED until cloud-hub pushes opencode-usage.json), Glass-Box docs/ARCHITECTURE.md (7d6ad7cc), Wave B (ec083386: Merge Queue, mechanical auto-rebase, Worktree GC, slots 4/8), and the D-148 moratorium on dfc self-development in favor of onboarding >=2 external projects; (2) Preserve the existing Wave 2 backlog (D-146) and historical v1.2.0 baseline below without breaking links; (3) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/book/... and dfc hygiene-check pass with 0 hits.",
+      "title": "W2B-LP-02 (Branch B): Prepend honest v3 Go baseline & D-148 moratorium to docs/STATUS.md",
+      "dod": "Per docs/specs/wave2-b-live-proof-spec.md (W2B-LP-02): (1) Prepend a concise v3 Go (dfc + book.db + Herdr) status section at the top of docs/STATUS.md consistent with docs/specs/wave2-b-live-proof-ledger.md: Wave A-1 (024cb377) and Wave A-2 (69c4c9c1) deployed on cloud-worker + laptop with OpenCode Go daemon routing marked [AWAITING_LIVE_OPENCODE_USAGE_FEED]; Glass-Box docs/ARCHITECTURE.md (7d6ad7cc) and Wave B (ec083386) deployed on cloud-worker with Wave B D-118 acceptance explicitly marked [PARTIAL — AWAITING_LIVE_OPENCODE_USAGE_FEED] (NOT complete and NOT meeting the D-146 trigger until fresh <=5 min 3-window opencode-usage.json AND completed live book.db worker + 5A/5B run IDs on pi/deepseek-v4.1-flash are evidenced); and D-148 moratorium on dfc self-development directing combat onboarding and real ticket runs on >=2 external projects with live merges into their own branches; (2) Preserve existing Wave 2 backlog (D-146) and historical v1.2.0 baseline below without breaking links; (3) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/book/... and dfc hygiene-check --repo . --range <base>..HEAD pass with 0 hits.",
       "allowed_paths": [
         "docs/STATUS.md"
+      ],
+      "deps": [
+        "W2B-LP-00"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "bluefield",
+      "preferred_model": "codex/gpt-6.3-astra",
+      "review_mode": "dual"
+    },
+    {
+      "id_ref": "W2B-LP-03",
+      "title": "W2B-LP-03 (Join): Cross-link live proof ledger and Diamond Plan in docs/ARCHITECTURE.md",
+      "dod": "Per docs/specs/wave2-b-live-proof-spec.md (W2B-LP-03): (1) Add a concise 2-line cross-reference at the end of Section 1 of docs/ARCHITECTURE.md linking specs/wave2-b-live-proof-ledger.md and lead-intake.md (Diamond Plan), confirming both W2B-LP-01 and W2B-LP-02 updates are present; (2) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/book/... and dfc hygiene-check --repo . --range <base>..HEAD pass with 0 hits.",
+      "allowed_paths": [
+        "docs/ARCHITECTURE.md"
+      ],
+      "deps": [
+        "W2B-LP-01",
+        "W2B-LP-02"
       ],
       "priority": 1,
       "stack": "go",
