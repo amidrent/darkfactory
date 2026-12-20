@@ -1,9 +1,9 @@
 # Wave 2-B Specification: True Parallelism — Disjoint-AllowedPaths Merge Queue, Mechanical Auto-Rebase, Worktree GC & 4-Slot Diamond Execution (`D-142`)
 
-**Status:** Revised for Stage 3 Round 2 (`dfc spec-review`, closing all 12 `SR79` findings)
+**Status:** Final Round 3 Sign-Off (`dfc spec-review`, closing all remaining `SR80` findings)
 **Project:** `darkfactory` (`~/projects/darkfactory`)
 **Directive:** `D-142` (Owner & CTO Unified Acceleration Plan — Wave B, immediately following Wave A `[LIVE VERIFIED]` at `69c4c9c1`)
-**Target Plan:** [wave2-b-parallelism-plan.json](wave2-b-parallelism-plan.json) (`wave2-b-parallelism-v2`, 4-ticket diamond)
+**Target Plan:** [wave2-b-parallelism-plan.json](wave2-b-parallelism-plan.json) (`wave2-b-parallelism-v3`, 4-ticket diamond)
 
 ---
 
@@ -15,28 +15,28 @@ Today `dfc` cannot realize true multi-ticket parallelism on a single repository:
 3. **2-slot cap & unbounded worktree growth:** `v3/ops/cutover/fleet-prod.json` caps active projects at `slots: 2` (global `slots: 6`), and `~/.local/state/df3-live/trees/` has accumulated 83 historical directories (~`2.5 GiB`) because completed/stopped worktrees are never garbage-collected.
 
 ### Goals
-- **Eliminate false `BASE_MOVED` for genuinely disjoint parallel work** while preserving fail-closed `BASE_MOVED` whenever task `AllowedPaths` is empty, overlaps a landed sibling's declared `AllowedPaths` OR actual Git delta, or `main` was rewound/force-pushed.
-- **Add a serialized per-project Disjoint-`AllowedPaths` Merge Queue** with durable pre-mutation intent & crash reconciliation, mechanical `git rebase --onto`, durable Git reachability of reviewed objects (`refs/df-reviewed/...`), bit-identical diff digest verification (`DiffSHA256`), fast post-rebase L1 verification, immutable SHA-bound `book.Proof` accounting, and clean opt-in local fast-forward integration (`local_merge: true`, strictly separate from `D-116` external `publish: true` and forbidden for strictly private projects at both runtime validation and fleet generation).
-- **Add fail-closed automatic Worktree GC** with positive task/path/repo/branch ownership proofs and clean-tree verification (never deleting replaced, dirty, mismatched, or uncertain directories) while preserving Git commits, task branches, and `refs/df-reviewed/*`.
+- **Eliminate false `BASE_MOVED` for genuinely disjoint parallel work** while preserving fail-closed `BASE_MOVED` whenever task `AllowedPaths` is empty, overlaps an actually integrated sibling's declared `AllowedPaths` OR actual Git delta, or `main` was rewound/force-pushed.
+- **Add a serialized per-project Disjoint-`AllowedPaths` Merge Queue** with durable pre-mutation intent & crash/error reconciliation, mechanical `git rebase --onto` (including multi-advance resume preserving original `S0`/`M0`/`AttemptID`), durable Git reachability of reviewed objects (`refs/df-reviewed/...`), bit-identical diff digest verification (`DiffSHA256`), fast post-rebase L1 verification, immutable SHA-bound `book.Proof` accounting, and clean opt-in local fast-forward integration (`local_merge: true`, strictly separate from `D-116` external `publish: true` and forbidden for strictly private projects at both runtime validation and fleet generation).
+- **Add fail-closed automatic Worktree GC** restricted strictly to positively verified registered clean terminal worktrees (never deleting unregistered/orphan/replaced/dirty/mismatched/uncertain directories) while preserving Git commits, task branches, and `refs/df-reviewed/*`.
 - **Raise active project `slots` from `2` to `4`** (global `slots: 8` on 31 GiB `cloud-worker`) and codify the Diamond Plan pattern (`Contract -> 2–4 disjoint subsystems -> thin Join`) in `docs/lead-intake.md`.
 
 ---
 
 ## 2. Accepted Owner Decisions & Boundaries
 
-- **D-103 (Atomic `AllowedPaths` Scope Fence & Consistent Eligibility — closes `W2B-SCOPE-ELIGIBILITY`, `W2B-SCOPE-OVERLAP`):**
+- **D-103 (Atomic `AllowedPaths` Scope Fence & Consistent Eligibility):**
   - Disjoint auto-rebase eligibility requires **non-empty `t.AllowedPaths` on the task itself** (never inferred solely from project-level `a.Scope` when `t.AllowedPaths` is empty) AND a valid non-empty intersection `effectiveScope = IntersectScope(t.AllowedPaths, a.Scope)`.
-  - Both receipt relaxation (`Job.checkHeadPinned`) AND Merge Queue auto-rebase check this **same** eligibility predicate BEFORE relaxing `BASE_MOVED` or mutating any worktree/task state, so an unscoped task (`len(t.AllowedPaths) == 0`, even with project `Scope: ["src/"]`) fails immediately with `BASE_MOVED` leaving worktree and task SHA untouched (never late `PROOF_INVALID`).
-  - Furthermore, Merge Queue disjointness requires BOTH (a) actual Git delta `replayBase..curMain` disjoint from `effectiveScope` AND (b) declared `AllowedPaths` of every landed sibling task on `replayBase..curMain` strictly disjoint from `t.AllowedPaths` via `ScopesDisjoint` (e.g., sibling `A` with `AllowedPaths: ["src/"]` changing only `src/a` MUST block `B` with `AllowedPaths: ["src/b"]`).
-- **D-116 (Local Integration vs External Publication & Private Lock — closes `W2B-PRIVATE-LOCAL`):**
+  - Both receipt relaxation (`Job.checkHeadPinned`) AND Merge Queue auto-rebase check this **same** eligibility predicate BEFORE relaxing `BASE_MOVED` or mutating any worktree/task state, so an unscoped task (`len(t.AllowedPaths) == 0`, even with project `Scope: ["src/"]`) fails immediately with `BASE_MOVED` leaving worktree and task SHA untouched.
+  - Merge Queue disjointness requires BOTH (a) actual Git delta `replayBase..curMain` disjoint from `effectiveScope` AND (b) declared `AllowedPaths` of every **actually integrated** sibling task (`s.Proofs` entry with `pr.Merge != ""` contained in `git rev-list replayBase..curMain`, NOT unlanded tasks' initial `Task.SHA`) strictly disjoint from `t.AllowedPaths` via `ScopesDisjoint` (so a queued sibling `C` initialized on `M1` never blocks `B`, while an actually landed broad-scope sibling `A` with `AllowedPaths: ["src/"]` touching only `src/a` DOES block `B` with `AllowedPaths: ["src/b"]`).
+- **D-116 (Local Integration vs External Publication & Private Lock):**
   - `local_merge: true` performs ONLY local `git merge --ff-only` onto the repo's local `<baseBranch>` (never `git push`, never tags/releases, never mutates dirty/wrong-branch repos).
   - Strictly private projects (`!release.Allowed(project)`, i.e. `personal-intel`, `moml-course`) are forbidden from `local_merge: true` at BOTH runtime policy admission (`Engine.Validate()` rejects `e.LocalMerge && !release.Allowed(e.Project)` with `PROJECT_LOCAL_MERGE`) AND `generate-fleet.sh` generation (`personal-intel` remains strictly `slots: 1`, `publish: false`, `publish_locked: true`, `local_merge: false`).
-- **D-118 (Mandatory Live Parallelism & DeepSeek Proof — closes `W2B-LIVE-DEEPSEEK`):**
+- **D-118 (Mandatory Live Parallelism & DeepSeek Proof):**
   - Wave B `D-118` live acceptance is **NOT COMPLETE** (`[LIVE VERIFIED]` MUST NOT be claimed) until ALL of the following are evidenced in live `book.db` and `git log` on `cloud-worker`:
     1. `>= 2` concurrent parallel tasks running simultaneously (`t1.Start < t2.End && t2.Start < t1.End`),
     2. 2nd task mechanically auto-rebased after 1st merges onto `main` with ZERO `BASE_MOVED` and ZERO repeat worker or `5A`/`5B` LLM runs,
     3. Stage 3 `dfc spec-review` passing in `<= 3` rounds,
-    4. Automatic Worktree GC reclaiming proven terminal worktrees cleanly, AND
+    4. Automatic Worktree GC reclaiming proven registered clean terminal worktrees while preserving unregistered/dirty directories, AND
     5. Fresh 3-window `~/.local/state/darkfactory/opencode-usage.json` (`<= 5m`, rolling + weekly + monthly) live on `cloud-worker` WITH at least 1 completed live worker run ID AND at least 1 completed live review run ID (`5A` or `5B`) on `pi/deepseek-v4.1-flash` (`opencode-go/deepseek-v4.1-flash`) recorded in `book.db`.
   - If `opencode-usage.json` is absent at cutover time, Wave B MUST stay honestly labeled **`[PARTIAL — AWAITING_LIVE_OPENCODE_USAGE_FEED]`** and MUST NOT be declared `D-118` complete until the feed and live DeepSeek worker + review run IDs are evidenced.
 - **D-142 (Wave B Scope & Order):** Complete Wave B (`W2B-01..04`) before starting `W2-R Phase 2` or `D-146`.
@@ -73,43 +73,45 @@ Today `dfc` cannot realize true multi-ticket parallelism on a single repository:
      - If `main != j.Main`: allow ONLY when `j.DisjointRebaseEligible && len(j.Scope) > 0 && DisjointBaseAdvance(gitDir, j.Tree, j.Main, main, j.Scope)`; otherwise return `BASE_MOVED`.
 
 #### B. `v3/internal/book/book.go` & `v3/internal/release/release.go`
-1. Extend `book.Task` with backward-compatible `json:",omitempty"` durability fields (used by `W2B-02` for pinned rework base, hardened `release_confirm` restart resume, and durable local-merge crash reconciliation):
-   - `PinnedMain string` — original pinned base commit `M0` for the current worktree (preserved across rework retries so sibling advances on `main` do not break `BASE_NOT_MERGED` or widen scope; updated ONLY when the Merge Queue rebases onto a new `curMain`).
-   - `ReviewedSHA, RebasedFrom, RebasedReplayBase, DiffSHA256 string` — durable rebase bindings written when the Merge Queue rebases `S0 -> S1`, cleared automatically on `retry()` so stale attempt bindings never leak.
+1. Extend `book.Task` with backward-compatible `json:",omitempty"` durability fields:
+   - `PinnedMain string` — pinned base commit `M` for the current worktree (preserved across rework retries; updated ONLY when the Merge Queue rebases onto a new `curMain`).
+   - `ReviewedSHA, RebasedFrom, RebasedReplayBase, DiffSHA256 string` — durable rebase bindings written when the Merge Queue rebases `S0 -> S1` (and preserved across a subsequent resume rebase `S1 -> S2`), cleared automatically on `retry()` so stale attempt bindings never leak.
    - `PendingMergeMain, PendingMergeBranch string` — durable pre-mutation local-merge intent written in `local_merge_intent` before `git merge --ff-only`, cleared on `accepted` commit or `Reconcile`.
 2. Extend `book.Proof` with 5 backward-compatible `json:",omitempty"` fields:
-   - `ReviewedSHA string` — pre-rebase candidate SHA `S0` reviewed by `Worker`, `L1`, `L2`/`L2Spec`, and any `Arbiter`/`SpecArbiter`.
+   - `ReviewedSHA string` — original pre-rebase candidate SHA `S0` reviewed by `Worker`, `L1`, `L2`/`L2Spec`, and any `Arbiter`/`SpecArbiter`.
    - `RebasedFrom string` — original `Main` (`M0`) before mechanical disjoint rebase.
-   - `RebasedReplayBase string` — exact base commit (`replayBase`, equals `RebasedFrom` when no pre-rebase dep merge existed) used to compute `DiffDigest(RebasedReplayBase, ReviewedSHA)`.
-   - `RebaseL1 string` — comma-separated post-rebase `check` Run IDs executed on the rebased SHA `p.SHA` (`S1`).
+   - `RebasedReplayBase string` — exact base commit (`replayBase`, equals `RebasedFrom` in the ordinary diamond with no dependency merge) used to compute `DiffDigest(RebasedReplayBase, ReviewedSHA)`.
+   - `RebaseL1 string` — comma-separated post-rebase `check` Run IDs executed on the final rebased SHA `p.SHA`.
    - `DiffSHA256 string` — 64-hex SHA-256 proving `DiffDigest(RebasedReplayBase, ReviewedSHA) == DiffDigest(Main, SHA)`.
 3. Update `release.Green(s book.State, p book.Proof) bool`:
    - **Normal proof (`p.ReviewedSHA == ""`):** MUST have `p.RebasedFrom == "" && p.RebasedReplayBase == "" && p.RebaseL1 == "" && p.DiffSHA256 == ""` (fail closed on partial rebase metadata). All existing checks bind identically to `p.SHA == t.SHA`.
    - **Mechanically rebased proof (`p.ReviewedSHA != ""`):**
-     - Requires: `len(t.AllowedPaths) > 0`, `SHA.MatchString(p.ReviewedSHA)`, `p.ReviewedSHA != p.SHA`, `SHA.MatchString(p.RebasedFrom)`, `SHA.MatchString(p.RebasedReplayBase)`, `SHA.MatchString(p.Main)`, `p.RebasedFrom != p.Main`, `isHex64(p.DiffSHA256)`, `p.RebaseL1 != ""`, `p.SHA == t.SHA`, `p.Hygiene == p.SHA`, and `!p.L2Skipped`.
+     - Requires: `len(t.AllowedPaths) > 0`, valid 40-hex SHAs for `p.ReviewedSHA`, `p.RebasedFrom`, `p.RebasedReplayBase`, `p.Main`, and `p.SHA`, with the exact inequalities **`p.ReviewedSHA != p.SHA`** and **`p.RebasedFrom != p.Main`** (`p.RebasedReplayBase == p.RebasedFrom` IS valid and expected in the ordinary diamond with no dependency merge, while distinct `p.RebasedReplayBase != p.RebasedFrom` is also valid for dep-merge cases!), valid 64-hex `p.DiffSHA256`, `p.RebaseL1 != ""`, `p.SHA == t.SHA`, `p.Hygiene == p.SHA`, and `!p.L2Skipped`.
      - Validates `Worker`, `L1` (pre-rebase checks), `L2` (`critic`), `L2Spec` (`spec_critic` when required), `Arbiter`, `SpecArbiter` with exact existing ordering, `AttemptID`, `ManifestSHA256`, and cross-family rules bound to `p.ReviewedSHA`.
      - Computes `reviewEnd` = maximum `.End` across all review/arbiter runs (`c`, `sc`, `a`, `sa`).
      - Validates every check ID in `p.RebaseL1`: distinct `check` run bound to `p.SHA == t.SHA`, `AttemptID`, `ManifestSHA256`, `verify.Passed(f)`, `f.SHA == p.SHA`, `l.Start >= reviewEnd`, monotonic `l.Start >= prevEnd`, `p.At == 0 || p.At >= l.End`, AND exact check-path set equality with `p.L1` (`len == p.Files`).
 
 ---
 
-### 3.2 Disjoint-AllowedPaths Merge Queue, Mechanical Auto-Rebase, Hardened Resume & Crash Reconciliation (`W2B-02`)
+### 3.2 Disjoint-AllowedPaths Merge Queue, Mechanical Auto-Rebase, Multi-Advance Resume & Durable Reconciliation (`W2B-02`)
 
-#### A. Policy Admission & Pinned Rework Base (`v3/internal/engine/engine.go`)
+#### A. Policy Admission, Pinned Rework Base & Reconstruction (`v3/internal/engine/engine.go`)
 1. Add `LocalMerge bool` (`yaml:"local_merge"`) to `engine.Policy` (default `false`).
-2. **Private Project Enforcement (`W2B-PRIVATE-LOCAL`):** In `Engine.Validate()`, reject `e.LocalMerge && !release.Allowed(e.Project)` with `fault.New("PROJECT_LOCAL_MERGE", "Local merge is forbidden for strictly private projects")` — blocking direct YAML enrollment even if `generate-fleet.sh` is bypassed.
+2. **Private Project Enforcement (`W2B-PRIVATE-LOCAL`):** In `Engine.Validate()`, reject `e.LocalMerge && !release.Allowed(e.Project)` with `fault.New("PROJECT_LOCAL_MERGE", "Local merge is forbidden for strictly private projects")` — blocking direct YAML enrollment even when `generate-fleet.sh` is bypassed.
 3. **Consistent Scope Eligibility (`W2B-SCOPE-ELIGIBILITY`):** In `callWithOpts`, set `job.DisjointRebaseEligible = len(a.t.AllowedPaths) > 0 && len(effectiveScope) > 0`.
 4. **Pinned Base Across Rework Retries (`W2B-REWORK-BASE`):**
    - In `prepare()` (`engine.go:448-495`):
      - When creating a new worktree (`a.t.Worktree == ""`): set `a.main = main` and `a.t.PinnedMain = main` (persisted in `prepared`).
-     - When resuming an existing worktree (`a.t.Worktree != ""`): restore `pinned := a.t.PinnedMain` (fallback `a.t.BaseAfterDeps`, then `main` for legacy tasks). Verify `pinned` is an ancestor of current `main`: if `main != pinned`, require `len(a.t.AllowedPaths) > 0 && len(effectiveScope) > 0 && runtime.DisjointBaseAdvance("", tree, pinned, main, effectiveScope)` (else fail closed `BASE_MOVED` leaving worktree untouched); keep `a.main = pinned` so the worker fixes ONLY its targeted diff against `pinned` without hitting `BASE_NOT_MERGED` or widening scope with sibling `C`'s commits!
+     - When resuming an existing worktree (`a.t.Worktree != ""`): restore `pinned := a.t.PinnedMain` (fallback `a.t.BaseAfterDeps`, then `main` for legacy tasks). Verify `pinned` is an ancestor of current `main`: if `main != pinned`, require `len(a.t.AllowedPaths) > 0 && len(effectiveScope) > 0 && runtime.DisjointBaseAdvance("", tree, pinned, main, effectiveScope)` (else fail closed `BASE_MOVED` leaving worktree untouched); keep `a.main = pinned` so the worker fixes ONLY its targeted diff against `pinned` without hitting `BASE_NOT_MERGED` or widening scope with sibling `C`'s commits.
      - Verify `runtime.WithinScope(tree, a.t.BaseAfterDeps, a.t.SHA, a.Scope)` (with fallback to `a.main` when `BaseAfterDeps == ""`) instead of comparing against moved `main`.
    - In `retry()`: clear `t.ReviewedSHA`, `t.RebasedFrom`, `t.RebasedReplayBase`, `t.DiffSHA256`, `t.PendingMergeMain`, `t.PendingMergeBranch` so stale attempt metadata never persists across retries.
-5. **Hardened `release_confirm` Resume Reconstruction (`W2B-CONFIRM-RESUME`):**
-   - Update `reconstructGreenProof` (and helper `latestCompletedWorkerForSHA(s, t, sha)`) so that when `t.ReviewedSHA != ""` (a rebased candidate `t.SHA == S1`), it reconstructs `Worker`/`L1`/`5A`/`5B`/`Arbiter`/`SpecArbiter` bound to `t.ReviewedSHA` (`S0`) AND post-rebase `RebaseL1` checks bound to `t.SHA` (`S1`, `Start >= reviewEnd`, matching check paths), populates `ReviewedSHA`, `RebasedFrom`, `RebasedReplayBase`, `RebaseL1`, `DiffSHA256`, and returns `(p, release.Green(s, p))`.
-   - Before invoking `a.stop("release_confirm", ...)`, persist `t.ReviewedSHA`, `t.RebasedFrom`, `t.RebasedReplayBase`, `t.DiffSHA256` cleanly on `t`. `hasReleaseConfirm(s, t.ID, t.SHA)` binds strictly to `t.SHA` (`S1`), so an approval for `S0` NEVER authorizes `S1`. On restart after approval for `S1`, `execute()` reconstructs the rebased proof with ZERO repeat worker/review runs and proceeds directly into `releaseApproved`.
+5. **Durable Proof Reconstruction & Resume Fast-Path (`W2B-CONFIRM-RESUME`, `W2B-RESUME-SECOND-ADVANCE`):**
+   - Update `reconstructGreenProof` (and helper `latestCompletedWorkerForSHA(s, t, sha)`) so that when `t.ReviewedSHA != ""` (a rebased candidate `t.SHA == S1`), it reconstructs `Worker`/`L1`/`5A`/`5B`/`Arbiter`/`SpecArbiter` bound to `t.ReviewedSHA` (`S0`) AND post-rebase `RebaseL1` checks bound to `t.SHA` (`S1`, `Start >= reviewEnd`, matching check paths, same `AttemptID` & `ManifestSHA256`), populates `ReviewedSHA`, `RebasedFrom`, `RebasedReplayBase`, `RebaseL1`, `DiffSHA256`, and returns `(p, release.Green(s, p))`.
+   - In `execute()`: BEFORE calling `workerRun`, check whether `t` already has a reconstructible green proof on `t.SHA` via `reconstructGreenProof` (e.g., resuming after `release_confirm` approval OR resuming after `Reconcile` requeued a pre-`ff-only` crash in `LocalMerge`/`Publish` mode):
+     - If reconstructed (`p, ok := reconstructGreenProof(...)` and `runtime.Inspect(a.t.Worktree, a.main, p.SHA) == nil`): restore `a.attemptID = p.AttemptID` and route directly into `a.integrateAccepted(s, p, effectiveScope)` — **ZERO repeat worker runs and ZERO repeat `5A`/`5B` LLM runs!**
+     - If a second disjoint sibling `C` landed `M2` before resume, `integrateAccepted` seamlessly replays `S1 -> S2` onto `M2` while preserving `origReviewedSHA = S0`, `origRebasedFrom = M0`, `origReplayBase`, `origDigest`, `refs/df-reviewed/<taskID>/<attemptID>`, and `a.attemptID`, runs fresh post-rebase L1 checks on `S2`, and requires any hardened `release_confirm` approval to match the FINAL SHA `S2` (rejecting prior approvals for `S0` or `S1`)!
 
-#### B. Serialized Merge Queue & Mechanical Auto-Rebase (`v3/internal/engine/merge_queue.go`)
+#### B. Serialized Merge Queue, Mechanical Auto-Rebase & Two-Phase Local Integration (`v3/internal/engine/merge_queue.go` & `reconcile.go`)
 1. **Role Routing Preservation (`W2B-PUBLISH-ROLE`):**
    - **External publication path:** ONLY when `a.Publish && (a.t.Role == "release" || a.t.Role == "recovery")`.
    - **Intermediate worker on a publishing project (`a.Publish && a.t.Role == "worker"`):** keeps existing non-publishing worker acceptance (`a.t.Status = "done"`, records `book.Proof` when `ReviewRowIntermediateDual`, NEVER calls `release.Execute` or `Transport`).
@@ -118,50 +120,57 @@ Today `dfc` cannot realize true multi-ticket parallelism on a single repository:
 2. **Serialized Merge Queue (`a.integrateAccepted(s, p, effectiveScope)` under `a.integration.Lock()`):**
    - Acquire `a.integration.Lock()` (defer unlock). Check `a.fence()`.
    - Re-read fresh `s, err = a.B.View(0)` under the lock.
+   - **Pending-Merge Fence (`W2B-LOCAL-RECEIPT`):** If ANY task `other` in `s.Tasks` (`other.Project == a.Project && other.ID != a.t.ID && other.Status == "merging" && other.PendingMergeBranch != ""`) has an unresolved local-merge intent, fail closed with `LOCAL_MERGE_PENDING` (do NOT mutate `a.Repo` until `Reconcile` resolves it).
    - Read `curMain, err := runtime.Git(a.Repo, "rev-parse", "refs/heads/"+a.baseBranch())` and `curBranch, err := runtime.Git(a.Repo, "branch", "--show-current")`.
-   - If `curBranch != a.baseBranch() || !runtime.Clean(a.Repo, curMain)` -> fail closed with `LOCAL_MERGE_DIRTY` (never mutate a dirty or switched checkout).
+   - If `curBranch != a.baseBranch() || !runtime.Clean(a.Repo, curMain)` -> fail closed with `LOCAL_MERGE_DIRTY`.
    - **Publishing Verified-Base Refresh (`W2B-PUBLISH-BASE`):**
      - When `a.Publish && (a.t.Role == "release" || a.t.Role == "recovery")`: recompute latest verified `a.base` from fresh `s.Proofs` (fallback `a.LastVerified`) and set `p.Base = a.base`.
-     - If `a.t.Role == "release"` and `curMain != a.base`: fail closed `RELEASE_BASE` BEFORE any rebase or push (blocks unverified local advances from riding along while allowing verified sibling advances `M1 == a.base` so rollback binds to `M1`!).
+     - If `a.t.Role == "release"` and `curMain != a.base`: fail closed `RELEASE_BASE` BEFORE any rebase or push.
      - If `a.t.Role == "recovery"` and `curMain != a.main`: fail closed `RECOVERY_BASE`.
-   - **If `curMain != a.main` (base advanced while task ran):**
-     - Determine `replayBase := a.t.BaseAfterDeps` (fallback `a.main`).
+   - **If `curMain != a.main` (base advanced while task ran, or second advance during resume):**
+     - Determine current `stepReplayBase := a.t.BaseAfterDeps` (fallback `a.main`).
+     - Preserve original review lineage across multi-advance resumes (`W2B-RESUME-SECOND-ADVANCE`):
+       - `origReviewedSHA := p.ReviewedSHA`; if empty, `origReviewedSHA = p.SHA`.
+       - `origRebasedFrom := p.RebasedFrom`; if empty, `origRebasedFrom = a.main`.
+       - `origReplayBase := p.RebasedReplayBase`; if empty, `origReplayBase = stepReplayBase`.
+       - `origDigest := p.DiffSHA256` (if empty, compute via `runtime.DiffDigest(a.t.Worktree, stepReplayBase, p.SHA)`).
+       - Ensure `a.attemptID = p.AttemptID` when `p.AttemptID != ""`.
      - Verify ALL fail-closed preconditions BEFORE any Git/Book mutation:
        1. `len(a.t.AllowedPaths) > 0 && len(effectiveScope) > 0` (`W2B-SCOPE-ELIGIBILITY`),
        2. `runtime.Git(a.t.Worktree, "merge-base", "--is-ancestor", a.main, curMain)` succeeds,
-       3. `replayBase == a.main` OR `runtime.Git(a.t.Worktree, "merge-base", "--is-ancestor", replayBase, curMain)` succeeds,
-       4. `runtime.DisjointBaseAdvance("", a.t.Worktree, replayBase, curMain, effectiveScope)` is `true` (actual delta disjoint), AND
-       5. **Declared Sibling Scope Disjointness (`W2B-SCOPE-OVERLAP`):** enumerate commits in `git rev-list replayBase..curMain`; for every task `sib` in `s.Tasks` (`sib.ID != a.t.ID && sib.Project == a.Project`) whose integrated commit (`sib.SHA` or any `pr.Merge`/`pr.SHA` for `pr.Task == sib.ID`) appears in `replayBase..curMain`, require `runtime.ScopesDisjoint(sib.AllowedPaths, a.t.AllowedPaths)` (failing closed if `sib.AllowedPaths` is empty or overlaps `a.t.AllowedPaths`, e.g. `["src/"]` vs `["src/b"]`!).
-     - If ANY precondition fails: leave worktree and task SHA completely untouched and return `a.retry("BASE_MOVED · Base branch advanced on overlapping or unscoped paths")`.
-     - Capture `origSHA := p.SHA`, `origMain := a.main`, `preDigest, err := runtime.DiffDigest(a.t.Worktree, replayBase, origSHA)`.
-     - **Anchor Durable Reachability (`W2B-REVIEWED-REACHABILITY`):** BEFORE rebasing, pin `origSHA` via `git -C a.Repo update-ref refs/df-reviewed/<taskID>/<attemptID> <origSHA>` (and when `replayBase != origMain`, pin `replayBase` via `refs/df-reviewed/<taskID>/<attemptID>-base <replayBase>`) so `git reflog expire` + `git gc --prune=now` NEVER drops reviewed objects or digest bases!
-     - Execute mechanical rebase: `runtime.Git(a.t.Worktree, "rebase", "--onto", curMain, replayBase)`.
+       3. `stepReplayBase == a.main` OR `runtime.Git(a.t.Worktree, "merge-base", "--is-ancestor", stepReplayBase, curMain)` succeeds,
+       4. `runtime.DisjointBaseAdvance("", a.t.Worktree, stepReplayBase, curMain, effectiveScope)` is `true` (actual delta disjoint), AND
+       5. **Actually Landed Sibling Declared-Scope Disjointness (`W2B-SCOPE-OVERLAP`):** build `landedCommits := set(git rev-list stepReplayBase..curMain)`. Scan `s.Proofs`: for every proof `pr` where `pr.Merge != ""` AND `landedCommits[pr.Merge]` AND `pr.Task != a.t.ID` AND `s.Tasks[pr.Task].Project == a.Project`, require `runtime.ScopesDisjoint(s.Tasks[pr.Task].AllowedPaths, a.t.AllowedPaths)` (failing closed if `s.Tasks[pr.Task].AllowedPaths` is empty or overlaps `a.t.AllowedPaths`, while NEVER attributing `curMain` to an unlanded/queued task's initial `Task.SHA`!).
+     - If ANY precondition fails: leave worktree and task SHA untouched and return `a.retry("BASE_MOVED · Base branch advanced on overlapping or unscoped paths")`.
+     - **Anchor Durable Reachability (`W2B-REVIEWED-REACHABILITY`):** BEFORE rebasing, pin `origReviewedSHA` via `git -C a.Repo update-ref refs/df-reviewed/<taskID>/<attemptID> <origReviewedSHA>` (and when `origReplayBase != origRebasedFrom`, pin `origReplayBase` via `refs/df-reviewed/<taskID>/<attemptID>-base <origReplayBase>`). On a second resume advance, `origReviewedSHA` is ALREADY `S0` (never overwritten by `S1`), so `refs/df-reviewed/<taskID>/<attemptID>` remains pinned to `S0`!
+     - Capture `prevHead := p.SHA`. Execute mechanical rebase: `runtime.Git(a.t.Worktree, "rebase", "--onto", curMain, stepReplayBase)`.
        - On error: best-effort `runtime.Git(a.t.Worktree, "rebase", "--abort")` and return `a.retry("REBASE_CONFLICT · Mechanical rebase onto " + curMain[:7] + " conflicted")`.
      - Read `rebasedSHA, err := runtime.Git(a.t.Worktree, "rev-parse", "HEAD")`.
-     - Verify post-rebase invariants: `rebasedSHA != origSHA`, `runtime.Clean(a.t.Worktree, rebasedSHA)`, `is-ancestor(curMain, rebasedSHA)`, `runtime.Inspect(a.t.Worktree, curMain, rebasedSHA)`, `runtime.WithinScope(a.t.Worktree, curMain, rebasedSHA, effectiveScope)`, AND `postDigest == preDigest` (`runtime.DiffDigest(a.t.Worktree, curMain, rebasedSHA)`).
-       - On any mismatch: best-effort `runtime.Git(a.t.Worktree, "reset", "--hard", origSHA)` and return `a.retry("REBASE_DRIFT · Rebased diff differed from reviewed diff")`.
-     - Update `a.main = curMain`, `a.t.PinnedMain = curMain`, `a.t.SHA = rebasedSHA`, `a.t.BaseAfterDeps = curMain`, `a.t.ReviewedSHA = origSHA`, `a.t.RebasedFrom = origMain`, `a.t.RebasedReplayBase = replayBase`, `a.t.DiffSHA256 = postDigest`, and persist via `change("rebased", false, ...)`.
-     - Run fast post-rebase L1 checks on `rebasedSHA`:
-       - On failure: return `a.retry("POST_REBASE_L1 " + file.Path + ": " + f.Failure)` (worktree remains cleanly on `rebasedSHA` with `PinnedMain = curMain`, `BaseAfterDeps = curMain`, and `retry()` clears rebase-proof metadata for the new attempt).
-     - Populate `p.ReviewedSHA = origSHA`, `p.RebasedFrom = origMain`, `p.RebasedReplayBase = replayBase`, `p.SHA = rebasedSHA`, `p.Main = curMain`, `p.Hygiene = rebasedSHA`, `p.RebaseL1 = strings.Join(rebaseChecks, ",")`, `p.DiffSHA256 = postDigest`.
+     - Verify post-rebase invariants: `rebasedSHA != prevHead`, `rebasedSHA != origReviewedSHA`, `runtime.Clean(a.t.Worktree, rebasedSHA)`, `is-ancestor(curMain, rebasedSHA)`, `runtime.Inspect(a.t.Worktree, curMain, rebasedSHA)`, `runtime.WithinScope(a.t.Worktree, curMain, rebasedSHA, effectiveScope)`, AND `postDigest == origDigest` (`runtime.DiffDigest(a.t.Worktree, curMain, rebasedSHA)`).
+       - On any mismatch: best-effort `runtime.Git(a.t.Worktree, "reset", "--hard", prevHead)` and return `a.retry("REBASE_DRIFT · Rebased diff differed from reviewed diff")`.
+     - Update `a.main = curMain`, `a.t.PinnedMain = curMain`, `a.t.SHA = rebasedSHA`, `a.t.BaseAfterDeps = curMain`, `a.t.ReviewedSHA = origReviewedSHA`, `a.t.RebasedFrom = origRebasedFrom`, `a.t.RebasedReplayBase = origReplayBase`, `a.t.DiffSHA256 = origDigest`, and persist via `change("rebased", false, ...)`.
+     - Run fast post-rebase L1 checks on `rebasedSHA` (bound to `a.attemptID` and `a.manifestSHA256`):
+       - On failure: return `a.retry("POST_REBASE_L1 " + file.Path + ": " + f.Failure)`.
+     - Populate `p.ReviewedSHA = origReviewedSHA`, `p.RebasedFrom = origRebasedFrom`, `p.RebasedReplayBase = origReplayBase`, `p.SHA = rebasedSHA`, `p.Main = curMain`, `p.Hygiene = rebasedSHA`, `p.RebaseL1 = strings.Join(rebaseChecks, ",")`, `p.DiffSHA256 = origDigest`.
      - Re-read `s, err = a.B.View(0)` and verify `release.Green(s, p)` is `true` (else `PROOF_INVALID`).
-   - **Hardened Release Confirmation Gate:** If `a.Publish && spec.RequireOwnerConfirmBeforeRelease && !hasReleaseConfirm(s, a.t.ID, p.SHA)` -> return `a.stop("release_confirm", ...)` (task already carries durable `ReviewedSHA`/`RebasedFrom`/`RebasedReplayBase`/`DiffSHA256` for restart-safe resume!).
+   - **Hardened Release Confirmation Gate:** If `a.Publish && spec.RequireOwnerConfirmBeforeRelease && !hasReleaseConfirm(s, a.t.ID, p.SHA)` -> return `a.stop("release_confirm", ...)` (approval binds strictly to final `p.SHA`, rejecting approvals for prior `S0` or `S1`).
    - **External Publication (`a.Publish`):** Execute `release.Execute` (without double-locking `a.integration.Lock()`) + `release.Record`.
-   - **Durable Two-Phase Local Integration (`!a.Publish && a.LocalMerge` — closes `W2B-LOCAL-REF`, `W2B-LOCAL-RECEIPT`):**
-     1. **Mutation-boundary validation (BEFORE intent & BEFORE `ff-only`):** verify `a.fence()`, `runtime.Inspect(a.t.Worktree, p.Main, p.SHA)`, `git -C a.Repo branch --show-current == a.baseBranch()`, `git -C a.Repo rev-parse refs/heads/<baseBranch> == p.Main`, and `runtime.Clean(a.Repo, p.Main)` (else fail closed `LOCAL_MERGE_BRANCH` / `LOCAL_MERGE_DIRTY` with zero mutation and zero success receipt!).
+   - **Durable Two-Phase Local Integration (`!a.Publish && a.LocalMerge` — closes `W2B-LOCAL-REF`, `W2B-LOCAL-RECEIPT`, `W2B-LOCAL-REQUEST-CLOSE`):**
+     1. **Mutation-boundary validation (BEFORE intent & BEFORE `ff-only`):** verify `a.fence()`, `runtime.Inspect(a.t.Worktree, p.Main, p.SHA)`, `git -C a.Repo branch --show-current == a.baseBranch()`, `git -C a.Repo rev-parse refs/heads/<baseBranch> == p.Main`, and `runtime.Clean(a.Repo, p.Main)` (else fail closed `LOCAL_MERGE_BRANCH` / `LOCAL_MERGE_DIRTY` with zero mutation and zero success receipt).
      2. **Phase 1 — Durable Pre-Mutation Intent:** commit `a.change("local_merge_intent", false, ...)` verifying `release.Green(x.State, p)` is ALREADY `true`, setting `a.t.Status = "merging"`, `a.t.PendingMergeMain = p.Main`, `a.t.PendingMergeBranch = a.baseBranch()`, and saving `a.t`.
      3. **Phase 2 — Git Fast-Forward + Post-Mutation Verification:** re-check `branch --show-current == a.baseBranch()` and `rev-parse refs/heads/<baseBranch> == p.Main`, run `runtime.Git(a.Repo, "merge", "--ff-only", p.SHA)`, and verify `branch --show-current == a.baseBranch()`, `rev-parse refs/heads/<baseBranch> == p.SHA`, and `runtime.Clean(a.Repo, p.SHA)`.
-     4. **Phase 3 — Commit Immutable Proof:** set `p.Merge = p.SHA`, clear `a.t.PendingMergeMain`, `a.t.PendingMergeBranch`, set `a.t.Status = "done"`, and commit `a.change("accepted", true, ...)` recording `p` (`P<n>`) after `release.Green(x.State, p)`.
-     5. **Crash / Fault-Injection Reconciliation (`v3/internal/engine/reconcile.go`):**
-        - When `Reconcile` encounters a dropped/expired lease whose task has `t.Status == "merging"` and `t.PendingMergeBranch != ""`:
+     4. **Phase 3 — Commit Immutable Proof + Request Closure:** set `p.Merge = p.SHA`, clear `a.t.PendingMergeMain`, `a.t.PendingMergeBranch`, set `a.t.Status = "done"`, record `p` (`P<n>`) after verifying `release.Green(x.State, p)`, AND restore `engine.go:1403-1418` `closeRequest` semantics (`closeRequest := !a.Publish && (a.t.Role == "release" || a.t.Release == "unverified")`; when true, set `r.Status = "done"` and `r.Closed = x.At` if `r.Closed == 0`).
+     5. **Post-Intent Failure Handling & Daemon-Alive Reconciliation (`W2B-LOCAL-RECEIPT`):**
+        - If Phase 2 or Phase 3 returns an error AFTER Phase 1 (`local_merge_intent`) was committed, wrap the error in sentinel `errPendingMerge` so `Engine.work()` MUST NOT call `a.stop("red_stop", ...)` (which would overwrite `t.Status = "merging"` to `waiting_owner`!). Instead, `Engine.work()` preserves `t.Status = "merging"` & `PendingMerge*`, best-effort releases the lease token (leaving `t.Status == "merging"` intact), and returns `nil` (or triggers immediate `Reconcile`) while other integrations remain fenced by `LOCAL_MERGE_PENDING`!
+        - In `v3/internal/engine/reconcile.go` (`Engine.Reconcile`): in addition to leased tasks, scan ALL tasks in `x.Tasks` where `t.Project == e.Project && t.Status == "merging" && t.PendingMergeBranch != ""` (skipping ONLY if `e.active` currently holds a live token for `t`'s active lease!):
           - Read `curRef, err := runtime.Git(e.Repo, "rev-parse", "refs/heads/"+t.PendingMergeBranch)`.
-          - If `err == nil && curRef == t.SHA`: merge already landed! Check idempotently if a Proof for `t.ID` at `t.SHA` already exists; if not, reconstruct `p` via `reconstructGreenProof(x.State, t, t.PendingMergeMain, e.LastVerified, t.PendingMergeBranch, e.checks())`, set `p.Merge = t.SHA`, verify `release.Green(x.State, p)`, write `p` (`P<n>`), set `t.Status = "done"`, clear `PendingMerge*` and lease — ZERO unaccounted advance, ZERO duplicate proof, ZERO repeat LLM run!
-          - If `err == nil && curRef == t.PendingMergeMain`: crash occurred BEFORE `ff-only`! Clear `PendingMerge*` and lease, and requeue cleanly (`t.Status = "queued"` with a fast-path in `execute()` that detects `t.ReviewedSHA != ""` or existing green proof on `t.SHA` via `reconstructGreenProof` when `e.LocalMerge`, skipping repeat worker/5A/5B!).
-          - Otherwise (unexpected ref state): fail closed with `red_stop` question!
+          - If `err == nil && curRef == t.SHA`: merge already landed! Check idempotently if any Proof in `x.Proofs` already has `pr.Task == t.ID && pr.SHA == t.SHA && pr.Merge == t.SHA`; if not, reconstruct `p` via `reconstructGreenProof(x.State, t, t.PendingMergeMain, e.LastVerified, t.PendingMergeBranch, e.checks())`, set `p.Merge = t.SHA`, `p.At = x.At`, `p.ID = fmt.Sprintf("P%d", len(x.Proofs)+1)`, verify `release.Green(x.State, p)`, write `p`. Apply the exact same `closeRequest` semantics (`!e.Publish && (t.Role == "release" || t.Release == "unverified")` -> `r.Status = "done"`, set `r.Closed = x.At` if `0`), set `t.Status = "done"`, clear `t.PendingMergeMain`/`t.PendingMergeBranch`, clear any lease token for `t.ID`. Running `Reconcile` twice is 100% idempotent (exact 1 Proof, `done`, 0 duplicates, 0 repeat LLM)!
+          - If `err == nil && curRef == t.PendingMergeMain`: crash occurred BEFORE `ff-only`! Clear `t.PendingMergeMain`/`t.PendingMergeBranch` and lease token, set `t.Status = "queued"` (resuming cleanly via `execute()`'s `reconstructGreenProof` fast-path without repeat worker/5A/5B!).
+          - Otherwise (unexpected external ref state): clear `t.PendingMergeMain`/`t.PendingMergeBranch` and lease token, and call `x.Ask(t, "red_stop", ...)`.
 
 ---
 
-### 3.3 Fail-Closed Automatic Worktree GC (`W2B-03` — closes `W2B-GC-OWNERSHIP`)
+### 3.3 Ownership-Proven Fail-Closed Worktree GC (`W2B-03` — closes `W2B-GC-OWNERSHIP`)
 
 #### A. `v3/internal/engine/gc.go` & `v3/internal/engine/portfolio.go`
 1. Export `WorktreeGCInterval = 10 * time.Minute` and `(e *Engine) PruneWorktrees(s book.State) (int, error)` serialized under `e.register.Lock()`:
@@ -169,19 +178,15 @@ Today `dfc` cannot realize true multi-ticket parallelism on a single repository:
    - Parse every registered worktree record `(path, head, branch, bare)`.
    - List entries in `e.Root` (non-recursive). For each entry `id`:
      - **Guard 1 (Known Project Task & Explicit Worktree Path):** `t, ok := s.Tasks[id]`; skip unless `ok && t.ID == id && t.Project == e.Project && t.Worktree != "" && filepath.Clean(t.Worktree) == filepath.Join(filepath.Clean(e.Root), id)`.
-     - **Guard 2 (Strict Terminal Status):** skip unless `t.Status == "done" || t.Status == "stopped"` (NEVER touch `queued`, `waiting_deps`, `running`, `checking`, `reviewing`, `arbitrating`, `releasing`, `rework`, `paused`, `waiting_question`, or `failed`).
+     - **Guard 2 (Strict Terminal Status):** skip unless `t.Status == "done" || t.Status == "stopped"` (NEVER touch `queued`, `waiting_deps`, `running`, `checking`, `reviewing`, `arbitrating`, `releasing`, `merging`, `rework`, `paused`, `waiting_question`, `waiting_owner`, or `failed`).
      - **Guard 3 (No Active Lease & No Open Question):** skip if `s.Leases[id].Token != ""` OR any open `q` in `s.Questions` references `q.Task == id`.
      - **Guard 4 (Non-Symlink Containment):** `dir := filepath.Clean(t.Worktree)`; `os.Lstat(dir)` must be a real directory (not symlink), `filepath.Dir(dir) == filepath.Clean(e.Root)`, and `dir != filepath.Clean(e.Repo)`.
-     - **Guard 5 (Positive Git Ownership & Clean Disposable Contents):**
-       - Verify `dir/.git` is a regular file (NOT a directory or symlink) containing `gitdir: <gd>` where `<gd>` resolves inside `<commonDir>/worktrees/`.
-       - **Case A — Registered in `worktree list --porcelain`:**
-         - Verify registered `branch == "refs/heads/" + t.Branch` (if `t.Branch != ""`).
-         - Verify clean disposable working tree: `runtime.Clean(dir, t.SHA)` (strictly clean `git status --porcelain=v1 --untracked-files=all == ""` AND `HEAD == t.SHA` — never discard uncommitted work or unrecorded commits in a `stopped` checkout!).
-         - Remove WITHOUT `--force`: `runtime.Git(e.Repo, "worktree", "remove", dir)`.
-       - **Case B — Unregistered Orphan (`dir` absent from `worktree list --porcelain`):**
-         - Allowed ONLY when `t.Status == "done"` (uncertain `stopped` orphans are preserved!).
-         - Require positive proof via `dir/.git` regular file pointing strictly inside `<commonDir>/worktrees/<name>` AND `<gd>` no longer exists on disk (confirming it was an already-pruned linked worktree of `e.Repo`, NOT a replaced unrelated directory or another repo!).
-         - Only then remove via `os.RemoveAll(dir)`.
+     - **Guard 5 (Strict Registered Ownership & Clean Disposable Contents — ZERO Unregistered `RemoveAll`):**
+       - Require `dir` to be **positively present** in the parsed `worktree list --porcelain` map (any unregistered/orphaned/restored directory is **preserved untouched** — NEVER `os.RemoveAll` on unregistered paths!).
+       - Verify `dir/.git` is a regular file (NOT a directory or symlink) containing `gitdir: <gd>` whose resolved path lies strictly inside `<commonDir>/worktrees/`.
+       - Verify registered `branch == "refs/heads/" + t.Branch` (if `t.Branch != ""`).
+       - Verify clean disposable contents: `runtime.Clean(dir, t.SHA)` (both `git status --porcelain=v1 --untracked-files=all == ""` AND `HEAD == t.SHA` — never discard uncommitted/untracked files or unrecorded commits!).
+       - Remove WITHOUT `--force`: `runtime.Git(e.Repo, "worktree", "remove", dir)`.
      - Preserve ALL Git branches (`refs/heads/df*`), commits, and `refs/df-reviewed/*`.
    - If `removed > 0`, run `runtime.Git(e.Repo, "worktree", "prune")` and best-effort record `book.Signal{ID: "worktree_gc:" + e.Project, Kind: "worktree_gc", Ref: fmt.Sprintf("removed=%d", removed), At: x.At}`.
 2. In `v3/internal/engine/portfolio.go` (`Portfolio.Run`):
@@ -218,7 +223,7 @@ Today `dfc` cannot realize true multi-ticket parallelism on a single repository:
 1. Save rollback backup of `~/.local/bin/dfc` and `~/.config/df3/fleet-prod.yaml`.
 2. Build & atomically install new `dfc` + regenerated `fleet-prod.yaml` (`slots: 8`, `darkfactory.slots: 4`, `darkfactory.local_merge: true`).
 3. Restart `df3-*`, confirm `4/4 active`, exact `/proc/<MainPID>/exe` SHA-256 match, `/healthz` OK, `/api/state` HTTP 200.
-4. Observe automatic Worktree GC (`worktree_gc:darkfactory`) reclaiming proven clean terminal worktrees while preserving branches, `refs/df-reviewed/*`, and any non-terminal/dirty directories.
+4. Observe automatic Worktree GC (`worktree_gc:darkfactory`) reclaiming proven registered clean terminal worktrees while preserving branches, `refs/df-reviewed/*`, and any unregistered/non-terminal/dirty directories.
 5. Execute a real 2-branch diamond plan in live `dfc` (`dfc spec-review` passing in `<= 3` rounds -> `dfc enqueue`), evidencing ALL of the following from live `book.db` + `git log`:
    - `>= 2` concurrent leases/tasks running simultaneously (`t1.Start < t2.End && t2.Start < t1.End`),
    - 1st task fast-forwards `main` (`M0 -> M1`),
