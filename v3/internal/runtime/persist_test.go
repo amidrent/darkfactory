@@ -1641,7 +1641,7 @@ func TestPiModelSpecAndDeepSeekLaunch(t *testing.T) {
 	}{
 		{piZen, "opencode-zen/deepseek-v4.1-flash-free"},
 		{piFlash, "opencode-go/deepseek-v4.1-flash"},
-		{piPro, "opencode-go/deepseek-v4-pro"},
+		{piPro, "deepseek/deepseek-v4-pro"},
 		{piAstra, "openai/gpt-6.3-astra"},
 		{codexAstra, "openai/gpt-6.3-astra"},
 		{piNeon, "google/gemini-4-neon"},

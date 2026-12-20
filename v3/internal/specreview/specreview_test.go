@@ -2579,26 +2579,30 @@ func TestReadVerdictOutFileAndHostileOutFileNoHang(t *testing.T) {
 
 func TestBuildSandboxArgvOpenCodeGo(t *testing.T) {
 	stage := t.TempDir()
-	spec := SandboxSpec{
+	base := SandboxSpec{
 		Repo: t.TempDir(), TmpHome: filepath.Join(stage, "home"), TmpOutDir: filepath.Join(stage, "out"),
 		StagedTranscript: filepath.Join(stage, "transcript.jsonl"), StagedPrompt: filepath.Join(stage, "prompt.txt"),
 		PromptText: "review spec", SkipBinLookup: true,
 	}
-	for _, model := range []string{"deepseek-v4.1-flash", "deepseek-v4-pro"} {
-		spec.Seat = runtime.Seat{Provider: "pi", Family: "deepseek", Model: model}
+	for _, tc := range []struct{ model, wantModel string }{
+		{"deepseek-v4.1-flash", "opencode-go/deepseek-v4.1-flash"},
+		{"deepseek-v4-pro", "deepseek/deepseek-v4-pro"},
+	} {
+		spec := base
+		spec.Seat = runtime.Seat{Provider: "pi", Family: "deepseek", Model: tc.model}
 		argv, err := BuildSandboxArgv(spec)
-		want := []string{"pi-runner", "--model", "opencode-go/" + model, "--thinking", "high",
+		want := []string{"pi-runner", "--model", tc.wantModel, "--thinking", "high",
 			"--cwd", spec.Repo, "--sandbox", "bwrap-ro", "--interactive",
 			"--ro-bind-extra", spec.StagedTranscript, "--ro-bind-extra", spec.StagedPrompt,
 			"--rw-bind-out", spec.TmpOutDir, "--tools", "read,grep,find,ls,bash", "--", spec.PromptText}
 		if err != nil || !slices.Equal(argv, want) {
-			t.Fatalf("%s Stage 3: got %v, %v; want %v", model, argv, err, want)
+			t.Fatalf("%s Stage 3: got %v, %v; want %v", tc.model, argv, err, want)
 		}
+		spec.SkipBinLookup = false
+		spec.PiRunnerBin = filepath.Join(stage, "missing")
+		_, err = BuildSandboxArgv(spec)
+		assertFaultCode(t, err, "SANDBOX_UNAVAILABLE")
 	}
-	spec.SkipBinLookup = false
-	spec.PiRunnerBin = filepath.Join(stage, "missing")
-	_, err := BuildSandboxArgv(spec)
-	assertFaultCode(t, err, "SANDBOX_UNAVAILABLE")
 }
 
 func TestBuildSandboxArgvAgyOpusAndPiZen(t *testing.T) {

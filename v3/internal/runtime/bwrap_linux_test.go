@@ -255,17 +255,18 @@ func TestPiRunnerSessionDryRun(t *testing.T) {
 	wrapper := piRunnerWrapperPath(t)
 	home, cwd := t.TempDir(), t.TempDir()
 	for _, tc := range []struct {
-		model     string
+		seat      Seat
+		wantModel string
 		noSession bool
 	}{
-		{"opencode-go/deepseek-v4.1-flash", false},
-		{"opencode-go/deepseek-v4-pro", false},
-		{"opencode-zen/deepseek-v4.1-flash-free", true},
-		{"openai/gpt-6.3-astra", true},
+		{Seat{"pi", "deepseek", "deepseek-v4.1-flash"}, "opencode-go/deepseek-v4.1-flash", false},
+		{Seat{"pi", "deepseek", "deepseek-v4-pro"}, "deepseek/deepseek-v4-pro", true},
+		{Seat{"pi", "deepseek", "deepseek-v4.1-flash-free"}, "opencode-zen/deepseek-v4.1-flash-free", true},
+		{Seat{"pi", "openai", "gpt-6.3-astra"}, "openai/gpt-6.3-astra", true},
 	} {
 		for _, mode := range []string{"direct", "bwrap-ro"} {
-			t.Run(tc.model+"/"+mode, func(t *testing.T) {
-				args := []string{"--dry-run", "--cwd", cwd, "--model", tc.model}
+			t.Run(tc.seat.Model+"/"+mode, func(t *testing.T) {
+				args := []string{"--dry-run", "--cwd", cwd, "--model", PiModelSpec(tc.seat)}
 				if mode != "direct" {
 					args = append(args, "--sandbox", mode)
 				}
@@ -273,9 +274,9 @@ func TestPiRunnerSessionDryRun(t *testing.T) {
 				cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "PI_BIN=/bin/false"}
 				out, err := cmd.CombinedOutput()
 				argv := strings.Fields(string(out))
-				if err != nil || !slices.Contains(argv, tc.model) || slices.Contains(argv, "--persistent") ||
-					slices.Contains(argv, "--no-session") != tc.noSession {
-					t.Fatalf("unexpected Pi session flags: %v\n%s", err, out)
+				if err != nil || !hasArgSeq(argv, "--model", tc.wantModel) ||
+					slices.Contains(argv, "--persistent") || slices.Contains(argv, "--no-session") != tc.noSession {
+					t.Fatalf("expected model %q, no-session=%t: %v\n%s", tc.wantModel, tc.noSession, err, out)
 				}
 			})
 		}

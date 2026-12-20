@@ -133,7 +133,7 @@ func PiModelSpec(s Seat) string {
 		switch s.Model {
 		case "deepseek-v4.1-flash-free":
 			return "opencode-zen/" + s.Model
-		case "deepseek-v4.1-flash", "deepseek-v4-pro":
+		case "deepseek-v4.1-flash":
 			return "opencode-go/" + s.Model
 		}
 	}
