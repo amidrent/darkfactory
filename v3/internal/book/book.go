@@ -165,6 +165,7 @@ type Book struct {
 	mu        sync.Mutex
 	live      State
 	head      string
+	events    *eventsIndex
 	schema    int
 	fileID    fileIdentity
 	tracked   bool

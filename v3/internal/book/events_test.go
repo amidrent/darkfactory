@@ -634,6 +634,258 @@ func TestEventsSince64KiBEventBoundaryPagination(t *testing.T) {
 	}
 }
 
+func TestEventsSinceIndexIncrementalParity(t *testing.T) {
+	b, path := openTestEventsBook(t)
+	if err := b.Change(1000, "seed", func(x *Tx) error {
+		x.Put(Task{ID: "T1", Status: "done", FastTrack: true})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if head, cur, err := b.InspectCursor(1, 1); err != nil || head != 1 || cur != (notify.Cursor{Seq: 1, Idx: 1}) {
+		t.Fatalf("cold inspection: %d %v %v", head, cur, err)
+	}
+	warm := b.events
+	if warm == nil || warm.s.Seq != 1 || len(warm.events) != 2 {
+		t.Fatal("InspectCursor did not populate the projection")
+	}
+
+	// Another connection appends a silent transaction, an unchanged task
+	// (neither fast-track nor done should re-emit), and two new transitions.
+	writer, err := OpenExisting(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if err := writer.Change(2000, "heartbeat", func(x *Tx) error {
+		x.Put(Signal{ID: "hb", At: x.At})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Change(3000, "tasks", func(x *Tx) error {
+		x.Put(x.Tasks["T1"])
+		x.Put(Task{ID: "T2", Status: "done"})
+		x.Put(Task{ID: "T3", Status: "failed"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(seq int64, idx, limit int) notify.Response {
+		t.Helper()
+		got, err := b.EventsSince(seq, idx, limit)
+		want, wantErr := EventsSinceFile(context.Background(), path, seq, idx, limit)
+		if !errors.Is(err, wantErr) || !reflect.DeepEqual(got, want) {
+			t.Fatalf("after %d:%d limit %d: cached %+v %v; file %+v %v", seq, idx, limit, got, err, want, wantErr)
+		}
+		return got
+	}
+	boot := check(0, 0, 50)
+	page := check(1, 0, 1)
+	if len(boot.RecentEvents) != 4 || len(page.Events) != 1 || !page.HasMore {
+		t.Fatalf("unexpected projection: %+v %+v", boot, page)
+	}
+	boot.RecentEvents[0] = notify.Event{}
+	page.Events[0] = notify.Event{}
+	for _, c := range []notify.Cursor{{}, {Seq: 1}, {Seq: 1, Idx: 1}, {Seq: 2}, {Seq: 3}, {Seq: 3, Idx: 1},
+		{Seq: 1, Idx: 2}, {Seq: 2, Idx: 1}, {Seq: 4}, {Seq: -1}, {Idx: 1}} {
+		for _, limit := range []int{0, 1, notify.MaxLimit + 1} {
+			check(c.Seq, c.Idx, limit)
+		}
+	}
+	if head, cur, err := b.InspectCursor(2, 1); !errors.Is(err, notify.ErrInvalidCursor) || head != 3 || cur != (notify.Cursor{Seq: 3, Idx: 1}) {
+		t.Fatalf("out-of-range inspection: %d %v %v", head, cur, err)
+	}
+	if b.events != warm || warm.s.Seq != 3 || warm.last != 3000 || len(warm.events) != 4 || !reflect.DeepEqual(warm.counts, map[int64]int{1: 2, 3: 2}) {
+		t.Fatal("expected a single shared index extended only by the new rows")
+	}
+}
+
+func appendDoneEvent(b *Book, n int) error {
+	return b.Change(int64(n*1000), "done", func(x *Tx) error {
+		x.Put(Task{ID: fmt.Sprintf("T%d", n), Status: "done"})
+		return nil
+	})
+}
+
+func TestEventsSinceIndexRejectsCorruptTail(t *testing.T) {
+	for _, tc := range []struct{ name, payload string }{
+		{"digest", `{}`}, {"decode", `{`}, {"apply", `{"Decisions":{"D1":{"ID":"D2"}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, _ := openTestEventsBook(t)
+			if err := appendDoneEvent(b, 1); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := b.EventsSince(0, 0, 1); err != nil {
+				t.Fatal(err)
+			}
+			// A valid new event fills the page before the corrupt row.
+			if err := appendDoneEvent(b, 2); err != nil {
+				t.Fatal(err)
+			}
+			var prev string
+			if err := b.db.QueryRow(`SELECT sha256 FROM book_events WHERE seq=2`).Scan(&prev); err != nil {
+				t.Fatal(err)
+			}
+			m := Mark{At: 3000, Kind: "step", ID: "T3"}
+			p := []byte(tc.payload)
+			hash := digest(3, m, "book.Task", prev, p)
+			if tc.name == "digest" {
+				hash = "invalid"
+			}
+			if _, err := b.db.Exec(`INSERT INTO book_events VALUES(?,?,?,?,?,?,?,?)`, 3, m.At, "book.Task", m.ID, m.Kind, p, prev, hash); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := b.EventsSince(-1, 0, 0); !errors.Is(err, notify.ErrInvalidLimit) {
+				t.Fatalf("limit precedence: %v", err)
+			}
+			if _, err := b.EventsSince(0, 1, 1); !errors.Is(err, notify.ErrInvalidCursor) {
+				t.Fatalf("cursor syntax precedence: %v", err)
+			}
+			if _, _, err := b.InspectCursor(1, -1); !errors.Is(err, notify.ErrInvalidCursor) {
+				t.Fatalf("inspection syntax precedence: %v", err)
+			}
+			if _, err := b.EventsSince(1, 0, 1); !errors.Is(err, notify.ErrBookCorrupt) || b.events != nil {
+				t.Fatalf("corrupt tail: err=%v, retained cache=%v", err, b.events != nil)
+			}
+			if _, _, err := b.InspectCursor(99, 0); !errors.Is(err, notify.ErrBookCorrupt) || b.events != nil {
+				t.Fatalf("corruption must precede cursor bounds: %v", err)
+			}
+		})
+	}
+}
+
+func TestInspectCursorIndexRechecksHistory(t *testing.T) {
+	for _, tc := range []struct{ name, before, after string }{
+		{"restored_trigger", "", `DROP TRIGGER immutable; UPDATE book_events SET payload_json='{}' WHERE seq=1`},
+		{"already_unprotected", `DROP TRIGGER immutable`, `UPDATE book_events SET ts=ts+1 WHERE seq=1`},
+		{"gap", "", `DROP TRIGGER permanent; DELETE FROM book_events WHERE seq=2`},
+		{"head_hash", "", `DROP TRIGGER immutable; UPDATE book_events SET sha256='changed' WHERE seq=3`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, path := openTestEventsBook(t)
+			for i := 1; i <= 3; i++ {
+				if err := appendDoneEvent(b, i); err != nil {
+					t.Fatal(err)
+				}
+			}
+			other, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer other.Close()
+			if tc.before != "" {
+				if _, err := other.Exec(tc.before); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := b.EventsSince(0, 0, 1); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := other.Exec(tc.after); err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "restored_trigger" {
+				if err := ensureBookObjects(other); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, _, err := b.InspectCursor(3, 0); !errors.Is(err, notify.ErrBookCorrupt) || b.events != nil {
+				t.Fatalf("tampered history: err=%v, retained cache=%v", err, b.events != nil)
+			}
+			if _, err := b.EventsSince(3, 0, 1); !errors.Is(err, notify.ErrBookCorrupt) {
+				t.Fatalf("retry after tamper: %v", err)
+			}
+		})
+	}
+}
+
+func TestEventsSinceIndexTruncatedHead(t *testing.T) {
+	b, path := openTestEventsBook(t)
+	for i := 1; i <= 3; i++ {
+		if err := appendDoneEvent(b, i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := b.InspectCursor(3, 0); err != nil {
+		t.Fatal(err)
+	}
+	// A shortened but otherwise valid prefix must not expose stale events.
+	if _, err := b.db.Exec(`DROP TRIGGER permanent; DELETE FROM book_events WHERE seq >= 2`); err != nil {
+		t.Fatal(err)
+	}
+	got, err := b.EventsSince(0, 0, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := EventsSinceFile(context.Background(), path, 0, 0, 50)
+	if err != nil || got.HeadSeq != 1 || !reflect.DeepEqual(got, want) {
+		t.Fatalf("after truncation: cached %+v; file %+v %v", got, want, err)
+	}
+}
+
+func TestEventsSinceIndexConcurrent(t *testing.T) {
+	b, _ := openTestEventsBook(t)
+	if err := appendDoneEvent(b, 1); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			for range 12 {
+				resp, err := b.EventsSince(1, 0, 50)
+				if err != nil || int64(len(resp.Events)) != resp.HeadSeq-1 {
+					t.Errorf("inconsistent page: %+v %v", resp, err)
+					return
+				}
+				head, cur, err := b.InspectCursor(resp.HeadSeq, 0)
+				if err != nil || head < resp.HeadSeq || cur != (notify.Cursor{Seq: head}) {
+					t.Errorf("inconsistent inspection: %d %v %v", head, cur, err)
+					return
+				}
+				clear(resp.Events)
+			}
+		})
+	}
+	for i := 2; i <= 12; i++ {
+		if err := appendDoneEvent(b, i); err != nil {
+			t.Error(err)
+			break
+		}
+	}
+	wg.Wait()
+}
+
+// Run with DF_BOOK_EVENTS_BENCH_DB set and -benchtime=1x to time the second
+// poll on a real Book. Use a query-only connection, not the read-write Open.
+func BenchmarkEventsSinceLive(b *testing.B) {
+	path := os.Getenv("DF_BOOK_EVENTS_BENCH_DB")
+	if path == "" {
+		b.Skip("set DF_BOOK_EVENTS_BENCH_DB to an existing Book")
+	}
+	uri := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)"}
+	db, err := sql.Open("sqlite", uri.String())
+	if err != nil {
+		b.Fatal(err)
+	}
+	db.SetMaxOpenConns(1)
+	live := &Book{db: db}
+	defer live.Close()
+	start := time.Now()
+	resp, err := live.EventsSince(0, 0, notify.DefaultLimit)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Logf("cold=%v head=%d projected=%d", time.Since(start), resp.HeadSeq, len(live.events.events))
+	for b.Loop() {
+		if _, err := live.EventsSince(0, 0, notify.DefaultLimit); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func TestOpenExisting(t *testing.T) {
 	assertDirEntries := func(t *testing.T, dir string, want ...string) {
 		t.Helper()
