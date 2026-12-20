@@ -1,0 +1,35 @@
+{
+  "plan_id": "wave2-b-live-proof-v1",
+  "project": "darkfactory",
+  "profile": "feature",
+  "outcome": "Align docs/lead-intake.md with narrowed D-88/D-137 and prepend current v3 Go live baseline (Wave A, Wave B, D-148 moratorium) to docs/STATUS.md in two parallel disjoint tickets, proving live Wave B concurrency, mechanical auto-rebase, and local_merge in dfc (D-118).",
+  "spec_path": "docs/specs/wave2-b-live-proof-spec.md",
+  "tickets": [
+    {
+      "id_ref": "W2B-LP-01",
+      "title": "W2B-LP-01: Align docs/lead-intake.md Stage 3 & Stage 5 rows with narrowed D-88/D-137",
+      "dod": "Per docs/specs/wave2-b-live-proof-spec.md (W2B-LP-01): (1) Update Stage 3 and Stage 5 descriptions in docs/lead-intake.md so they accurately state the narrowed D-88/D-137 rule (openai excluded ONLY for live offensive red-team, prompt-injection fuzzing, or CVE-exploit harnesses; ordinary defensive code, sandboxes, auth, webhooks, and code review are allowed on OpenAI), matching AGENTS.md and docs/TEAM_LEAD_ROLE_CONTRACT.md; (2) Preserve all other sections, links, and Stage 2 Diamond Plan untouched; (3) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/book/... and dfc hygiene-check pass with 0 hits.",
+      "allowed_paths": [
+        "docs/lead-intake.md"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "bluefield",
+      "preferred_model": "codex/gpt-6.3-astra",
+      "review_mode": "dual"
+    },
+    {
+      "id_ref": "W2B-LP-02",
+      "title": "W2B-LP-02: Prepend live v3 Go baseline (Wave A, Wave B, D-148 moratorium) to docs/STATUS.md",
+      "dod": "Per docs/specs/wave2-b-live-proof-spec.md (W2B-LP-02): (1) Prepend a concise live v3 Go (dfc + book.db + Herdr) status section at the top of docs/STATUS.md recording Wave A-1 (024cb377), Wave A-2 (69c4c9c1, with OpenCode Go daemon routing honestly marked AWAITING_LIVE_OPENCODE_USAGE_FEED until cloud-hub pushes opencode-usage.json), Glass-Box docs/ARCHITECTURE.md (7d6ad7cc), Wave B (ec083386: Merge Queue, mechanical auto-rebase, Worktree GC, slots 4/8), and the D-148 moratorium on dfc self-development in favor of onboarding >=2 external projects; (2) Preserve the existing Wave 2 backlog (D-146) and historical v1.2.0 baseline below without breaking links; (3) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/book/... and dfc hygiene-check pass with 0 hits.",
+      "allowed_paths": [
+        "docs/STATUS.md"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "bluefield",
+      "preferred_model": "codex/gpt-6.3-astra",
+      "review_mode": "dual"
+    }
+  ]
+}
