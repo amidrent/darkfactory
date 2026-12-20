@@ -344,6 +344,7 @@ for idx, p in enumerate(projects, start=1):
     codex_backend = str(p.get("codex_backend", default_cb)).strip()
     pslots = int(p.get("slots", 1))
     publish = require_bool(p, "publish", False, f"project {pid or idx}")
+    local_merge = require_bool(p, "local_merge", False, f"project {pid or idx}")
     require_bool(p, "agy_fallback", default_agy_fallback, f"project {pid or idx}")
     require_bool(p, "create_space_if_missing", False, f"project {pid or idx}")
     require_bool(p, "publish_locked", False, f"project {pid or idx}")
@@ -383,6 +384,8 @@ for idx, p in enumerate(projects, start=1):
         sys.exit(f"FATAL: project {pid} slots must be >= 1")
     if pid in PRIVATE_LOCKED and publish:
         sys.exit(f"FATAL: strictly private project {pid} must have publish=false")
+    if pid in PRIVATE_LOCKED and local_merge:
+        sys.exit(f"FATAL: strictly private project {pid} must have local_merge=false")
 
     seen_ids.add(pid)
     seen_names.add(name)
@@ -863,6 +866,7 @@ if output_path and not validate_only:
         p_ext_sandbox = require_bool(p, "external_sandbox", False, f"project {pid}")
         p_agy_fallback = require_bool(p, "agy_fallback", default_agy_fallback, f"project {pid}")
         p_publish = require_bool(p, "publish", False, f"project {pid}")
+        p_local_merge = require_bool(p, "local_merge", False, f"project {pid}")
         p_profile = p.get("default_profile", "feature")
         p_stage3_cutover_at = require_int(p, "stage3_cutover_at", stage3_cutover_at, f"project {pid}")
         p_codex_backend = p.get(
@@ -918,6 +922,7 @@ if output_path and not validate_only:
         lines.extend([
             "    defaults: false",
             f"    publish: {'true' if p_publish else 'false'}",
+            f"    local_merge: {'true' if p_local_merge else 'false'}",
             "    capmicro: 0",
         ])
 

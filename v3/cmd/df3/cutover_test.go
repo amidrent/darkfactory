@@ -381,6 +381,7 @@ func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 			Space          string `json:"space"`
 			ScopeMode      string `json:"scope_mode"`
 			Publish        bool   `json:"publish"`
+			PublishLocked  bool   `json:"publish_locked"`
 			DefaultProfile string `json:"default_profile"`
 			AgyMode        string `json:"agy_mode"`
 		} `json:"projects"`
@@ -388,7 +389,7 @@ func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 	if err := json.Unmarshal(rawJSON, &doc); err != nil {
 		t.Fatal(err)
 	}
-	if len(doc.Projects) != 10 || doc.Slots < 1 || doc.SlotMiB < 256 || doc.Stage3CutoverAt <= 0 {
+	if len(doc.Projects) != 10 || doc.Slots != 8 || doc.SlotMiB < 256 || doc.Stage3CutoverAt <= 0 {
 		t.Fatalf("unexpected fleet summary: projects=%d slots=%d mib=%d stage3_cutover_at=%d", len(doc.Projects), doc.Slots, doc.SlotMiB, doc.Stage3CutoverAt)
 	}
 	if len(doc.Seats) != 7 {
@@ -456,8 +457,8 @@ func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 		if !runtime.ValidAgyMode(p.AgyMode) {
 			t.Fatalf("project %s has invalid agy_mode %q", p.Project, p.AgyMode)
 		}
-		if p.Project == "personal-intel" && p.Publish {
-			t.Fatal("personal-intel must never have publish=true")
+		if p.Project == "personal-intel" && (p.Publish || !p.PublishLocked) {
+			t.Fatal("personal-intel must keep publish=false and publish_locked=true")
 		}
 		if p.Project == "agent-catalog" {
 			hasAgentCatalog = true
@@ -487,11 +488,20 @@ func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 	if err := readPolicy(outYAML, &m); err != nil {
 		t.Fatalf("generated fleet YAML failed df3 strict readPolicy: %v", err)
 	}
-	if len(m.Projects) != 10 || m.Slots != 6 || m.SlotMiB != 1536 {
+	wantSlots := map[string]int{
+		"darkfactory": 4, "optimization": 4, "armwrestling-world-model": 4,
+		"hilbert-agent": 4, "autoresearcher": 4, "agent-catalog": 4,
+		"lh-interview-coach": 2, "music-restoration": 2, "bsu-cabinet-skill": 2,
+		"personal-intel": 1,
+	}
+	if len(m.Projects) != len(wantSlots) || m.Slots != 8 || m.SlotMiB != 1536 {
 		t.Fatalf("unexpected decoded manifest: projects=%d slots=%d mib=%d", len(m.Projects), m.Slots, m.SlotMiB)
 	}
 	for _, c := range m.Projects {
 		pol := c.policy()
+		if c.Slots != wantSlots[pol.Project] || pol.LocalMerge != (pol.Project == "darkfactory") || pol.Publish {
+			t.Fatalf("unexpected project %s slots=%d local_merge=%t publish=%t", pol.Project, c.Slots, pol.LocalMerge, pol.Publish)
+		}
 		if pol.DefaultProfile != wantDefaults[pol.Project] {
 			t.Fatalf("project %s lost default_profile: got %q want %q", pol.Project, pol.DefaultProfile, wantDefaults[pol.Project])
 		}
@@ -634,6 +644,45 @@ func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 	}
 	if err := portfolio(t.Context(), b, dupPath, regPath); err == nil {
 		t.Fatal("duplicate/mismatched space in portfolio YAML must fail closed")
+	}
+}
+
+func TestCutoverFleetLocalMerge(t *testing.T) {
+	t.Parallel()
+	cfg := readCutoverFleet(t, cutoverPath(t, "fleet-prod.json"))
+	projects := map[string]map[string]any{}
+	for _, raw := range cfg["projects"].([]any) {
+		p := raw.(map[string]any)
+		projects[p["project"].(string)] = p
+		delete(p, "local_merge")
+	}
+	home := t.TempDir()
+	input, output := filepath.Join(home, "fleet.json"), filepath.Join(home, "fleet.yaml")
+	writeCutoverJSON(t, input, cfg)
+	mustGenerateFleet(t, "--input", input, "--home", home, "--output", output)
+	if got := strings.Count(readCutoverFile(t, output), "    local_merge: false\n"); got != len(projects) {
+		t.Fatalf("missing local_merge must render explicit false for every project: got %d, want %d", got, len(projects))
+	}
+
+	for _, tc := range []struct {
+		name, project string
+		value         any
+		wantErr       string
+	}{
+		{"string", "darkfactory", "false", "field 'local_merge' must be JSON boolean"},
+		{"number", "darkfactory", 1, "field 'local_merge' must be JSON boolean"},
+		{"null", "darkfactory", nil, "field 'local_merge' must be JSON boolean"},
+		{"private", "personal-intel", true, "strictly private project personal-intel must have local_merge=false"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := projects[tc.project]
+			p["local_merge"] = tc.value
+			defer delete(p, "local_merge")
+			writeCutoverJSON(t, input, cfg)
+			if out, err := runFleetGenerator(t, "--input", input, "--validate-only"); err == nil || !strings.Contains(out, tc.wantErr) {
+				t.Fatalf("expected rejection %q, got %v: %s", tc.wantErr, err, out)
+			}
+		})
 	}
 }
 
