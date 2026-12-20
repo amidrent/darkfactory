@@ -1,35 +1,34 @@
 # D-153 Specification: Parallel 2-Family Stage 3 Spec-Review Panel & Built-In 1-Shot Engine Simplify Stage
 
-**Status:** Stage 2 Draft (Owner Decision `D-153`, closing `D-140`)
+**Status:** Stage 2 Revised (R2 — addresses all R1 findings from Astra + DeepSeek Flash; Owner Decision `D-153`, closing `D-140`)
 **Target Repository:** `darkfactory` (`v3/`)
 **Base Commit:** `ca36c94c`
 
 ---
 
-## 1. Objectives & Scope
+## 1. Objectives, Scope & Precedence over Generic Catalog Skill
 
 Owner decision `D-153` mandates two tightly scoped upgrades in the `dfc` controller (`v3/internal/{book,specreview,runtime,release,engine}/` and `v3/cmd/df3/`):
 
 1. **Parallel 2-Family Stage 3 Panel (`dfc spec-review`):**
    - Run **2 independent reviewer families concurrently** by default (`seatA.Family != seatB.Family`, neither in `AuthorFamilies`, respecting `D-137` `security_audit` OpenAI exclusion) in isolated read-only `bwrap-ro` sandboxes.
+   - Normalize `deepseek` in `specreview/session.go` (`NormalizeFamily`, transcript attribution, Git trailers, `--author-family`) so DeepSeek-authored specs cannot be reviewed by DeepSeek.
    - Allow `--panel 1` **only** for `profile == "quick"`; default is `--panel 2` for all profiles (`feature`, `hardened`, `research`, and default `quick`).
    - Support explicit **graceful degradation** when live quota leaves only 1 eligible non-author family (`PanelDegraded: true`, `PanelSize: 1`), while preserving 100% backward-compatible replay of all historical single-reviewer `SpecReview` events in live `book.db`.
-   - Aggregate panel outputs into one round `book.SpecReview` with per-reviewer provenance (`Members`, `SpecFinding.FoundBy`, `SpecFinding.RunIDs`), never dropping unique P0/P1 findings from the second reviewer, and passing only when both reviewers report zero open P0/P1 findings.
+   - Aggregate panel outputs into one round `book.SpecReview` with strict per-reviewer provenance (`Members`, `SpecFinding.FoundBy`, `SpecFinding.RunIDs`), collision-free new finding IDs, collision-free immutable report paths, and `pass` only when both reviewers report zero open P0/P1 findings.
 
 2. **Built-In 1-Shot `Simplify` Stage (`v3/internal/engine/`, closing `D-140`):**
-   - Enabled by default for all `feature` and `hardened` tickets enqueued via `dfc enqueue`; disabled by default on `quick` (opt-in via `dfc enqueue --simplify` or `"simplify": true` in `plan.json`).
-   - Implements the exact 2-step behavior-preserving contract from `agent-catalog/library/ops/review/SKILL.md`:
-     - Runs **after** Stage 5 L1 + dual blind `5A + 5B APPROVE` on the already-proven clean `approvedSHA`, and **before** `integrateAccepted`.
-     - Durable one-shot lock persisted in `book.db` (`Task.Simplification`: `pending | done | skipped`, `Task.SimplificationAttempted: bool`) written **before** Step 1 begins so restarts/resumes can never loop.
-     - **Step 1 (RO Finder):** read-only `bwrap-ro` pass (`Role: "simplify_finder"`, preferring `pi/deepseek-v4.1-flash`, fallback `agy/gemini-helium` / `pi/gemini-helium` / `codex/gpt-6.3-astra`) across the 5 axes (`Reuse`, `Simplification`, `Efficiency`, `Altitude`, `Prompts/Docs`) on `base..approvedSHA`. Zero findings -> `Simplification = "skipped"`, merge original `approvedSHA`.
-     - **Step 2 (Scoped Apply + Full L1 + Hygiene + Fresh RO Hunk Check + Fail-Closed Rollback):** writable `bwrap-rw` edits (`Role: "simplify_apply"`) strictly inside the pinned closing snapshot files (`changedFiles(base..approvedSHA) ∩ effectiveScope`), followed by full `L1`, `runtime.Inspect` hygiene (and hardened sensitive-diff gate), and 1 fresh independent read-only hunk check (`Role: "simplify_check"`, `Family != applyRun.Family`) verifying identical behavior.
-     - **Fail-closed rollback:** Any Step 2 failure (apply error, scope/snapshot violation, hygiene failure, L1 failure, missing/failing RO hunk check) automatically hard-resets the worktree back to `approvedSHA`, persists `Simplification = "skipped"` with reason (keeping `SimplificationAttempted = true`), and merges the already-proven `approvedSHA` — `Simplify` NEVER breaks or blocks a green ticket.
+   - Implements the bounded 2-step behavior-preserving `Simplify` model from `agent-catalog/library/ops/review/SKILL.md` with three explicit **Owner-Approved `D-153` Engine Specializations**:
+     1. **Authorized workflow default:** `dfc enqueue` defaults `Simplify = true` for non-FastTrack `feature` and `hardened` tickets (opt-in `--simplify` or `"simplify": true` for `quick`, `research`, and `FastTrack`).
+     2. **Automatic fail-closed rollback:** Instead of leaving a failed post-apply L1/hunk-check as a manual halt, the engine automatically reverts the worktree (under active lease fencing) back to the already-proven `approvedSHA`, persists `Simplification = "skipped"` with `SimplifyReason` (keeping `SimplificationAttempted = true`), and merges `approvedSHA` so `Simplify` NEVER breaks or blocks a green ticket.
+     3. **Durable hunk evidence:** Every applied simplification records `SimplifyDiffSHA256` (SHA-256 of `git diff approvedSHA..applySHA`) and `SimplifyHunkSummary` (before/after file & hunk header summary) in the Book alongside the `simplify_finder`, `simplify_apply`, `SimplifyL1`, and `simplify_check` receipts.
+   - **Respects `D-144` on `hardened`:** `D-144` excludes `pi/deepseek-*` on `ProfileHardened` (and `cli.go` restricts `pi` on hardened without `ExternalSandbox`). Therefore `Simplify` uses `pi/deepseek-v4.1-flash` as primary on `feature`/`quick`/`research`, and respects `D-144` on `hardened` (preferring `agy/gemini-helium` -> `codex/gpt-6.3-astra` -> `agy/gemini-4-neon`, while honoring `D-137` `SecurityAudit` OpenAI exclusion).
 
 ---
 
 ## 2. Part 1 — Parallel 2-Family Stage 3 Spec-Review Panel
 
-### 2.1 Book Schema & Replay Compatibility (`v3/internal/book/`)
+### 2.1 Book Schema, Provenance Invariants & Replay Compatibility (`v3/internal/book/`)
 
 All new fields use `json:",omitempty"` so existing `book_events` rows in live `book.db` replay identically:
 
@@ -62,20 +61,29 @@ Added to `book.SpecReview`:
     Members       []SpecReviewMember `json:",omitempty"`
 ```
 
-**Cloning & Validation (`book.go`, `spec_review.go`):**
-- `cloneSpecReview` deep-clones `Members` and each `Findings[i].FoundBy` and `Findings[i].RunIDs`.
-- `validReviewChain`:
+**Cloning & Strict Validation (`book.go`, `spec_review.go`):**
+- `cloneSpecReview` deep-clones `Members` and every `Findings[i].FoundBy` and `Findings[i].RunIDs`.
+- `validReviewChain(s, sr, replay)`:
   - `PanelSize` must be in `[0, 2]`.
-  - If `PanelDegraded`, `PanelSize` must be `1`.
-  - If `len(Members) > 0`:
-    - When `PanelSize > 0`, `len(Members) == PanelSize`.
-    - Each member must have `Clean(RunID)`, `Clean(Provider)`, `Clean(Family)`, `Clean(Model)`, `validSpecReviewStatus(Status)`, `OpenFindings >= 0`, and if `Summary != ""`, `Clean(Summary)`.
-    - Member `Family` values must be pairwise distinct and disjoint from `sr.AuthorFamilies`.
-    - If `sr.Status == "pass"`, every member must have `Status == "pass"` and `OpenFindings == 0`.
-  - For every `f` in `sr.Findings`, every entry in `f.FoundBy` and `f.RunIDs` must satisfy `Clean(...)`.
-- Legacy records (`PanelSize == 0`, `Members == nil`, `FoundBy == nil`, `RunIDs == nil`) pass unchanged.
+  - If `PanelDegraded`, `PanelSize` MUST be `1`.
+  - **Legacy vs Panel distinction:**
+    - If `PanelSize == 0`: `PanelDegraded` must be `false` and `len(Members) == 0` (legacy pre-D-153 records replay unchanged).
+    - If `PanelSize > 0`: `len(Members)` MUST equal `PanelSize` (never nil/empty!).
+      - `Members[0]` MUST match legacy top-level `sr.RunID`, `sr.Provider`, `sr.Family`, `sr.Model`.
+      - Each member must have `Clean(RunID)`, `Clean(Provider)`, `Clean(Family)`, `Clean(Model)`, `validSpecReviewStatus(Status)`, `OpenFindings >= 0`, and if `Summary != ""`, `Clean(Summary)`.
+      - Member `RunID` values must be pairwise distinct and each MUST exist in `s.Runs` with `Role == "spec_review"`, `Status == "ok"`, matching `Provider`/`Family`/`Model`, matching `ManifestSHA256` (when set), and matching `strings.EqualFold(Verdict, member.Status)`.
+      - Member `Family` values must be pairwise distinct and disjoint from `sr.AuthorFamilies`.
+      - If `sr.Status == "pass"`, every member MUST have `Status == "pass"` and `OpenFindings == 0`.
+  - For every `f` in `sr.Findings`:
+    - Every entry in `f.FoundBy` and `f.RunIDs` must satisfy `Clean(...)`, with no duplicates.
+    - When `PanelSize > 0`: `len(f.RunIDs) >= 1`, `len(f.FoundBy) == len(f.RunIDs)`, and every `rid` in `f.RunIDs` must match a member `m` in `sr.Members` whose `m.Family + "/" + m.Model` matches the corresponding `f.FoundBy[i]`.
 
-### 2.2 Panel Size Policy & CLI (`v3/cmd/df3/spec_review.go`, `v3/internal/specreview/`)
+### 2.2 Author Provenance Normalization (`v3/internal/specreview/session.go`)
+
+- Extend `NormalizeFamily` to recognize `deepseek` family strings (`deepseek`, `deepseek-*`, `opencode-go/deepseek*`, `pi/deepseek*`).
+- Ensure `--author-family deepseek`, transcript model attribution, and Git trailer parsing all attribute `deepseek` into `AuthorFamilies` so `SelectPanelSeats` excludes `deepseek` whenever DeepSeek authored or co-authored the spec/plan.
+
+### 2.3 Panel Size Policy & CLI (`v3/cmd/df3/spec_review.go`, `v3/internal/specreview/`)
 
 - CLI flag: `--panel int` (default `0`, meaning auto-resolve to `2`).
 - `Request.PanelSize int`:
@@ -84,7 +92,7 @@ Added to `book.SpecReview`:
   - `1` -> allowed **only** when `pkt.Profile == book.ProfileQuick`; rejected fail-closed with fault `SPEC_REVIEW_PANEL_INVALID` for `feature`, `hardened`, `research`.
   - Any value `< 0` or `> 2` -> fault `SPEC_REVIEW_PANEL_INVALID`.
 
-### 2.3 Seat Selection & Graceful Degradation (`SelectPanelSeats`)
+### 2.4 Seat Selection & Graceful Degradation (`SelectPanelSeats`)
 
 `SelectPanelSeats(seats, roleProviders, quota, authorFamilies, securityAudit, requestedSize)`:
 1. Selects primary `seatA` via `SelectSeat(seats, roleProviders, quota, authorFamilies, securityAudit)`. If none available -> `QUOTA_EMPTY` (fail-closed).
@@ -93,54 +101,59 @@ Added to `book.SpecReview`:
    - Excludes `append(slices.Clone(authorFamilies), seatA.Family)`.
    - Selects `seatB` via `SelectSeat(...)` with those exclusions.
    - If `seatB` is found -> returns `[seatA, seatB], degraded=false` (`seatA.Family != seatB.Family`).
-   - If `seatB` fails with `QUOTA_EMPTY` -> returns `[seatA], degraded=true` (graceful degradation, `PanelSize = 1, PanelDegraded = true`).
-4. `SelectSeat` preference order updated for active fleet (`D-141/D-144/D-145`):
+   - If `seatB` fails with `QUOTA_EMPTY` -> returns `[seatA], degraded=true` (`PanelSize = 1, PanelDegraded = true`).
+4. `SelectSeat` preference order:
    - `openai/gpt-6.3-astra` (rank 0) -> `deepseek/deepseek-v4.1-flash` (rank 1) -> `google/gemini-helium` / other non-anthropic (rank 2) -> `anthropic` (rank 3).
-   - Preserves `roleProviders["spec_review"]` filtering and `roleProviders["arbiter"]` fallback, plus `D-137` OpenAI exclusion when `securityAudit == true`.
+   - Preserves `roleProviders["spec_review"]` filtering, `roleProviders["arbiter"]` fallback, and `D-137` OpenAI exclusion when `securityAudit == true`.
 
-### 2.4 Concurrent Execution & Fail-Closed Error Handling
+### 2.5 Concurrent Execution, Collision-Free Artifacts & Fail-Closed Error Handling
 
-- Each panel seat gets a unique `runID`: `sr-<case>-r<round>-s<idx>-<rand12>` and unique Herdr tab title, and runs concurrently via `sync.WaitGroup` under a shared cancelable context `panelCtx`.
-- Both executors mount the repo read-only (`bwrap-ro`) with isolated temp homes/output files and identical `Prompt` + `SessionRaw`.
-- If any seat returns an execution/parse error, `cancelPanel()` cancels the sibling and `Run` fails closed without committing a partial `SpecReview` (no silent downgrade from a crashed second reviewer).
-- After both complete, defense-in-depth re-reads `pkt` and rejects with `REPO_MUTATED` if `ManifestSHA256` changed.
+- Each panel seat gets a unique `runID`: `sr-<case>-r<round>-s<idx>-<rand12>` and unique Herdr tab title, running concurrently via `sync.WaitGroup` under a shared cancelable context `panelCtx`.
+- If any seat returns an execution/parse/validation error, `cancelPanel()` cancels the sibling and `Run` fails closed without committing a partial `SpecReview`.
+- After all seats complete, defense-in-depth re-reads `pkt` and rejects with `REPO_MUTATED` if `ManifestSHA256` changed.
+- **Collision-free immutable artifact publication (`specreview/manifest.go`):**
+  - Report file is written to an invocation-unique filename inside the round directory: `report-<primaryRunID>.json` (using `O_CREATE|O_EXCL` 0600, never overwriting an existing winner's `report.json`!).
+  - Reviewed immutable snapshots (`spec.md`, `plan.json`, `tickets.md`) are also written content-addressed or verified byte-identical before reuse (`O_CREATE|O_EXCL` or exact SHA-256 match on existing file) so a losing concurrent same-round controller can NEVER corrupt or invalidate the winning review's `ReportSHA256` or snapshot files on disk!
+  - `reportDoc` includes all seats (`panel_size`, `panel_degraded`, `members`, per-finding `found_by`/`run_ids`).
 
-### 2.5 Conservative Aggregation & Provenance (`AggregatePanelOutputs`)
+### 2.6 Collision-Safe Conservative Aggregation (`AggregatePanelOutputs`)
 
 1. Validate each seat's `ReviewOutput` independently with `ValidateFindings(state, project, caseID, plan.Prev, out, at)`.
-2. Merge findings deterministically by exact `f.ID` (preserving order: prior open findings first, then seat 1 findings, then unique seat 2 findings):
-   - Single-seat finding: preserved intact with `FoundBy: [seat.Family+"/"+seat.Model]`, `RunIDs: [runID]`.
-   - Shared `ID` reported by both seats:
-     - `FoundBy` and `RunIDs` contain both seats in deterministic seat order.
-     - Status merges conservatively (fail-closed):
-       - If either seat reports `open` or `still_open`: merged status is `still_open` if either is `still_open` (or `ID` was open in `plan.Prev`), else `open`.
-       - Else (both closed): `fixed` if either is `fixed`, else `dismissed`.
-     - `ResolutionMarker`: `"User decision needed"` wins if either seat marked it; otherwise first non-empty marker.
-     - `Category`: first non-empty category.
-     - `EvidenceRef`: combine distinct non-empty evidence refs tagged with `[<family>/<model>]`, truncated safely to `<= 4096` runes while preserving `book.Clean`. Note: for closed `User decision needed` findings where both seats cite a verified owner `DecisionID`, keep the leading `D<n>` token first so `extractDecisionRef` remains valid!
-3. Overall status:
+2. Build `priorOpenIDs` = set of finding IDs with `open` / `still_open` status in `plan.Prev`.
+3. Merge findings deterministically:
+   - **Prior open findings (`priorOpenIDs`):** matched by exact canonical `pf.ID` across seats so closed-loop tracking remains intact:
+     - `FoundBy` and `RunIDs` list all seats in deterministic seat order.
+     - Status merges conservatively (fail-closed): if ANY seat reports `open` or `still_open`, merged status is `still_open`; else `fixed` if any seat reports `fixed`, else `dismissed`.
+     - `ResolutionMarker`: `"User decision needed"` wins if either seat marked it; otherwise prior/first non-empty marker.
+     - `EvidenceRef`: when closing a `User decision needed` finding where both seats cite a verified `DecisionID`, keep the verified `D<n>` token first (so `extractDecisionRef` works in future rounds), followed by tagged notes `[<family>/<model>] ...`, truncated safely to `<= 4096` runes while preserving `book.Clean`.
+   - **New findings (`!priorOpenIDs[f.ID]`):**
+     - Independent reviewers do NOT share a namespace for new findings (both might invent `"F1"` for two unrelated defects!).
+     - If a new finding `ID` appears in only one seat -> keep its exact `ID` with `FoundBy: [seatLabel]`, `RunIDs: [runID]`.
+     - If BOTH seats independently invent the **same** new finding `ID` -> **do NOT collapse them!** Disambiguate deterministically into `<ID>-s1` (from seat 0, `FoundBy: [seat0]`, `RunIDs: [run0]`) and `<ID>-s2` (from seat 1, `FoundBy: [seat1]`, `RunIDs: [run1]`), ensuring `<ID>-s1`/`<ID>-s2` do not collide with any existing ID (append `-p<idx>` if needed). Both blockers, their categories, markers, and evidence are preserved verbatim for the next round!
+4. Overall status:
    - `"pass"` **iff** `openCount == 0` AND every member's `Status == "pass"`.
    - `"block"` if `openCount > 0` AND any member's `Status == "block"`.
    - `"revise"` otherwise.
-4. Summary: concise merged summary tagging each reviewer `[<family>/<model>: <status>] <summary>` (kept within `<= 4096` bytes and `book.Clean`).
 5. Atomic commit (`cfg.Book.Change`):
    - Re-validates round chain and each seat's findings at `x.At`.
-   - Persists one `book.Run` (`Role: "spec_review"`) per executed seat, plus one `book.SpecReview` (`RunID/Provider/Family/Model` populated from seat 0 for legacy consumers, plus `PanelSize`, `PanelDegraded`, `Members`).
-   - `Result` adds `SelectedSeats`, `PanelSize`, `PanelDegraded`, `Runs` while preserving `SelectedSeat` and `Run` (seat 0).
+   - Persists one `book.Run` (`Role: "spec_review"`) per executed seat, then one `book.SpecReview` (`RunID/Provider/Family/Model` from seat 0, plus `PanelSize`, `PanelDegraded`, `Members`).
+   - `Result` includes `SelectedSeats`, `PanelSize`, `PanelDegraded`, `Runs` (both in DryRun and live Run, with `SelectedSeat` = `SelectedSeats[0]` for backward compatibility).
 
 ---
 
 ## 3. Part 2 — Built-In 1-Shot `Simplify` Stage (`D-140` / `D-153`)
 
-### 3.1 Book Schema & Profile Defaults (`v3/internal/book/`, `v3/internal/engine/enqueue.go`, `v3/cmd/df3/enqueue.go`)
+### 3.1 Book Schema, Eligibility Matrix & Enqueue Idempotency
 
 Added to `book.Task` (all `json:",omitempty"`):
 ```go
-    Simplify                bool   `json:",omitempty"` // whether 1-shot Simplify is enabled for this task
+    Simplify                bool   `json:",omitempty"` // whether 1-shot Simplify is enabled
     Simplification          string `json:",omitempty"` // "" | "pending" | "done" | "skipped"
     SimplificationAttempted bool   `json:",omitempty"` // durable one-shot lock persisted before Step 1
     SimplifyReason          string `json:",omitempty"` // concise outcome/rollback reason
-    SimplifiedFromSHA       string `json:",omitempty"` // original L2-approved SHA before Simplify edits
+    SimplifiedFromSHA       string `json:",omitempty"` // persisted BEFORE Step 2 apply; original approved SHA
+    SimplifyDiffSHA256      string `json:",omitempty"` // SHA-256 of approvedSHA..applySHA hunk diff
+    SimplifyHunkSummary     string `json:",omitempty"` // durable before/after file & hunk header summary
     SimplifyFinderRunID     string `json:",omitempty"`
     SimplifyApplyRunID      string `json:",omitempty"`
     SimplifyCheckRunID      string `json:",omitempty"`
@@ -148,115 +161,149 @@ Added to `book.Task` (all `json:",omitempty"`):
 
 Added to `book.Proof` (all `json:",omitempty"`):
 ```go
-    SimplifiedFrom string `json:",omitempty"` // L2-approved SHA when Simplify produced a new commit
-    SimplifyFinder string `json:",omitempty"` // simplify_finder Run ID
-    SimplifyApply  string `json:",omitempty"` // simplify_apply Run ID
-    SimplifyL1     string `json:",omitempty"` // comma-separated L1 check Run IDs on simplified SHA
-    SimplifyCheck  string `json:",omitempty"` // fresh RO simplify_check Run ID
+    SimplifiedFrom     string `json:",omitempty"` // L2-approved SHA when Simplify produced a new commit
+    SimplifyFinder     string `json:",omitempty"` // simplify_finder Run ID
+    SimplifyApply      string `json:",omitempty"` // simplify_apply Run ID
+    SimplifyL1         string `json:",omitempty"` // comma-separated L1 check Run IDs on simplified SHA
+    SimplifyCheck      string `json:",omitempty"` // fresh RO simplify_check Run ID
+    SimplifyDiffSHA256 string `json:",omitempty"` // SHA-256 of approvedSHA..simplifiedTargetSHA diff
 ```
 
-Profile defaults & CLI:
-- `book.DefaultSimplify(profile string) bool`: returns `true` for `ProfileFeature` and `ProfileHardened`; `false` for `ProfileQuick` and `ProfileResearch`.
-- `dfc enqueue`: adds `--simplify` bool flag (opts in when profile is `quick`/`research`, harmless no-op when already default `true`).
-- `EnqueuePlan` & `EnqueueTicket`: add optional `Simplify *bool` (`json:"simplify,omitempty"`). Precedence: `ticket.Simplify` -> `plan.Simplify` -> `req.Simplify` (if true) -> `book.DefaultSimplify(profile)`.
-- Note: Legacy `Task{}` records without `Simplify: true` (including existing unit tests constructing `Task` directly) do not run `Simplify`, preserving 100% test and replay compatibility.
+**Eligibility Matrix by Review Row (`book.ResolveReviewPolicy`):**
+- `teamlead` role: NEVER simplified (`Simplify = false`).
+- `ReviewRowHardened` / `ReviewRowSingleOrFinal` / `ReviewRowIntermediateDual` (dual 5A+5B approved): default `Simplify = true` for `feature` and `hardened`; default `false` for `quick` and `research` (opt-in via `--simplify` or `"simplify": true`).
+- `ReviewRowIntermediateCodeOnly` (5B-only intermediate worker): default `Simplify = true` on `feature` (runs after 5B `APPROVE`); `false` on `quick` unless opted in.
+- `ReviewRowFastTrack`: default `Simplify = false` even on `feature` (opt-in only via `--simplify`); if opted in, Step 2 MUST re-enforce `runtime.CheckFastTrack(tree, scopeBase, applySHA, t.UrgentIncident)` so Simplify can never violate the 20-line / 1-file FastTrack boundary!
+- `ReviewRowPreCutover` (`L2Skipped == true` or legacy tasks constructed without `Simplify: true`): `Simplify` is skipped when `p.L2Skipped == true` or `!t.Simplify`.
 
-### 3.2 Runtime Roles, Eligibility & Prompting (`v3/internal/runtime/`)
+**Enqueue Idempotency (`v3/internal/engine/enqueue.go`, `v3/cmd/df3/enqueue.go`):**
+- `dfc enqueue` adds `--simplify` bool flag; `EnqueuePlan` and `EnqueueTicket` add optional `Simplify *bool`.
+- Precedence: `ticket.Simplify` -> `plan.Simplify` -> `req.Simplify` (if true) -> default (`!fastTrack && book.DefaultSimplify(profile)`).
+- Backward-compatible idempotency digest:
+  - Keep existing `EnqueueDigest(...)` identical when `req.Simplify == false` (so all existing historical receipts match without breaking!).
+  - When `req.Simplify == true`, bind `Simplify: true` into the canonical digest (via `EnqueueDigestWithOptions` or adding `omitempty` `"simplify": true` to `enqueueIdempotencyKey`) AND record `Simplify bool` in `enqueueReceipt` and `EnqueueTaskSummary`. Re-enqueueing the same `plan_id` with a different `--simplify` flag fails closed with `ENQUEUE_CONFLICT`!
 
-Three explicit runtime roles added to `Seat.Eligible`, `instructions`, `cli.go`, and `engine.go`:
-1. **`simplify_finder`** (`ReadOnly: true`, `bwrap-ro`):
-   - `Seat.Eligible("simplify_finder")`: same as `critic` (`s.Model != "gemini-4-hydrogen"`).
-   - Prompt embeds the exact 5-axis `review/SKILL.md` rubric (`Reuse`, `Simplification`, `Efficiency`, `Altitude`, `Prompts/Docs`), pinned closing snapshot file list, and `git diff base..SHA`.
-   - Verdict contract via `dfc verdict`:
-     - `APPROVE` = zero strictly behavior-preserving simplifications found.
-     - `REQUEST_CHANGES --finding '<numbered findings>'` = concrete strictly behavior-preserving simplifications inside closing snapshot.
-2. **`simplify_apply`** (`ReadOnly: false`, `bwrap-rw`):
-   - `Seat.Eligible("simplify_apply")`: same as `worker` (`s.Model != "gemini-4-hydrogen"`, non-anthropic except enrolled `agy/claude-opus-5.5`).
-   - Receives Step 1 findings in `Feedback` and strict closing snapshot file list in `Scope`.
-   - Applies only strictly behavior-preserving non-taste simplifications inside the closing snapshot, runs local tests, commits on branch, and runs `dfc submit --run <id> --sha "$(git rev-parse HEAD)"` (or submits unchanged `approvedSHA` if all items dropped by taste/scope filter).
-3. **`simplify_check`** (`ReadOnly: true`, `bwrap-ro`):
-   - `Seat.Eligible("simplify_check")`: same as `critic`.
-   - Fresh independent reviewer (`Family != applyRun.Family`) inspecting `git diff approvedSHA..candidateSHA` and new L1 checks.
-   - Verdict contract via `dfc verdict`: `APPROVE` iff behavior is strictly identical and no caller broke; otherwise `REQUEST_CHANGES --finding '...'`.
+### 3.2 Complete Runtime Plumbing & Capability Matrix (`v3/internal/runtime/`)
 
-### 3.3 Seat Routing & Execution Flow (`v3/internal/engine/simplify.go`)
+Update ALL runtime gates in `D153-01` (`policy.go`, `provider.go`, `cli.go`, `submit.go`, `run.go`, `sandbox.go`, `persist.go`):
+1. **`Job.CompareBaseSHA string` (`runtime/run.go`, `runtime/submit.go`, `runtime/core.go`):**
+   - For `simplify_check`, engine sets `Job.CompareBaseSHA = approvedSHA` (while keeping `Job.Main = a.main` intact).
+   - `dfc context` returns `CompareBaseSHA` and `launchEnv` exposes `DF_COMPARE_BASE_SHA` when non-empty, so interactive `simplify_check` inspects `git diff <CompareBaseSHA> <SHA>` (exact simplification hunks only!).
+2. **Role Classification & Isolation (`sandbox.go`, `persist.go`, `cli.go`, `run.go`, `policy.go`):**
+   - Helper `IsWritableRole(role string) bool`: `role == "worker" || role == "simplify_apply"`.
+   - Helper `IsReviewRole(role string) bool`: `role == "critic" || role == "spec_critic" || role == "arbiter" || role == "simplify_finder" || role == "simplify_check"`.
+   - `sandbox.go`:
+     - `j.ReadOnly` MUST equal `!IsWritableRole(j.Role)` (allows `simplify_apply` with `ReadOnly: false` and enforces `ReadOnly: true` for `simplify_finder` / `simplify_check`).
+     - `Patch` allowed for `IsWritableRole(j.Role)`.
+     - Context sanitization (`sanitizeContext` / stripping worker `Feedback`, `Pool`, etc.) applies to all `IsReviewRole(j.Role)` (except `simplify_finder` / `simplify_check` receive their role-specific read-only fields: `Scope` closing files, `CompareBaseSHA`).
+   - `run.go`: Batch role allowlist regex extended to `^(teamlead|worker|check|critic|spec_critic|arbiter|simplify_finder|simplify_apply|simplify_check)$`.
+   - `persist.go` & `cli.go`:
+     - `simplify_apply` uses the writable execution route (same `bwrap-rw` / pi-persistent path as `worker`, NEVER downgraded to read-only).
+     - `simplify_finder` and `simplify_check` use the read-only reviewer route (same `bwrap-ro` path as `critic` / `spec_critic`, supporting `dfc verdict` via receipt socket; on `hardened`, `D-144` routes away from `pi/deepseek-*` to `agy/gemini-helium` / `codex/gpt-6.3-astra` / `agy/gemini-4-neon`, never weakening isolation).
+     - If a selected seat's sandbox wrapper is unavailable for the profile, `Simplify` fails closed on that seat and falls back to the next eligible seat or skips `Simplify` cleanly without weakening isolation.
+3. **Receipt Validation (`runtime/submit.go`):**
+   - `dfc submit`: accepts `IsWritableRole(j.Role)` (`worker` and `simplify_apply`). For `simplify_apply`, **unchanged SHA (`sha == j.SHA`) IS explicitly allowed** (signifying "all candidate findings dropped after taste/scope filter; no edits applied")!
+   - `dfc verdict`: accepts `IsReviewRole(j.Role)`.
+     - For `simplify_finder`: `APPROVE` (no findings) or `REQUEST_CHANGES` with clean non-empty `--finding` (does NOT require a `P0 `/`P1 ` prefix; accepts numbered behavior-preserving simplification findings!).
+     - For `simplify_check`: `APPROVE` (behavior identical) or `REQUEST_CHANGES` with clean non-empty `--finding` (regression/behavior mismatch).
+4. **Prompt Contracts (`provider.go`, `cli.go`):**
+   - `simplify_finder`: 5 axes (`Reuse`, `Simplification`, `Efficiency`, `Altitude`, `Prompts/Docs`), inspect `git diff <ScopeBase> <SHA>` restricted to closing snapshot files, return `dfc verdict --verdict APPROVE` (if 0 findings) or `REQUEST_CHANGES --finding '<numbered findings>'`.
+   - `simplify_apply`: apply only strictly behavior-preserving non-taste simplifications from `Feedback` strictly within `Scope` (closing files), run tests, commit (or leave HEAD at `DF_BASE_SHA` if nothing worth changing), and call `dfc submit --run <id> --sha "$(git rev-parse HEAD)"`.
+   - `simplify_check`: inspect ONLY `git diff <CompareBaseSHA> <SHA>` + supplied L1 checks, verify strict behavioral equivalence and caller safety, call `dfc verdict --verdict APPROVE` or `REQUEST_CHANGES --finding '...'`.
 
-Executed inside `attempt.execute(s)` **after** `release.Green(s, p)` confirms `approvedSHA := p.SHA`, and **before** `a.integrateAccepted(s, p, effectiveScope)`:
+### 3.3 Engine Execution, Crash Recovery & Rollback Safety (`v3/internal/engine/simplify.go`, `engine.go`, `reconcile.go`, `quota.go`)
+
+Executed inside `attempt.execute(s)` **after** `release.Green(s, p)` confirms `approvedSHA := p.SHA` (and `!p.L2Skipped`), and **before** `a.integrateAccepted(freshState, p, effectiveScope)`:
 
 1. **Eligibility & Durable One-Shot Lock:**
-   - Guard: `if !a.t.Simplify || a.t.SimplificationAttempted || (a.t.Simplification != "" && a.t.Simplification != "pending") { return p, nil }`.
-   - Persist immediately to `book.db` **before Step 1**:
-     `a.t.Simplification = "pending"`, `a.t.SimplificationAttempted = true`.
-   - Compute `closingFiles` = repo-relative files modified in `a.main..approvedSHA` intersected with `effectiveScope`. If `len(closingFiles) == 0` -> mark `Simplification = "skipped"`, `SimplifyReason = "empty_closing_snapshot"`, return `p`.
+   - Guard: `if !a.t.Simplify || p.L2Skipped || a.t.SimplificationAttempted || (a.t.Simplification != "" && a.t.Simplification != "pending") { return s, p, nil }`.
+   - Persist immediately to `book.db` **before Step 1** (under lease):
+     `a.t.Simplification = "pending"`, `a.t.SimplificationAttempted = true`, `a.t.SimplifiedFromSHA = approvedSHA`.
+   - **Closing snapshot (`closingFiles`):**
+     - `scopeBase := cmp.Or(a.t.BaseAfterDeps, a.main)` (excludes inherited dependency commits from upstream `Deps`!).
+     - Run `git diff --name-only <scopeBase> <approvedSHA>` to get changed repo-relative file paths, and keep those matched by `effectiveScope` using the exact same directory-prefix / file-match semantics as `runtime.WithinScope` (handling trailing `/` directory entries!).
+     - If `len(closingFiles) == 0` -> persist `Simplification = "skipped"`, `SimplifyReason = "empty_closing_snapshot"`, `SimplifiedFromSHA = ""`, reload `s`, return `(s, p, nil)`.
 
 2. **Step 1 — RO Finder (`simplify_finder`):**
-   - Routing order: prefer `pi/deepseek-v4.1-flash`, then `agy/gemini-helium` / `pi/gemini-helium`, then `codex/gpt-6.3-astra`, then any eligible seat in `critic`/`spec_critic`/`worker` pools with quota `>= 5%` (respecting `D-137` `SecurityAudit` OpenAI exclusion).
-   - Run `a.callWithOpts` with `role: "simplify_finder"`, `diff: a.reviewDiff`, `readOnly: true`, `scopeOverride: closingFiles`.
-   - If quota empty / adapter error / non-ok status: persist `Simplification = "skipped"`, `SimplifyReason = "finder_error:..."`, return original `p` (never fails the green ticket!).
-   - If `finderRun.Verdict == "APPROVE"` (or `finderRun.Verdict == "REQUEST_CHANGES"` with empty findings): persist `Simplification = "skipped"`, `SimplifyReason = "no_findings"`, `SimplifyFinderRunID = finderRun.ID`, return original `p`.
+   - Routing (`routeSimplifySeat` in `engine/quota.go`):
+     - Applies `filterTaskSeats` (which automatically enforces `D-144` hardened exclusions and `D-137` `SecurityAudit` OpenAI exclusion!).
+     - Preference order: `pi/deepseek-v4.1-flash` -> `agy/gemini-helium` -> `pi/gemini-helium` -> `codex/gpt-6.3-astra` -> any other eligible seat across `critic`/`spec_critic`/`worker` pools with quota `>= 5%`.
+   - Run `simplify_finder` (`ReadOnly: true`, `scopeOverride: closingFiles`).
+   - On quota empty / error / non-ok status: persist `Simplification = "skipped"`, `SimplifyReason = "finder_unavailable:..."`, `SimplifiedFromSHA = ""`, reload `s`, return `(s, p, nil)`.
+   - On `Verdict == "APPROVE"` (or empty findings): persist `Simplification = "skipped"`, `SimplifyReason = "no_findings"`, `SimplifiedFromSHA = ""`, `SimplifyFinderRunID = finderRun.ID`, reload `s`, return `(s, p, nil)`.
 
-3. **Step 2 — Scoped Apply + Full L1 + Hygiene + RO Hunk Check:**
-   - Helper `rollback(reason string)` (fail-closed):
-     - Resets worktree cleanly to `approvedSHA` (`git checkout --force <branch>`, `git reset --hard <approvedSHA>`, `git clean -fd`), verifies `runtime.Clean(a.t.Worktree, approvedSHA)`.
-     - Persists `a.t.SHA = approvedSHA`, `a.t.Simplification = "skipped"`, `a.t.SimplifyReason = fault.Summary("rollback: "+reason, 300)`, `a.t.SimplifiedFromSHA = ""`, `a.t.SimplifyFinderRunID = finderRun.ID`.
-     - Returns original green `p` unchanged!
-   - **Pre-apply drift check:** confirm `runtime.Clean(a.t.Worktree, approvedSHA)`; otherwise `rollback("worktree_drift")`.
-   - **Apply (`simplify_apply`):**
-     - Route preferring `pi/deepseek-v4.1-flash`, then task's worker pool (respecting `SecurityAudit`).
-     - Run with `scopeOverride: closingFiles`, `feedbackOverride: finderFindings`.
-     - If error / `Verdict != "DONE"` -> `rollback("apply_failed")`.
-     - If `applyRun.SHA == approvedSHA` -> persist `Simplification = "skipped"`, `SimplifyReason = "no_edits_applied"`, `SimplifyFinderRunID = finderRun.ID`, `SimplifyApplyRunID = applyRun.ID`, return original `p`.
-     - Verify:
+3. **Pre-Apply Foreign Drift & Lease Fencing Check (P0 Safety):**
+   - BEFORE launching `simplify_apply`, verify active lease fence AND `runtime.Clean(a.t.Worktree, approvedSHA)`.
+   - If the worktree is dirty or HEAD drifted BEFORE `simplify_apply` even ran: **DO NOT run `git clean -fd` or `git reset --hard`** (do not destroy foreign/untracked files)! Persist `Simplification = "skipped"`, `SimplifyReason = "pre_apply_drift"`, `SimplifiedFromSHA = ""`, `SimplifyFinderRunID = finderRun.ID`, and return a non-integrating fence/tree error (or skip cleanly if clean-head check failed — fail closed without destroying foreign files and do not integrate a dirty worktree!).
+
+4. **Step 2 — Scoped Apply + Full L1 + Hygiene + RO Hunk Check + Fenced Rollback:**
+   - Helper `rollbackAfterApply(reason string) (book.State, book.Proof, error)` (only invoked AFTER `simplify_apply` was launched under active lease):
+     - Re-verify lease fence (`a.fence()`). If lease was lost -> DO NOT touch the worktree and DO NOT integrate; return lease error so Reconcile handles it safely!
+     - Reset worktree back to `approvedSHA` (`git checkout --force <branch>`, `git reset --hard <approvedSHA>`, `git clean -fd`).
+     - Verify `runtime.Clean(a.t.Worktree, approvedSHA)`! If restoration cannot be verified -> **fail closed** (return `SIMPLIFY_ROLLBACK_FAILED` error; prohibit integration!).
+     - Persist `a.t.SHA = approvedSHA`, `a.t.Simplification = "skipped"`, `a.t.SimplifyReason = fault.Summary("rollback: "+reason, 300)`, `a.t.SimplifiedFromSHA = ""`, `a.t.SimplifyDiffSHA256 = ""`, `a.t.SimplifyHunkSummary = ""`, `a.t.SimplifyFinderRunID = finderRun.ID`.
+     - Reload fresh `s, err = a.B.View(0)` and return `(s, origProof, nil)`!
+   - **Apply (`simplify_apply`, `ReadOnly: false`):**
+     - Route via `routeSimplifySeat("simplify_apply", ...)` preferring `pi/deepseek-v4.1-flash` (respecting `D-144` on `hardened` and `D-137` `SecurityAudit`), fallback to task's worker pool.
+     - Pass `scopeOverride: closingFiles`, `feedbackOverride: finderFindings`.
+     - On error / `Verdict != "DONE"` -> `rollbackAfterApply("apply_failed")`.
+     - If `applyRun.SHA == approvedSHA` and `runtime.Clean(a.t.Worktree, approvedSHA)` -> persist `Simplification = "skipped"`, `SimplifyReason = "no_edits_applied"`, `SimplifiedFromSHA = ""`, `SimplifyFinderRunID = finderRun.ID`, `SimplifyApplyRunID = applyRun.ID`, reload `s`, return `(s, origProof, nil)`.
+     - Verify on `applyRun.SHA`:
        - `runtime.Clean(a.t.Worktree, applyRun.SHA)`
        - `merge-base --is-ancestor approvedSHA applyRun.SHA`
-       - `runtime.WithinScope(a.t.Worktree, approvedSHA, applyRun.SHA, closingFiles)` AND `runtime.WithinScope(a.t.Worktree, a.main, applyRun.SHA, effectiveScope)`
+       - `runtime.WithinScope(a.t.Worktree, approvedSHA, applyRun.SHA, closingFiles)` AND `runtime.WithinScope(a.t.Worktree, scopeBase, applyRun.SHA, effectiveScope)` (using `scopeBase = BaseAfterDeps` so dependency commits never cause false rejections!)
+       - If `a.t.FastTrack`: `runtime.CheckFastTrack(a.t.Worktree, scopeBase, applyRun.SHA, a.t.UrgentIncident)`
        - `runtime.Inspect(a.t.Worktree, a.main, applyRun.SHA)` (hygiene)
-       - If `spec.Name == book.ProfileHardened`: `!runtime.SensitiveDiff(newFullDiff)`.
-       - Any failure -> `rollback(...)`.
+       - If `spec.StrictSecurityGate && spec.Name == book.ProfileHardened`: `!runtime.SensitiveDiff(newFullDiff)`.
+       - Compute `hunkDiff := git diff --no-ext-diff --no-textconv approvedSHA applyRun.SHA`, `diffSHA256 := sha256Hex(hunkDiff)`, `hunkSummary := summarizeHunks(hunkDiff)`.
+       - Any violation -> `rollbackAfterApply(...)`.
    - **Full L1 on `applyRun.SHA`:**
-     - Temporarily set `a.t.SHA = applyRun.SHA` in Book for check binding, run all `a.checks()`.
-     - Any check error or `!verify.Passed(f)` -> `rollback("l1_failed: " + file.Path)`.
-   - **Fresh RO Hunk Check (`simplify_check`):**
-     - Diff passed to checker = `git diff --no-ext-diff --no-textconv approvedSHA applyRun.SHA`.
-     - Route strictly with `hardExcept: []string{applyRun.Family}` (fresh independent family!).
-     - If quota empty, error, or `Verdict != "APPROVE"` -> `rollback("hunk_check_rejected")`.
-   - **Commit Simplified Proof:**
-     - Update `a.t`: `SHA = applyRun.SHA`, `Simplification = "done"`, `SimplifyReason = "verified"`, `SimplifiedFromSHA = approvedSHA`, `SimplifyFinderRunID = finderRun.ID`, `SimplifyApplyRunID = applyRun.ID`, `SimplifyCheckRunID = hunkRun.ID`.
-     - Update `p`: `SHA = applyRun.SHA`, `Hygiene = applyRun.SHA`, `SimplifiedFrom = approvedSHA`, `SimplifyFinder = finderRun.ID`, `SimplifyApply = applyRun.ID`, `SimplifyL1 = strings.Join(simplifyChecks, ",")`, `SimplifyCheck = hunkRun.ID`.
-     - Validate `release.Green(liveState, p)`! If somehow false -> `rollback("proof_invalid")`.
-     - Return updated `p` to `integrateAccepted`.
+     - Persist `a.t.SHA = applyRun.SHA` (keeping `a.t.SimplifiedFromSHA = approvedSHA`, `a.t.Simplification = "pending"`, `a.t.SimplificationAttempted = true` for cold crash recovery!), run all `a.checks()`.
+     - Any check error or `!verify.Passed(f)` -> `rollbackAfterApply("l1_failed: " + file.Path)`.
+   - **Fresh RO Hunk Check (`simplify_check`, `ReadOnly: true`):**
+     - Pass `compareBaseSHA: approvedSHA`, `diff: hunkDiff`, `hardExcept: []string{applyRun.Family}` (strictly independent family!).
+     - If quota empty, error, or `Verdict != "APPROVE"` -> `rollbackAfterApply("hunk_check_rejected")`.
+   - **Commit Simplified Proof & Reload Fresh `book.State`:**
+     - Persist `a.t`: `SHA = applyRun.SHA`, `Simplification = "done"`, `SimplifyReason = "verified"`, `SimplifiedFromSHA = approvedSHA`, `SimplifyDiffSHA256 = diffSHA256`, `SimplifyHunkSummary = hunkSummary`, `SimplifyFinderRunID = finderRun.ID`, `SimplifyApplyRunID = applyRun.ID`, `SimplifyCheckRunID = hunkRun.ID`.
+     - Update `p`: `SHA = applyRun.SHA`, `Hygiene = applyRun.SHA`, `SimplifiedFrom = approvedSHA`, `SimplifyFinder = finderRun.ID`, `SimplifyApply = applyRun.ID`, `SimplifyL1 = strings.Join(simplifyChecks, ",")`, `SimplifyCheck = hunkRun.ID`, `SimplifyDiffSHA256 = diffSHA256`.
+     - **Reload fresh `s, err = a.B.View(0)`** and validate `release.Green(s, p)`! If false -> `rollbackAfterApply("proof_invalid")`.
+     - Return `(s, p, nil)` so `integrateAccepted(s, p, effectiveScope)` ALWAYS receives the refreshed `book.State`!
 
-### 3.4 `release.Green` & Auto-Rebase Compatibility (`v3/internal/release/release.go`, `v3/internal/engine/engine.go`, `merge_queue.go`)
+### 3.4 Cold Crash Recovery (`v3/internal/engine/reconcile.go` & `reconstructGreenProof`)
 
-`release.Green(s, p)` verifies the exact cryptographic receipt chain in all 4 combinations:
-1. **Standard (no Simplify, no Rebase):** `worker -> L1 -> L2/L2Spec` all on `p.SHA`.
-2. **Rebase only (no Simplify):** `worker -> L1 -> L2/L2Spec` on `p.ReviewedSHA`, then `RebaseL1` on `p.SHA`.
-3. **Simplify only (no Rebase):** `worker -> L1 -> L2/L2Spec` on `p.SimplifiedFrom`, then `SimplifyFinder` (on `p.SimplifiedFrom`, `Start >= reviewEnd`) -> `SimplifyApply` (on `p.SHA`, `Verdict == DONE`, `Start >= finder.End`) -> `SimplifyL1` (same check path set on `p.SHA`, `Start >= apply.End`) -> `SimplifyCheck` (on `p.SHA`, `Family != apply.Family`, `Verdict == APPROVE`, `Start >= simplifyL1End`).
-4. **Simplify + Auto-Rebase:** `worker -> L1 -> L2/L2Spec` on `p.SimplifiedFrom`, `SimplifyFinder -> SimplifyApply -> SimplifyL1 -> SimplifyCheck` producing `p.ReviewedSHA` (`p.ReviewedSHA != p.SimplifiedFrom`), and finally `RebaseL1` on `p.SHA` (`Start >= simplifyCheck.End`).
+1. **Crash during Step 2 (`t.Simplification == "pending" && t.SimplificationAttempted && t.SimplifiedFromSHA != ""`):**
+   - In `Reconcile` (after lease expiry when no live writer holds the task) AND at resume entry in `attempt.execute`:
+     - Verify no live lease holds the worktree.
+     - Reset worktree back to `t.SimplifiedFromSHA` (`approvedSHA`) and confirm `runtime.Clean(t.Worktree, t.SimplifiedFromSHA)`.
+     - Atomically update Book: `t.SHA = t.SimplifiedFromSHA`, `t.Simplification = "skipped"`, `t.SimplifyReason = "rollback: crash_recovery"`, `t.SimplifiedFromSHA = ""`, `t.Status = "queued"` (never raising a spurious `red_stop`!).
+     - On next tick, `reconstructGreenProof` immediately finds the original green `worker -> L1 -> L2` receipts on `approvedSHA` and merges cleanly without re-running worker or Simplify!
+2. **Crash during `merging` AFTER Simplify succeeded (`t.Simplification == "done" && t.SimplifiedFromSHA != ""`):**
+   - `reconstructGreenProof` uses `origReviewed := cmp.Or(t.SimplifiedFromSHA, t.ReviewedSHA, t.SHA)` to locate `latestCompletedWorkerForSHA(s, t, origReviewed)` and includes runs matching `r.SHA == origReviewed || r.SHA == simplifyTarget || r.SHA == t.SHA`, reconstructing `SimplifiedFrom`, `SimplifyFinder`, `SimplifyApply`, `SimplifyL1`, `SimplifyCheck`, `SimplifyDiffSHA256` (and `RebaseL1` if also rebased!).
 
-`reconstructGreenProof` reconstructs all `SimplifiedFrom`/`Simplify*` fields when `t.SimplifiedFromSHA != ""` so crash recovery during `merging` works seamlessly.
+### 3.5 Strict All-or-None `release.Green` Verification (`v3/internal/release/release.go`)
+
+- **All-or-none Simplify fields:** Either ALL of `{SimplifiedFrom, SimplifyFinder, SimplifyApply, SimplifyL1, SimplifyCheck, SimplifyDiffSHA256}` are empty, OR ALL 6 are populated and valid (any partial set fails closed!).
+- When populated:
+  - `p.L2Skipped` must be `false`; `t.Simplification == "done"`; `t.SimplificationAttempted == true`; `t.SimplifiedFromSHA == p.SimplifiedFrom`; `SHA.MatchString(p.SimplifiedFrom)`.
+  - `simplifyTarget := cmp.Or(p.ReviewedSHA, p.SHA)` and `simplifyTarget != p.SimplifiedFrom`.
+  - Original `worker -> L1 -> L2/L2Spec/Arbiter` bind to `p.SimplifiedFrom` (with exact `AttemptID` and `ManifestSHA256`).
+  - `SimplifyFinder`: `Role == "simplify_finder"`, `SHA == p.SimplifiedFrom`, `Verdict == "REQUEST_CHANGES"` (findings-bearing; `APPROVE` finder cannot justify edits!), `Start >= reviewEnd`.
+  - `SimplifyApply`: `Role == "simplify_apply"`, `SHA == simplifyTarget`, `Verdict == "DONE"`, `Start >= finder.End`.
+  - `SimplifyL1`: ordered full L1 check pass on `simplifyTarget`, `Start >= apply.End`, exact path-set parity with original `L1` (`maps.Equal(paths, simplifyPaths)`).
+  - `SimplifyCheck`: `Role == "simplify_check"`, `SHA == simplifyTarget`, `Family != apply.Family`, `Verdict == "APPROVE"`, `Start >= simplifyL1End`.
+  - `diffSHA256.MatchString(p.SimplifyDiffSHA256)`.
+  - If also auto-rebased (`p.ReviewedSHA != ""`), `RebaseL1` runs on `p.SHA` with `Start >= simplifyCheck.End` and exact path-set parity!
 
 ---
 
 ## 4. Acceptance Criteria & Verification Plan
 
-1. **Unit & Race Tests:** `cd v3 && go vet ./... && go test -race -count=1 ./...` — all 20 packages green, including:
-   - Live `book.db` replay test (`dfc status --book ~/.local/state/df-live/book.db --json`) with zero errors.
-   - Stage 3 Panel tests:
-     - Default `--panel 2` runs 2 distinct non-author families concurrently; both `book.Run` records and 1 aggregated `SpecReview` committed.
-     - `--panel 1` allowed on `quick`, rejected with `SPEC_REVIEW_PANEL_INVALID` on `feature` / `hardened` / `research`.
-     - Graceful degradation when only 1 non-author family has quota (`PanelDegraded: true`, `PanelSize: 1`).
-     - Unique P0/P1 findings from seat 2 preserved; conservative status merge prevents seat 1 from silencing seat 2's open finding; `FoundBy` and `RunIDs` populated.
-     - Crash/timeout of seat 2 fails closed without committing a partial `pass`.
-   - Engine `Simplify` tests:
-     - Default ON for `feature`/`hardened`, OFF for `quick` (opt-in via `--simplify` / plan field).
-     - Durable one-shot lock (`SimplificationAttempted: true` persisted before Step 1; simulated crash/resume never re-enters Step 1).
-     - Zero-finding path (`Simplification: "skipped"`, merges original `approvedSHA`, 0 apply/L1/hunk calls).
-     - Successful simplify path (edits inside closing snapshot, full L1, fresh cross-family RO hunk check `APPROVE`, `release.Green(s, p) == true`, `Simplification: "done"`).
-     - Fail-closed rollback tests: (a) L1 fails after apply, (b) apply edits outside closing snapshot / `AllowedPaths`, (c) RO hunk check rejects — in every case worktree is cleanly reset to `approvedSHA`, `Simplification: "skipped"`, `SimplificationAttempted: true`, and original `approvedSHA` passes `release.Green` and merges!
-     - Combined `Simplify + Auto-Rebase` test (`release.Green` + `reconstructGreenProof`).
-2. **Hygiene:** `dfc hygiene-check` -> `0 hits`, clean author identity, zero secrets/PII/retired models.
-3. **Live Proof (`D-118`, after BSU Cabinet v0.3 finishes):**
-   - Deploy rebuilt `~/.local/bin/dfc` only when live `df-daemon` has zero active tasks.
-   - Run live `dfc spec-review` proving 2 simultaneous non-author families in `bwrap-ro` (e.g. `codex/gpt-6.3-astra` + `pi/deepseek-v4.1-flash`).
-   - Prove live 1-shot `Simplify` execution (both clean simplification and fail-closed rollback verified by live/integration run).
+1. **Unit & Race Tests (`cd v3 && go vet ./... && go test -race -count=1 ./...`):**
+   - Live `book.db` replay test (`dfc status --book ~/.local/state/df-live/book.db --json`) passes with zero errors.
+   - **D153-01 tests:** legacy replay vs strict panel provenance (reject `PanelSize:2` with `Members:nil`, reject fake/missing `RunIDs`, reject `Members[0]` mismatch), runtime `submit`/`verdict`/`Batch`/`sandbox`/`persist`/`CompareBaseSHA` tests for all 3 Simplify roles (including unchanged-SHA submit for `simplify_apply`), negative `release.Green` mutation tests (partial fields, `APPROVE` finder with edits, same-family hunk checker, missing L1 path, reordered timestamps) and all 4 valid `Green` combinations.
+   - **D153-02 tests:** synchronized test executor fixture (zero `-race` hazards), default `--panel 2` concurrent execution with 2 distinct non-author families, `--panel 1` quick-only vs `SPEC_REVIEW_PANEL_INVALID` on `feature`/`hardened`/`research`, graceful degradation (`PanelDegraded: true, PanelSize: 1`), DeepSeek author provenance (`NormalizeFamily`, transcript, git trailer, mixed-author exclusion), unrelated same-ID new findings disambiguated (`F1-s1`/`F1-s2`) vs shared prior findings conservatively merged, concurrent same-round controller race preserving winner's `ReportSHA256` on disk, crash/timeout of seat 2 fails closed.
+   - **D153-03 tests:** default ON for `feature`/`hardened`, OFF for `quick` and `FastTrack` (opt-in via `--simplify` / plan field), enqueue idempotency `ENQUEUE_CONFLICT` when `--simplify` differs while preserving legacy receipts, `D-144` hardened DeepSeek exclusion respected, directory-prefix `effectiveScope` + dependency DAG (`BaseAfterDeps`) scope preservation, zero-finding skip, successful Simplify with `local_merge: true` (fresh state reload!), pre-apply foreign drift stops without deleting untracked files, rollback-failure prohibits integration, Step 2 rollbacks (L1 fail, out-of-snapshot edit, FastTrack >20-line violation, hunk check rejection), cold crash recovery (a) mid-Step-2 and (b) during `merging` after Simplify + `Simplify + Auto-Rebase`.
+2. **Hygiene:** `dfc hygiene-check` -> `0 hits`.
+3. **Live Proof (`D-118`, only when live `df-daemon` has 0 active tasks):**
+   - Live `dfc spec-review` proving 2 simultaneous non-author families in `bwrap-ro`.
+   - Live/integration 1-shot `Simplify` proof covering both successful simplification and fail-closed rollback.

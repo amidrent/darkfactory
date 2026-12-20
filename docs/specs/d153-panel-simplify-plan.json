@@ -1,14 +1,14 @@
 {
-  "plan_id": "d153-panel-simplify-v1",
+  "plan_id": "d153-panel-simplify-v2",
   "project": "darkfactory",
   "profile": "feature",
-  "outcome": "dfc runs parallel 2-family Stage 3 spec reviews by default with graceful degradation and provenance, and executes a durable 1-shot Simplify stage after 5A+5B APPROVE with fail-closed rollback to approvedSHA.",
+  "outcome": "dfc runs parallel 2-family Stage 3 spec reviews by default with strict provenance, DeepSeek author attribution, collision-free artifacts and graceful degradation, and executes a durable 1-shot Simplify stage with crash recovery and fail-closed rollback to approvedSHA.",
   "spec_path": "docs/specs/d153-panel-simplify.md",
   "tickets": [
     {
       "id_ref": "D153-01",
-      "title": "Book schema, runtime roles, and release.Green proof validation for Stage 3 panel and Simplify",
-      "dod": "Add backward-compatible PanelSize/PanelDegraded/Members/FoundBy/RunIDs fields to book.SpecReview/SpecFinding, Simplify/Simplification/SimplificationAttempted/Simplify* fields to book.Task and book.Proof, DefaultSimplify profile helper, runtime simplify_finder/simplify_apply/simplify_check eligibility & prompt contracts, and release.Green verification for Simplify and Simplify+Rebase chains. Unit tests cover legacy replay and all 4 Green combinations.",
+      "title": "Book schema, complete runtime role plumbing, and strict release.Green proof validation for Stage 3 panel and Simplify",
+      "dod": "Add backward-compatible PanelSize/PanelDegraded/Members/FoundBy/RunIDs fields and strict provenance validation to book.SpecReview/SpecFinding, Simplify/Simplification/SimplificationAttempted/Simplify* fields to book.Task and book.Proof, DefaultSimplify profile helper, full runtime support for simplify_finder/simplify_apply/simplify_check (policy, provider, cli, submit, run Batch, sandbox, persist, CompareBaseSHA context/env), and all-or-none release.Green verification for Standard, Rebase, Simplify, and Simplify+Rebase chains. Unit tests cover legacy replay, negative proof mutations, and real runtime receipt/sandbox paths.",
       "deps": [],
       "allowed_paths": [
         "v3/internal/book/book.go",
@@ -19,6 +19,11 @@
         "v3/internal/runtime/policy.go",
         "v3/internal/runtime/provider.go",
         "v3/internal/runtime/cli.go",
+        "v3/internal/runtime/core.go",
+        "v3/internal/runtime/submit.go",
+        "v3/internal/runtime/run.go",
+        "v3/internal/runtime/sandbox.go",
+        "v3/internal/runtime/persist.go",
         "v3/internal/runtime/runtime_test.go",
         "v3/internal/release/release.go",
         "v3/internal/release/release_test.go"
@@ -31,14 +36,16 @@
     },
     {
       "id_ref": "D153-02",
-      "title": "Parallel 2-family Stage 3 spec-review panel controller, CLI --panel flag, and provenance aggregation",
-      "dod": "Implement SelectPanelSeats (2 distinct non-author families by default, --panel 1 quick-only, graceful degradation with PanelDegraded=true), concurrent bwrap-ro panel execution with fail-closed sibling cancellation on error, conservative finding aggregation preserving unique P0/P1 findings and FoundBy/RunIDs provenance, and --panel CLI flag in v3/cmd/df3/spec_review.go. Full unit tests in specreview_test.go.",
+      "title": "Parallel 2-family Stage 3 panel controller, DeepSeek author provenance, collision-free artifacts, and CLI --panel flag",
+      "dod": "Add deepseek support to specreview/session.go NormalizeFamily/attribution, implement SelectPanelSeats (2 distinct non-author families by default, --panel 1 quick-only, graceful degradation with PanelDegraded=true), concurrent bwrap-ro execution with fail-closed sibling cancellation, collision-free per-run report publication in manifest.go, collision-safe finding aggregation (disambiguating unrelated same-ID new findings while conservatively merging prior findings with FoundBy/RunIDs), and --panel CLI flag in cmd/df3/spec_review.go. Synchronize test fixtures and test concurrency, DeepSeek provenance, and degradation.",
       "deps": [
         "D153-01"
       ],
       "allowed_paths": [
         "v3/internal/specreview/controller.go",
         "v3/internal/specreview/sandbox.go",
+        "v3/internal/specreview/session.go",
+        "v3/internal/specreview/manifest.go",
         "v3/internal/specreview/specreview_test.go",
         "v3/cmd/df3/spec_review.go",
         "v3/cmd/df3/cutover_test.go"
@@ -51,8 +58,8 @@
     },
     {
       "id_ref": "D153-03",
-      "title": "Engine 1-shot Simplify stage after 5A+5B APPROVE with RO finder, scoped apply, L1, RO hunk check, and fail-closed rollback",
-      "dod": "Implement 1-shot Simplify in v3/internal/engine/simplify.go wired into engine.go after 5A+5B APPROVE and before integrateAccepted, durable SimplificationAttempted lock persisted before Step 1, RO finder on pi/deepseek-v4.1-flash (fallback helium/astra), scoped apply within closing snapshot and AllowedPaths, full L1 + hygiene + fresh cross-family RO hunk check, fail-closed rollback to approvedSHA on any Step 2 failure, reconstructGreenProof support, and --simplify / plan.json opt-in in enqueue.go and cmd/df3/enqueue.go. Unit tests cover skip, success, rollback (L1/scope/hunk), crash-resume one-shot guard, and Simplify+Auto-Rebase.",
+      "title": "Engine 1-shot Simplify stage with D-144 routing, closing-snapshot scope, cold crash recovery, fail-closed rollback, and --simplify enqueue idempotency",
+      "dod": "Implement 1-shot Simplify in engine/simplify.go wired into engine.go after Stage 5 approval and before integrateAccepted (reloading fresh book.State), durable SimplificationAttempted+SimplifiedFromSHA lock before Step 1, D-144-aware routing in quota.go, BaseAfterDeps and directory-prefix closingFiles computation, pre-apply foreign drift preservation, scoped apply + FastTrack recheck + full L1 + hygiene + fresh cross-family RO hunk check (with CompareBaseSHA), fenced verified rollback on Step 2 failure, cold crash recovery in reconcile.go + reconstructGreenProof, and --simplify / plan.json opt-in bound into enqueue idempotency in enqueue.go and cmd/df3/enqueue.go.",
       "deps": [
         "D153-01"
       ],
@@ -60,6 +67,8 @@
         "v3/internal/engine/simplify.go",
         "v3/internal/engine/simplify_test.go",
         "v3/internal/engine/engine.go",
+        "v3/internal/engine/quota.go",
+        "v3/internal/engine/reconcile.go",
         "v3/internal/engine/merge_queue.go",
         "v3/internal/engine/enqueue.go",
         "v3/internal/engine/enqueue_test.go",
