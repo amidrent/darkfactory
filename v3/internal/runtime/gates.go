@@ -366,7 +366,7 @@ func (j Job) checkHeadPinned(sha string, partial bool, gitDir string) (string, e
 		if j.ScopeMode == "warn" {
 			return "SCOPE_WARNING · Edits outside the preferred paths", nil
 		}
-		return "", fault.New("SCOPE_STRICT", "Move out-of-scope changes out of the candidate. Run df3 context for the allowed paths")
+		return "", fault.New("SCOPE_STRICT", "Move out-of-scope changes out of the candidate. Run dfc context for the allowed paths")
 	}
 	return "", nil
 }

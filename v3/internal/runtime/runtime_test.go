@@ -1186,6 +1186,28 @@ func TestHerdrLivePostRebootFinishedPIDZero(t *testing.T) {
 		}
 	})
 
+	toLegacyLabels := func(v *terminal) {
+		legacy := make(map[string]string, len(v.Labels))
+		for k, val := range v.Labels {
+			if strings.HasPrefix(k, "df.") {
+				legacy["df3."+strings.TrimPrefix(k, "df.")] = val
+			} else {
+				legacy[k] = val
+			}
+		}
+		v.Labels = legacy
+	}
+
+	t.Run("release_legacy_df3_labels_finished_pid_zero", func(t *testing.T) {
+		spool, id, pidPath := setupLiveCase(t, toLegacyLabels)
+		if Live(spool, id) {
+			t.Fatal("expected Live() to release lease for complete nonce-verified legacy df3.* finished terminal with PID=0")
+		}
+		if _, err := os.Stat(pidPath); !os.IsNotExist(err) {
+			t.Fatalf("expected pidPath %s to be removed for legacy terminal, stat err=%v", pidPath, err)
+		}
+	})
+
 	mismatchCases := []struct {
 		name   string
 		modify func(*terminal)
@@ -1194,7 +1216,15 @@ func TestHerdrLivePostRebootFinishedPIDZero(t *testing.T) {
 		{"name_mismatch", func(v *terminal) { v.Name = "df3-other" }},
 		{"cwd_mismatch", func(v *terminal) { v.Cwd = "/tmp/other" }},
 		{"argv_mismatch", func(v *terminal) { v.Argv = append(v.Argv, "--extra") }},
-		{"nonce_label_mismatch", func(v *terminal) { v.Labels["df3.run"] = "wrong-nonce-hash" }},
+		{"nonce_label_mismatch", func(v *terminal) { v.Labels["df.run"] = "wrong-nonce-hash" }},
+		{"legacy_nonce_label_mismatch", func(v *terminal) { toLegacyLabels(v); v.Labels["df3.run"] = "wrong-nonce-hash" }},
+		{"mixed_tampered_canonical_and_valid_legacy", func(v *terminal) {
+			toLegacyLabels(v)
+			v.Labels["df.run"] = "wrong-nonce-hash"
+		}},
+		{"mixed_valid_canonical_and_tampered_legacy", func(v *terminal) {
+			v.Labels["df3.run"] = "wrong-nonce-hash"
+		}},
 		{"space_label_missing", func(v *terminal) { delete(v.Labels, "herdr.space") }},
 		{"finished_nonzero_pid_mismatch", func(v *terminal) { v.PID = 9999 }},
 		{"live_pid_zero", func(v *terminal) { v.State = "live"; v.PID = 0 }},

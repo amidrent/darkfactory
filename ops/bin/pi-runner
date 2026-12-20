@@ -1983,6 +1983,7 @@ if [ -n "${RECEIPT_SOCKET}" ]; then
 fi
 
 # 7. Strict --clearenv allowlist (Protocol + Git Safety + Sandbox Runtime).
+_term_val="${TERM:-xterm-256color}"
 BWRAP_CMD+=(
   --setenv HOME /tmp/sandbox-home
   --setenv TMPDIR /tmp
@@ -1999,8 +2000,24 @@ BWRAP_CMD+=(
   --setenv GIT_CONFIG_GLOBAL /dev/null
   --setenv GIT_NO_REPLACE_OBJECTS 1
   --setenv PATH "${PATH:-/usr/local/bin:/usr/bin:/bin}"
-  --setenv TERM "${TERM:-xterm-256color}"
+  --setenv TERM "${_term_val}"
 )
+
+if [ -n "${COLORTERM:-}" ]; then
+  BWRAP_CMD+=(--setenv COLORTERM "${COLORTERM}")
+else
+  case "${_term_val}" in
+    *256color*|*ghostty*|*truecolor*|*direct*)
+      BWRAP_CMD+=(--setenv COLORTERM truecolor)
+      ;;
+  esac
+fi
+
+for _term_var in TERM_PROGRAM TERM_PROGRAM_VERSION; do
+  if [ -n "${!_term_var:-}" ]; then
+    BWRAP_CMD+=(--setenv "${_term_var}" "${!_term_var}")
+  fi
+done
 
 pass_compat_env() {
   local primary="$1"

@@ -415,7 +415,7 @@ func Batch(parent context.Context, path string) error {
 		if t.Image != "" && containerPID(t) != "" {
 			stop, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			defer cancel()
-			_ = dockerCommand(stop, "stop", "--time=1", "df3-"+t.Nonce).Run()
+			_ = dockerCommand(stop, "stop", "--time=1", "df-"+t.Nonce).Run()
 		}
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}

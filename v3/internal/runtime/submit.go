@@ -82,7 +82,7 @@ func ParseSteps(raw []byte) ([]Step, error) {
 	if strict.Decode(raw, &steps) != nil {
 		var wrapped struct{ Steps []Step }
 		if strict.Decode(raw, &wrapped) != nil || wrapped.Steps == nil {
-			return nil, fault.New("PLAN_FORMAT", "Expected a JSON array of steps or an object with Steps. Model is a seat object from df3 context")
+			return nil, fault.New("PLAN_FORMAT", "Expected a JSON array of steps or an object with Steps. Model is a seat object from dfc context")
 		}
 		steps = wrapped.Steps
 	}
@@ -156,7 +156,7 @@ func (j Job) validatePinned(v Submission, gitDir string) (Result, error) {
 		}
 		r.Verdict = v.Verdict
 	default:
-		return Result{}, fault.New("ROLE_MISMATCH", "This command is not assigned to your role. Use df3 context")
+		return Result{}, fault.New("ROLE_MISMATCH", "This command is not assigned to your role. Use dfc context")
 	}
 	warning, err := j.checkReceiptPinned(r, gitDir)
 	r.Warning = warning
@@ -524,7 +524,7 @@ func (m *mailbox) handleBundleSubmission(ctx context.Context, t ticket, path str
 		return Result{}, false, fault.New("RUN_BINDING", "Use the current run ID and run df3 from its worktree root")
 	}
 	if v.Command != "submit" || t.Job.Role != "worker" || t.Job.ReadOnly {
-		return Result{}, false, fault.New("ROLE_MISMATCH", "This command is not assigned to your role. Use df3 context")
+		return Result{}, false, fault.New("ROLE_MISMATCH", "This command is not assigned to your role. Use dfc context")
 	}
 	if len(v.Bundle) > MaxConfinedBundleBytes {
 		return Result{}, false, fault.New("BUNDLE_TOO_LARGE", "Confined Git bundle exceeds 1 MiB limit")

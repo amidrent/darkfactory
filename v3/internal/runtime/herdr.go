@@ -63,12 +63,37 @@ func (t ticket) match(v terminal, b binding) bool {
 	if b.Address != "" && v.Address != b.Address {
 		return false
 	}
-	for k, want := range t.labels() {
-		if want == "" || v.Labels[k] != want {
+	return t.matchLabels(v.Labels)
+}
+
+func labelsMatchExact(got, want map[string]string) bool {
+	for k, w := range want {
+		if w == "" || got[k] != w {
 			return false
 		}
 	}
 	return true
+}
+
+func (t ticket) matchLabels(got map[string]string) bool {
+	var hasDF, hasDF3 bool
+	for k := range got {
+		if strings.HasPrefix(k, "df.") {
+			hasDF = true
+		} else if strings.HasPrefix(k, "df3.") {
+			hasDF3 = true
+		}
+	}
+	if hasDF && hasDF3 {
+		return false
+	}
+	if hasDF {
+		return labelsMatchExact(got, t.labels())
+	}
+	if hasDF3 {
+		return labelsMatchExact(got, t.legacyLabels())
+	}
+	return false
 }
 
 func (t ticket) inspect(ctx context.Context, b binding) (terminal, error) {

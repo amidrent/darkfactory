@@ -63,8 +63,8 @@ func TestAgyInteractivePersistLaunch(t *testing.T) {
 		"--settings",
 		"-i ",
 		"agy-persist:persist_arm",
-		"df3 context --run " + j.ID,
-		"df3 submit --run " + j.ID,
+		"dfc context --run " + j.ID,
+		"dfc submit --run " + j.ID,
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("interactive agy argv missing %q: %v", want, l.Argv)
@@ -82,7 +82,7 @@ func TestAgyInteractivePersistLaunch(t *testing.T) {
 	}
 	v := ticket{Job: j, Terminal: l, Space: g.Space, Nonce: rand.Text()}
 	labels := v.labels()
-	if labels["herdr.space"] != g.Space || labels["space"] != g.Space || labels["df3.mode"] != AgyModeInteractivePersist || labels["df3.profile"] != book.ProfileFeature {
+	if labels["herdr.space"] != g.Space || labels["space"] != g.Space || labels["df.mode"] != AgyModeInteractivePersist || labels["df.profile"] != book.ProfileFeature {
 		t.Fatalf("unexpected labels: %+v", labels)
 	}
 	if keep, _ := v.command(map[string]string{})["keep"].(bool); !keep {
@@ -327,8 +327,8 @@ func TestPiCodexNonPersistentRoutingAndFallback(t *testing.T) {
 		"--sandbox bwrap-ro",
 		"--interactive",
 		"--tools read,grep,find,ls,bash",
-		"df3 context --run " + critic.ID,
-		"df3 verdict --run " + critic.ID,
+		"dfc context --run " + critic.ID,
+		"dfc verdict --run " + critic.ID,
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("pi-codex critic argv missing %q: %v", want, l.Argv)
@@ -348,8 +348,8 @@ func TestPiCodexNonPersistentRoutingAndFallback(t *testing.T) {
 	}
 	tk := ticket{Job: critic, Terminal: l, Space: g.Space, Nonce: rand.Text()}
 	tkLabels := tk.labels()
-	if tkLabels["df3.mode"] != CodexModePi || tkLabels["herdr.space"] != g.Space || tkLabels["space"] != g.Space {
-		t.Fatalf("expected df3.mode=%q, herdr.space=%q, space=%q; got %+v", CodexModePi, g.Space, g.Space, tkLabels)
+	if tkLabels["df.mode"] != CodexModePi || tkLabels["herdr.space"] != g.Space || tkLabels["space"] != g.Space {
+		t.Fatalf("expected df.mode=%q, herdr.space=%q, space=%q; got %+v", CodexModePi, g.Space, g.Space, tkLabels)
 	}
 	if keep, _ := tk.command(map[string]string{})["keep"].(bool); !keep {
 		t.Fatal("every Herdr terminal must set keep=true")
@@ -730,8 +730,8 @@ func TestSpecCriticSanitizeAndPiCodexRoBindExtras(t *testing.T) {
 		"PlanSnapshotPath",
 		"TaskDoD",
 		"WorkerEvidence",
-		"df3 context --run " + specJob.ID,
-		"df3 verdict --run " + specJob.ID,
+		"dfc context --run " + specJob.ID,
+		"dfc verdict --run " + specJob.ID,
 	} {
 		if !strings.Contains(joined5A, want) {
 			t.Errorf("spec_critic argv missing %q: %v", want, l5A.Argv)

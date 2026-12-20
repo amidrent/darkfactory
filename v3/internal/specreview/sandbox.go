@@ -862,7 +862,7 @@ func BuildSandboxArgv(spec SandboxSpec) ([]string, error) {
 var validHerdrNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
 var herdrNameSeparatorRe = regexp.MustCompile(`[^a-z0-9]+`)
 
-// Only the terminal name is bounded; df.run and df3.run retain the full Book identity.
+// Only the terminal name is bounded; df.run retains the full Book identity.
 func herdrTerminalName(runID string) string {
 	if validHerdrNameRe.MatchString(runID) {
 		return runID
@@ -895,10 +895,6 @@ func BuildHerdrRunParams(spaceID, project, caseID, runID, repo, machine, tabTitl
 		"df.project":  project,
 		"df.case":     caseID,
 		"df.run":      runID,
-		"df3.role":    "spec_review",
-		"df3.project": project,
-		"df3.case":    caseID,
-		"df3.run":     runID,
 	}
 	params := map[string]any{
 		"cwd":       repo,

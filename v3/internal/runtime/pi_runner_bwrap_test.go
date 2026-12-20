@@ -980,3 +980,158 @@ echo "RW_CONTROL_OK"
 		}
 	})
 }
+
+func TestPiRunnerBwrapTerminalColorEnv(t *testing.T) {
+	requireBwrap(t)
+	wrapper := piRunnerWrapperPath(t)
+
+	rootDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoDir := filepath.Join(rootDir, "repo")
+	if err := os.MkdirAll(repoDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(repoDir, "init", "-b", "main"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("color test\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(repoDir, "add", "README.md"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Git(repoDir, "commit", "-m", "init"); err != nil {
+		t.Fatal(err)
+	}
+	baseSHA, err := Git(repoDir, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fakeHome := filepath.Join(rootDir, "home")
+	if err := os.MkdirAll(filepath.Join(fakeHome, ".pi", "agent"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(fakeHome, ".pi", "agent", "settings.json"), []byte(`{"theme":"dark"}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	probePi := filepath.Join(rootDir, "probe-color-pi")
+	probeScript := `#!/usr/bin/env bash
+set -euo pipefail
+printf 'TERM=%s\nCOLORTERM=%s\nTERM_PROGRAM=%s\nTERM_PROGRAM_VERSION=%s\n' \
+  "${TERM-<unset>}" "${COLORTERM-<unset>}" "${TERM_PROGRAM-<unset>}" "${TERM_PROGRAM_VERSION-<unset>}"
+`
+	if err := os.WriteFile(probePi, []byte(probeScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, mode := range []string{"bwrap-ro", "bwrap-rw"} {
+		for _, tc := range []struct {
+			name     string
+			extraEnv []string
+			want     []string
+		}{
+			{
+				name: "explicit_ghostty_truecolor",
+				extraEnv: []string{
+					"TERM=xterm-ghostty",
+					"COLORTERM=truecolor",
+					"TERM_PROGRAM=ghostty",
+					"TERM_PROGRAM_VERSION=1.2.3",
+				},
+				want: []string{
+					"TERM=xterm-ghostty",
+					"COLORTERM=truecolor",
+					"TERM_PROGRAM=ghostty",
+					"TERM_PROGRAM_VERSION=1.2.3",
+				},
+			},
+			{
+				name: "explicit_nondefault_24bit",
+				extraEnv: []string{
+					"TERM=xterm-256color",
+					"COLORTERM=24bit",
+					"TERM_PROGRAM=Herdr",
+					"TERM_PROGRAM_VERSION=0.1.21",
+				},
+				want: []string{
+					"TERM=xterm-256color",
+					"COLORTERM=24bit",
+					"TERM_PROGRAM=Herdr",
+					"TERM_PROGRAM_VERSION=0.1.21",
+				},
+			},
+			{
+				name:     "default_truecolor_for_256color_term",
+				extraEnv: []string{"TERM=xterm-256color"},
+				want: []string{
+					"TERM=xterm-256color",
+					"COLORTERM=truecolor",
+					"TERM_PROGRAM=<unset>",
+					"TERM_PROGRAM_VERSION=<unset>",
+				},
+			},
+			{
+				name:     "default_truecolor_for_ghostty_term",
+				extraEnv: []string{"TERM=xterm-ghostty"},
+				want: []string{
+					"TERM=xterm-ghostty",
+					"COLORTERM=truecolor",
+					"TERM_PROGRAM=<unset>",
+					"TERM_PROGRAM_VERSION=<unset>",
+				},
+			},
+			{
+				name:     "default_truecolor_when_term_empty",
+				extraEnv: []string{"TERM="},
+				want: []string{
+					"TERM=xterm-256color",
+					"COLORTERM=truecolor",
+					"TERM_PROGRAM=<unset>",
+					"TERM_PROGRAM_VERSION=<unset>",
+				},
+			},
+			{
+				name:     "no_forced_truecolor_for_dumb_term",
+				extraEnv: []string{"TERM=dumb"},
+				want: []string{
+					"TERM=dumb",
+					"COLORTERM=<unset>",
+					"TERM_PROGRAM=<unset>",
+					"TERM_PROGRAM_VERSION=<unset>",
+				},
+			},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				cmd := exec.CommandContext(t.Context(), wrapper,
+					"--sandbox", mode,
+					"--cwd", repoDir,
+					"--", "probe",
+				)
+				env := []string{
+					"PATH=/usr/local/bin:/usr/bin:/bin",
+					"HOME=" + fakeHome,
+					"PI_BIN=" + probePi,
+				}
+				if mode == "bwrap-rw" {
+					env = append(env, "DF_BASE_SHA="+baseSHA)
+				}
+				env = append(env, tc.extraEnv...)
+				cmd.Env = env
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("%s/%s failed: err=%v\n%s", mode, tc.name, err, out)
+				}
+				got := string(out)
+				for _, wantLine := range tc.want {
+					if !strings.Contains(got, wantLine+"\n") {
+						t.Errorf("%s/%s missing %q in output:\n%s", mode, tc.name, wantLine, got)
+					}
+				}
+			})
+		}
+	}
+}

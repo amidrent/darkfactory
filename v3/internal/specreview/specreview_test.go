@@ -451,8 +451,8 @@ func TestHerdrTerminalNameAndRunLabel(t *testing.T) {
 		if name != tc.want || !valid.MatchString(name) || name != herdrTerminalName(tc.runID) {
 			t.Errorf("terminal name for %q = %q, want %q", tc.runID, name, tc.want)
 		}
-		if got := params["labels"].(map[string]string)["df3.run"]; got != tc.runID {
-			t.Errorf("df3.run = %q, want unmodified %q", got, tc.runID)
+		if got := params["labels"].(map[string]string)["df.run"]; got != tc.runID {
+			t.Errorf("df.run = %q, want unmodified %q", got, tc.runID)
 		}
 	}
 }
@@ -501,8 +501,8 @@ func TestOpenAIReviewPiAgentDirAndWrapper(t *testing.T) {
 			if argv := rpc.runParams["argv"].([]string); argv[0] != tc.wantBin || !slices.Contains(argv, "bwrap-ro") {
 				t.Errorf("want %s with bwrap-ro, got %v", tc.wantBin, argv)
 			}
-			if got := rpc.runParams["labels"].(map[string]string)["df3.run"]; got != res.SpecReview.RunID {
-				t.Errorf("df3.run = %q, Book run ID = %q", got, res.SpecReview.RunID)
+			if got := rpc.runParams["labels"].(map[string]string)["df.run"]; got != res.SpecReview.RunID {
+				t.Errorf("df.run = %q, Book run ID = %q", got, res.SpecReview.RunID)
 			}
 		})
 	}
@@ -3352,24 +3352,25 @@ func TestSandboxDualEnvLabelsPrefixAndConfigDfGuards(t *testing.T) {
 		}
 	}
 
-	// 3. BuildHerdrRunParams emits canonical df.* labels alongside compat df3.* labels.
+	// 3. BuildHerdrRunParams emits canonical df.* labels with zero legacy df3.* labels.
 	params, err := BuildHerdrRunParams("sp-test-01", "darkfactory", "case-dual-1", "sr-run-1", repo, "", "tab", []string{"bwrap"}, nil)
 	if err != nil {
 		t.Fatalf("BuildHerdrRunParams failed: %v", err)
 	}
 	labels := params["labels"].(map[string]string)
 	for k, want := range map[string]string{
-		"df.role":     "spec_review",
-		"df.project":  "darkfactory",
-		"df.case":     "case-dual-1",
-		"df.run":      "sr-run-1",
-		"df3.role":    "spec_review",
-		"df3.project": "darkfactory",
-		"df3.case":    "case-dual-1",
-		"df3.run":     "sr-run-1",
+		"df.role":    "spec_review",
+		"df.project": "darkfactory",
+		"df.case":    "case-dual-1",
+		"df.run":     "sr-run-1",
 	} {
 		if labels[k] != want {
 			t.Fatalf("label %q = %q, want %q", k, labels[k], want)
+		}
+	}
+	for k := range labels {
+		if strings.HasPrefix(k, "df3.") {
+			t.Fatalf("unexpected legacy label %q in BuildHerdrRunParams: %+v", k, labels)
 		}
 	}
 
