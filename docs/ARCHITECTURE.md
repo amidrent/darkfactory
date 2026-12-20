@@ -1,6 +1,6 @@
 # Darkfactory Architecture (`v3/` Go · Glass-Box Blueprint)
 
-> **Status:** Current live architecture on `cloud-worker` (`dfc` binary `~/.local/bin/dfc`, compat symlink `df3 -> dfc`). Replaces the retired v2 Node.js (`board_pipeline/*.mjs`, `D-123`) architecture notes. See [STATUS.md](STATUS.md) for active sprint state and [DEPRECATED.md](DEPRECATED.md) for retired modules.
+> **Status:** Current live architecture on `cloud-worker` (`dfc` binary `~/.local/bin/dfc`, compat symlink `df3 -> dfc`). Replaces the retired v2 Node.js controller (`D-123`) architecture notes. See [STATUS.md](STATUS.md) for active sprint state and [DEPRECATED.md](DEPRECATED.md) for retired modules.
 
 ---
 
