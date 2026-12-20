@@ -2,6 +2,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"df3/internal/book"
@@ -33,13 +34,15 @@ type Policy struct {
 	PreviewBase     string              `yaml:"preview_base"`
 	Stage3CutoverAt int64               `yaml:"stage3_cutover_at"`
 
+	LocalMerge     bool     `yaml:"local_merge"`
 	Scope          []string `yaml:"-"`
 	Space          string   `yaml:"-"`
 	DefaultProfile string   `yaml:"default_profile"`
 	AgyMode        string   `yaml:"agy_mode"`
 	AgyFallback    bool     `yaml:"agy_fallback"`
 	CodexBackend   string   `yaml:"codex_backend"`
-	Branch        string
+	Branch         string
+
 	CallCosts                                                             map[string]int
 	Project, Repo, Home, Root, Machine, LastVerified, KillFile, QuotaFile string
 	Seats                                                                 []runtime.Seat
@@ -138,6 +141,9 @@ func (e *Engine) isPostCutover(t book.Task) bool {
 	return t.Stage3Required || (e.Stage3CutoverAt > 0 && t.Created >= e.Stage3CutoverAt)
 }
 func (e *Engine) Validate() error {
+	if e.LocalMerge && !release.Allowed(e.Project) {
+		return fault.New("PROJECT_LOCAL_MERGE", "Local merge is forbidden for strictly private projects")
+	}
 	if (len(e.Files) == 0) == (e.L1Cmd == "") {
 		return fault.New("L1_CONFIG", "Configure either files or l1_cmd for the project")
 	}
@@ -326,7 +332,9 @@ func (e *Engine) Tick(ctx context.Context) error {
 	var wg sync.WaitGroup
 	fail := make(chan error, 1)
 	err := e.dispatch(e.Limits.FreeMiB, func(l book.Lease) {
+		e.active.Store(l.Token, true)
 		wg.Go(func() {
+			defer e.active.Delete(l.Token)
 			if err := e.work(ctx, l); err != nil {
 				select {
 				case fail <- err:
@@ -386,6 +394,8 @@ func (a *attempt) retry(text string) error {
 		t := x.Tasks[a.t.ID]
 		t.Feedback = text
 		t.ResumeCheckSHA = ""
+		t.ReviewedSHA, t.RebasedFrom, t.RebasedReplayBase, t.DiffSHA256 = "", "", "", ""
+		t.PendingMergeMain, t.PendingMergeBranch = "", ""
 		if kind == "question" {
 			return x.Ask(t, "decision", "REWORK_LIMIT · Исчерпаны возвраты. "+fault.Summary(text, 320)+" Дать ещё 2 попытки или остановить задачу?", false)
 		}
@@ -423,6 +433,12 @@ func (e *Engine) work(ctx context.Context, l book.Lease) error {
 		}
 	}()
 	if err = a.execute(s); err != nil {
+		if errors.Is(err, errPendingMerge) {
+			// Only Reconcile may resolve the durable intent. Keep the daemon alive
+			// even if the Book is temporarily unable to release this lease.
+			_ = a.change("merge_pending", true, func(*book.Tx) error { return nil })
+			return nil
+		}
 		if err == errQuota {
 			return a.stop("auth", "QUOTA_EMPTY · Нет свежей квоты независимой семьи. Проверить подписки и повторить?")
 		}
@@ -450,22 +466,32 @@ func (a *attempt) prepare(s book.State) error {
 	if err != nil {
 		return err
 	}
-	a.main = main
-	var latest int64
-	for _, p := range s.Proofs {
-		if s.Tasks[p.Task].Project == a.Project && p.At > latest && release.Verified(s, p) {
-			latest = p.At
-			a.base = p.SHA
-		}
-	}
+	a.base = a.verifiedBase(s)
 	if a.Publish && a.t.Role == "release" && a.base != main {
-		return fault.New("RELEASE_BASE", "Base branch differs from the last verified release. Reconcile before publishing")
-	}
-	if a.t.Role == "recovery" && a.t.Rework == 0 && main != a.t.SHA {
-		return fault.New("RECOVERY_BASE", "Base moved after rollback. Inspect the failed release SHA")
+		// A sibling may have landed between work's snapshot and the ref read.
+		// Wait for its receipt before treating the observed base as unverified.
+		a.integration.Lock()
+		main, err = runtime.Git(a.Repo, "rev-parse", "refs/heads/"+a.baseBranch())
+		if err == nil {
+			s, err = a.B.View(0)
+		}
+		a.integration.Unlock()
+		if err != nil {
+			return err
+		}
+		a.base = a.verifiedBase(s)
+		if a.base != main {
+			return fault.New("RELEASE_BASE", "Base branch differs from the last verified release. Reconcile before publishing")
+		}
 	}
 	tree := filepath.Join(a.Root, a.t.ID)
 	if a.t.Worktree == "" {
+		// Only the initial recovery SHA denotes the failed release. On
+		// confirmation resume it denotes the candidate, not the base.
+		if a.t.Role == "recovery" && main != a.t.SHA {
+			return fault.New("RECOVERY_BASE", "Base moved after rollback. Inspect the failed release SHA")
+		}
+		a.main, a.t.PinnedMain = main, main
 		if err = a.registerTree(tree, main); err != nil {
 			return err
 		}
@@ -485,11 +511,24 @@ func (a *attempt) prepare(s book.State) error {
 		if err != nil {
 			return err
 		}
-	}
-	if a.t.BaseAfterDeps == "" {
 		a.t.BaseAfterDeps = a.t.SHA
+	} else {
+		// A rework stays on the original checkout. Sibling commits must not
+		// become part of the worker's diff or the base it must have merged.
+		pinned := cmp.Or(a.t.PinnedMain, a.t.BaseAfterDeps, main)
+		if pinned != main {
+			if a.t.Role == "recovery" {
+				return fault.New("RECOVERY_BASE", "Base moved after rollback. Inspect the failed release SHA")
+			}
+			scope, err := runtime.IntersectScope(a.t.AllowedPaths, a.Scope)
+			if err != nil || !a.rebaseEligible(scope) || !runtime.DisjointBaseAdvance("", tree, pinned, main, scope) {
+				return fault.New("BASE_MOVED", "Base branch advanced on overlapping or unscoped paths")
+			}
+		}
+		a.main, a.t.PinnedMain = pinned, pinned
+		a.t.BaseAfterDeps = cmp.Or(a.t.BaseAfterDeps, pinned)
 	}
-	if a.t.Worktree != tree || !runtime.Clean(tree, a.t.SHA) || a.ScopeMode != "warn" && !runtime.WithinScope(tree, main, a.t.SHA, a.Scope) {
+	if a.t.Worktree != tree || !runtime.Clean(tree, a.t.SHA) || a.ScopeMode != "warn" && !runtime.WithinScope(tree, a.t.BaseAfterDeps, a.t.SHA, a.Scope) {
 		return fault.New("PREPARE_TREE", "Check current SHA, cleanliness, task directory and inherited changes against scope")
 	}
 	return a.change("prepared", false, func(x *book.Tx) error { x.Put(a.t); return nil })
@@ -508,6 +547,7 @@ func (a *attempt) headlessFallbackEnabled(j runtime.Job) bool {
 	fb, ok := a.Adapter.(interface{ SupportsHeadlessPersist() bool })
 	return ok && fb.SupportsHeadlessPersist()
 }
+
 type callOpts struct {
 	role               string
 	file               *verify.File
@@ -689,6 +729,7 @@ func (a *attempt) callWithOpts(ctx context.Context, opts callOpts) (book.Run, ru
 		data, _ := json.Marshal([]string{a.request.Raw, a.request.Outcome, a.t.Title})
 		job.DataOnly = string(data)
 		job.Scope = slices.Clone(effectiveScope)
+		job.DisjointRebaseEligible = a.rebaseEligible(effectiveScope)
 		if role != "check" {
 			job.MaxCostMicro = a.CallCosts[key(seat)]
 		}
@@ -1005,137 +1046,92 @@ func reconstructGreenProof(s book.State, t book.Task, main, base, branch string,
 	if !release.SHA.MatchString(t.SHA) || len(files) == 0 {
 		return book.Proof{}, false
 	}
-	worker := latestCompletedWorker(s, t)
+	reviewed := cmp.Or(t.ReviewedSHA, t.SHA)
+	worker := latestCompletedWorkerForSHA(s, t, reviewed)
 	if worker.ID == "" {
 		return book.Proof{}, false
 	}
-	attemptID := worker.AttemptID
-	manifestSHA := worker.ManifestSHA256
-	if manifestSHA == "" && t.SpecReviewID != "" {
-		manifestSHA = s.SpecReviews[t.SpecReviewID].ManifestSHA256
-	}
-	matchAttempt := func(r book.Run) bool {
-		if r.AttemptID != attemptID {
-			return false
-		}
-		if manifestSHA != "" && r.ManifestSHA256 != manifestSHA {
-			return false
-		}
-		return true
-	}
-	var checkRuns []book.Run
-	for _, id := range slices.Sorted(maps.Keys(s.Runs)) {
-		r := s.Runs[id]
-		if r.Task == t.ID && r.Role == "check" && r.SHA == t.SHA && r.Status == "ok" && r.Verdict == "DONE" && r.Start >= worker.End && matchAttempt(r) {
-			if c := s.Checks[id]; c.ID == id && c.SHA == t.SHA && verify.Passed(c) {
-				checkRuns = append(checkRuns, r)
-			}
+	// Only this attempt's immutable receipts are candidates. In particular,
+	// an intermediate rebased SHA is neither the reviewed nor the final SHA.
+	var runs []book.Run
+	for _, r := range s.Runs {
+		if r.Task == t.ID && r.Start >= worker.End && r.Status == "ok" && (r.SHA == reviewed || r.SHA == t.SHA) &&
+			r.AttemptID == worker.AttemptID && r.ManifestSHA256 == worker.ManifestSHA256 {
+			runs = append(runs, r)
 		}
 	}
-	slices.SortFunc(checkRuns, func(a, b book.Run) int {
-		if a.Start != b.Start {
-			if a.Start < b.Start {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(a.ID, b.ID)
+	slices.SortFunc(runs, func(a, b book.Run) int {
+		return cmp.Or(cmp.Compare(a.Start, b.Start), strings.Compare(a.ID, b.ID))
 	})
-	var checks []string
-	var lastCheckEnd int64 = worker.End
-	seenPath := map[string]bool{}
-	for _, cr := range checkRuns {
-		p := filepath.Clean(s.Checks[cr.ID].Path)
-		if cr.Start < lastCheckEnd || seenPath[p] {
-			continue
+	checks := func(sha string, after int64) (string, int64) {
+		wanted := make(map[string]bool, len(files))
+		for _, f := range files {
+			wanted[f.Path] = true
 		}
-		seenPath[p] = true
-		checks = append(checks, cr.ID)
-		lastCheckEnd = cr.End
-	}
-	if len(checks) != len(files) {
-		return book.Proof{}, false
-	}
-	var critic book.Run
-	for _, id := range slices.Sorted(maps.Keys(s.Runs)) {
-		r := s.Runs[id]
-		if r.Task == t.ID && r.Role == "critic" && r.SHA == t.SHA && r.Status == "ok" && r.Family != worker.Family && r.Start >= lastCheckEnd && (r.Verdict == "APPROVE" || r.Verdict == "DEADLOCK") && matchAttempt(r) && r.End >= critic.End {
-			critic = r
-		}
-	}
-	if critic.ID == "" {
-		return book.Proof{}, false
-	}
-	p := book.Proof{
-		Task:           t.ID,
-		Branch:         branch,
-		Main:           main,
-		Base:           base,
-		SHA:            t.SHA,
-		Worker:         worker.ID,
-		L1:             strings.Join(checks, ","),
-		L2:             critic.ID,
-		Hygiene:        t.SHA,
-		Files:          len(files),
-		AttemptID:      attemptID,
-		ManifestSHA256: manifestSHA,
-		FastTrack:      t.FastTrack,
-	}
-	if critic.Verdict == "DEADLOCK" {
-		var arb book.Run
-		for _, id := range slices.Sorted(maps.Keys(s.Runs)) {
-			r := s.Runs[id]
-			targetOK := r.ArbiterTargetRunID == critic.ID || (r.ArbiterTargetRunID == "" && !t.Stage3Required && attemptID == "")
-			if r.Task == t.ID && r.Role == "arbiter" && r.SHA == t.SHA && r.Status == "ok" && r.Family != worker.Family && r.Family != critic.Family && r.Start >= critic.End && r.Verdict == "APPROVE" && matchAttempt(r) && targetOK && r.End >= arb.End {
-				arb = r
+		var ids []string
+		for _, r := range runs {
+			if r.Role != "check" || r.SHA != sha || r.Verdict != "DONE" || r.Start < after {
+				continue
+			}
+			c := s.Checks[r.ID]
+			if wanted[c.Path] && c.SHA == sha && verify.Passed(c) {
+				delete(wanted, c.Path)
+				ids = append(ids, r.ID)
+				after = r.End
 			}
 		}
-		if arb.ID == "" {
-			return book.Proof{}, false
-		}
-		p.Arbiter = arb.ID
+		return strings.Join(ids, ","), after
 	}
-	if book.ResolveReviewPolicy(t).RequireSpecCritic {
-		var specCritic book.Run
-		for _, id := range slices.Sorted(maps.Keys(s.Runs)) {
-			r := s.Runs[id]
-			if r.Task == t.ID && r.Role == "spec_critic" && r.SHA == t.SHA && r.Status == "ok" && r.Family != worker.Family && r.Start >= lastCheckEnd && (r.Verdict == "APPROVE" || r.Verdict == "DEADLOCK") && matchAttempt(r) && r.End >= specCritic.End {
-				specCritic = r
+	l1, lastCheckEnd := checks(reviewed, worker.End)
+	reviewEnd := lastCheckEnd
+	review := func(role string) (critic, arbiter book.Run) {
+		for _, r := range runs {
+			if r.SHA != reviewed || r.Start < lastCheckEnd || r.Family == worker.Family {
+				continue
 			}
-		}
-		if specCritic.ID == "" {
-			return book.Proof{}, false
-		}
-		p.L2Spec = specCritic.ID
-		p.SharedCriticFamily = specCritic.Family == critic.Family
-		if specCritic.Verdict == "DEADLOCK" {
-			var specArb book.Run
-			for _, id := range slices.Sorted(maps.Keys(s.Runs)) {
-				r := s.Runs[id]
-				if r.Task == t.ID && r.Role == "arbiter" && r.SHA == t.SHA && r.Status == "ok" && r.Family != worker.Family && r.Family != specCritic.Family && r.Start >= specCritic.End && r.Verdict == "APPROVE" && matchAttempt(r) && r.ArbiterTargetRunID == specCritic.ID && r.End >= specArb.End {
-					specArb = r
+			if r.Role == role && (r.Verdict == "APPROVE" || r.Verdict == "DEADLOCK") {
+				critic, arbiter = r, book.Run{}
+			}
+			if r.Role == "arbiter" && critic.Verdict == "DEADLOCK" && r.Start >= critic.End && r.Verdict == "APPROVE" {
+				legacy := role == "critic" && r.ArbiterTargetRunID == "" && !t.Stage3Required && worker.AttemptID == ""
+				if r.ArbiterTargetRunID == critic.ID || legacy {
+					arbiter = r
 				}
 			}
-			if specArb.ID == "" {
-				return book.Proof{}, false
-			}
-			p.SpecArbiter = specArb.ID
 		}
+		reviewEnd = max(reviewEnd, critic.End, arbiter.End)
+		return critic, arbiter
+	}
+	critic, arb := review("critic")
+	p := book.Proof{
+		Task:              t.ID,
+		Branch:            branch,
+		Main:              main,
+		Base:              base,
+		SHA:               t.SHA,
+		Worker:            worker.ID,
+		L1:                l1,
+		L2:                critic.ID,
+		Arbiter:           arb.ID,
+		Hygiene:           t.SHA,
+		Files:             len(files),
+		AttemptID:         worker.AttemptID,
+		ManifestSHA256:    worker.ManifestSHA256,
+		FastTrack:         t.FastTrack,
+		ReviewedSHA:       t.ReviewedSHA,
+		RebasedFrom:       t.RebasedFrom,
+		RebasedReplayBase: t.RebasedReplayBase,
+		DiffSHA256:        t.DiffSHA256,
+	}
+	if book.ResolveReviewPolicy(t).RequireSpecCritic {
+		specCritic, specArb := review("spec_critic")
+		p.L2Spec, p.SpecArbiter = specCritic.ID, specArb.ID
+		p.SharedCriticFamily = specCritic.Family == critic.Family
+	}
+	if t.ReviewedSHA != "" {
+		p.RebaseL1, _ = checks(t.SHA, reviewEnd)
 	}
 	return p, release.Green(s, p)
-}
-
-func (a *attempt) releaseApproved(s book.State, p book.Proof) error {
-	a.integration.Lock()
-	defer a.integration.Unlock()
-	if err := a.change("releasing", false, func(x *book.Tx) error { a.t.Status = "releasing"; x.Put(a.t); return nil }); err != nil {
-		return err
-	}
-	p, err := release.Execute(a.ctx, s, a.Repo, p, a.Transport, a.fence)
-	if err != nil {
-		return err
-	}
-	return a.change("release", true, func(x *book.Tx) error { return release.Record(x, p) })
 }
 
 func (a *attempt) workerRun(s book.State) (book.Run, error) {
@@ -1195,13 +1191,19 @@ func (a *attempt) execute(s book.State) error {
 		}
 		return a.plan(out.Steps)
 	}
-	if spec.RequireOwnerConfirmBeforeRelease && a.Publish && (a.t.Role == "release" || a.t.Role == "recovery") && hasReleaseConfirm(s, a.t.ID, a.t.SHA) {
-		if p, ok := reconstructGreenProof(s, a.t, a.main, a.base, a.baseBranch(), a.checks()); ok {
-			if err := runtime.Inspect(a.t.Worktree, a.main, p.SHA); err != nil {
-				return err
-			}
-			return a.releaseApproved(s, p)
+	effectiveScope, err := runtime.IntersectScope(a.t.AllowedPaths, a.Scope)
+	if err != nil {
+		return err
+	}
+	if p, ok := reconstructGreenProof(s, a.t, a.main, a.base, a.baseBranch(), a.checks()); ok {
+		if err := runtime.Inspect(a.t.Worktree, a.main, p.SHA); err != nil {
+			return err
 		}
+		a.attemptID = p.AttemptID
+		return a.integrateAccepted(s, p, effectiveScope)
+	}
+	if a.t.ReviewedSHA != "" {
+		return fault.New("PROOF_INVALID", "Cannot resume the rebased candidate without its exact review and check receipts")
 	}
 	w, err := a.workerRun(s)
 	if err != nil {
@@ -1247,7 +1249,7 @@ func (a *attempt) execute(s book.State) error {
 	}
 	p.L1 = strings.Join(checks, ",")
 	reviewPolicy := book.ResolveReviewPolicy(a.t)
-	if reviewPolicy.AllowL2Skipped && !a.Publish && !a.isPostCutover(a.t) && runtime.TrivialDocsOrConfigOnly(a.t.Worktree, a.main, w.SHA) {
+	if reviewPolicy.AllowL2Skipped && !a.Publish && !a.LocalMerge && !a.isPostCutover(a.t) && runtime.TrivialDocsOrConfigOnly(a.t.Worktree, a.main, w.SHA) {
 		p.L2Skipped = true
 	} else if !reviewPolicy.RequireSpecCritic {
 		c, _, _, err := a.callWithOpts(a.ctx, callOpts{
@@ -1396,31 +1398,5 @@ func (a *attempt) execute(s book.State) error {
 	if err = runtime.Inspect(a.t.Worktree, a.main, p.SHA); err != nil {
 		return err
 	}
-	if a.t.Role == "worker" || !a.Publish {
-		return a.change("accepted", true, func(x *book.Tx) error {
-			a.t.Status = "done"
-			x.Put(a.t)
-			closeRequest := !a.Publish && (a.t.Role == "release" || a.t.Release == "unverified")
-			recordProof := closeRequest || (a.t.Role == "worker" && reviewPolicy.Row == book.ReviewRowIntermediateDual)
-			if recordProof {
-				p.At = x.At
-				p.ID = fmt.Sprintf("P%d", len(x.Proofs)+1)
-				if !release.Green(x.State, p) {
-					return fault.New("L2_PROOF", "Acceptance proof changed before recording")
-				}
-				x.Put(p)
-			}
-			if closeRequest {
-				r := a.request
-				r.Closed = x.At
-				r.Status = "done"
-				x.Put(r)
-			}
-			return nil
-		})
-	}
-	if spec.RequireOwnerConfirmBeforeRelease && !hasReleaseConfirm(s, a.t.ID, p.SHA) {
-		return a.stop("release_confirm", fmt.Sprintf("HARDENED_RELEASE · L1+L2 и аудит безопасности пройдены для %s. Подтвердить push и deploy?", p.SHA[:7]))
-	}
-	return a.releaseApproved(s, p)
+	return a.integrateAccepted(s, p, effectiveScope)
 }
