@@ -8,7 +8,7 @@ import {
   type State,
 } from "./model";
 import { postOwnerAction, specDecisionPayload } from "./owner";
-import { SpecReviewActions } from "./panels";
+import { SpecReviewActions } from "./components/SpecReviewActions";
 
 const finding: SpecFinding = {
   ID: "F1",
@@ -55,11 +55,11 @@ const reset: Decision = {
 };
 const choice = { ...reset, ID: "D2", Ref: "F1", Outcome: "selected_option", ChoiceText: "option B" };
 const decided = { ...state, Decisions: { D1: reset, D2: choice } };
-const ui = { s: state, at: 0, project: "" };
-vi.mock("./main", () => ({ useUI: () => ui }));
+const actions = (s: State) => render(
+  <SpecReviewActions reviews={actionableSpecReviews(s)} submit={s.Writable ? vi.fn() : undefined} />,
+);
 afterEach(() => {
   vi.unstubAllGlobals();
-  ui.s = state;
 });
 
 test("only latest non-pass rounds, live cap or fallback, and open owner findings", () => {
@@ -177,30 +177,32 @@ test("only active matching owner decisions suppress their own actions", () => {
 });
 
 test("owner actions render without a key; read-only snapshots cannot submit", () => {
-  const html = render(<SpecReviewActions />);
+  const html = actions(state);
   for (const text of [
     review.Project,
     review.CaseID,
-    "SR5 · Round 5/5",
-    "Снять лимит раундов (ROUND_CAP)",
-    "F1 · Requirements conflict",
+    "SR5",
+    "Раунд",
+    "5/5",
+    "Снять лимит раундов",
+    "ROUND_CAP",
+    "F1",
+    "Requirements conflict",
     "Section 3 &lt;choice&gt;",
-    "Комментарий · F1",
-    "Вариант · F1",
+    "Комментарий",
     "Одобрить",
     "Выбрать вариант",
   ])
     expect(html).toContain(text);
   // At round cap, Отклонить is omitted so owners cannot deadlock round-cap reset.
   expect(html).not.toContain("Отклонить");
-  expect(html).toMatch(/disabled="">Выбрать вариант/);
+  // The choice is an expander; the text field and validation appear on demand.
+  expect(html).toContain('aria-expanded="false">Выбрать вариант');
+  expect(html).not.toContain('name="option"');
   // Below round cap, Отклонить IS rendered.
-  ui.s = { ...state, SpecReviews: { SR2: { ...review, ID: "SR2", Round: 2 } } };
-  expect(render(<SpecReviewActions />)).toContain("Отклонить");
-  ui.s = { ...state, Writable: false };
-  expect(render(<SpecReviewActions />)).not.toContain("<button");
-  ui.s = decided;
-  expect(render(<SpecReviewActions />)).toBe("");
+  expect(actions({ ...state, SpecReviews: { SR2: { ...review, ID: "SR2", Round: 2 } } })).toContain("Отклонить");
+  expect(actions({ ...state, Writable: false })).not.toContain("<button");
+  expect(actions(decided)).toBe("");
 });
 
 test.each([
@@ -228,6 +230,8 @@ test.each([
     await postOwnerAction("decide", payload, false, {});
     expect(send).toHaveBeenCalledExactlyOnceWith("/api/decide?mode=live", {
       method: "POST",
+      credentials: "same-origin",
+      redirect: "error",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         Project: "demo",

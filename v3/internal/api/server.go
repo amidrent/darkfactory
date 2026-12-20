@@ -291,7 +291,7 @@ func ValidMiniOrigin(origin string) bool {
 
 func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
-	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self' https://web.telegram.org")
+	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self' https://web.telegram.org")
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Cache-Control", "no-store")
 	h.Set("Referrer-Policy", "no-referrer")
@@ -341,9 +341,21 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		if (r.Method != http.MethodGet && (r.Method != http.MethodHead || path != "/")) || path != "/" && !strings.HasPrefix(path, "/assets/") {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.NotFound(w, r)
 			return
+		}
+		switch path {
+		case "/manifest.webmanifest":
+			h.Set("Content-Type", "application/manifest+json; charset=utf-8")
+		case "/sw.js":
+			h.Set("Content-Type", "application/javascript; charset=utf-8")
+			h.Set("Cache-Control", "no-cache")
+		default:
+			if path != "/" && !strings.HasPrefix(path, "/assets/") && !strings.HasPrefix(path, "/icons/") {
+				http.NotFound(w, r)
+				return
+			}
 		}
 		http.StripPrefix(strings.TrimSuffix(r.URL.Path, path), http.FileServerFS(s.Assets)).ServeHTTP(w, r)
 		return

@@ -16,6 +16,7 @@ export type Row = {
   Kind?: string;
   Priority?: number;
   Options?: { Text: string; Recommended: boolean }[];
+  Reversible?: boolean;
   Auto?: number;
   Question?: string;
 };
@@ -30,6 +31,10 @@ export type Task = Row & {
   Branch?: string;
   Parent?: string;
   Preferred?: string;
+  Simplify?: boolean;
+  Simplification?: string;
+  SimplifyReason?: string;
+  SimplifiedFromSHA?: string;
   Release: string;
   Verified: string;
   Feedback: string;
@@ -77,7 +82,13 @@ export type Proof = {
   Worker?: string;
   L1?: string;
   L2?: string;
+  L2Spec?: string;
+  SimplifiedFrom?: string;
+  SimplifyFinder?: string;
+  SimplifyApply?: string;
+  SimplifyCheck?: string;
   Arbiter?: string;
+  SpecArbiter?: string;
   Hygiene?: string;
   Merge?: string;
   Push?: string;
@@ -149,9 +160,24 @@ export type SpecFinding = {
   ResolutionMarker?: string;
   Status: "open" | "still_open" | "fixed" | "dismissed";
   EvidenceRef?: string;
+  FoundBy?: string[];
+  RunIDs?: string[];
+};
+export type SpecReviewMember = {
+  RunID: string;
+  Provider?: string;
+  Family?: string;
+  Model?: string;
+  Status?: string;
+  OpenFindings?: number;
+  Summary?: string;
 };
 export type SpecReview = {
   ID: string;
+  RunID?: string;
+  PanelSize?: number;
+  PanelDegraded?: boolean;
+  Members?: SpecReviewMember[];
   CaseID: string;
   PreviousID: string;
   Project: string;
@@ -301,6 +327,13 @@ export const labels: Record<string, string> = {
   teamlead: "Тимлид",
   check: "Проверка",
   worker: "Исполнитель",
+  spec_review: "Ревью спеки",
+  simplify_finder: "Поиск упрощений",
+  simplify_apply: "Применение упрощений",
+  simplify_check: "Проверка упрощений",
+  approved: "Одобрено",
+  selected_option: "Выбран вариант",
+  rejected: "Отклонено",
   critic: "Приёмка",
   spec_critic: "Приёмка спеки",
   arbiter: "Арбитраж",
@@ -339,7 +372,7 @@ export const profiles = [
   {
     id: "feature",
     label: "Фича (feature)",
-    hint: "План → Исполнитель → L1 → слепой L2",
+    hint: "План, исполнение, L1 и слепое ревью L2",
   },
   {
     id: "hardened",
@@ -496,7 +529,7 @@ export function taskStages(
             ? "stopped"
             : "waiting_deps";
   const wModel = lastW
-    ? [lastW.Provider, lastW.Model].filter(Boolean).join(" · ") || lastW.Family
+    ? [lastW.Provider, lastW.Model].filter(Boolean).join("/") || lastW.Family
     : t.Preferred || "agy";
 
   const lastC = checkRuns.at(-1);
@@ -520,7 +553,7 @@ export function taskStages(
         ? "checking"
         : "waiting_deps";
   const cMeta = taskChecks.length
-    ? `${passedCount} ✓${failedCount ? ` · ${failedCount} ×` : ""}`
+    ? `Прошли: ${passedCount}${failedCount ? `, с ошибкой: ${failedCount}` : ""}`
     : lastC
       ? lastC.Model || "Docker L1"
       : proof?.Files
@@ -552,11 +585,11 @@ export function taskStages(
     ? "Пропущена (quick)"
     : lastR
       ? [
-          [lastR.Provider, lastR.Model].filter(Boolean).join(" · "),
+          [lastR.Provider, lastR.Model].filter(Boolean).join("/"),
           lastR.Verdict && lastR.Verdict !== "DONE" ? label(lastR.Verdict) : "",
         ]
           .filter(Boolean)
-          .join(" · ")
+          .join(", ")
       : "Codex L2";
 
   const pStatus =
@@ -571,11 +604,11 @@ export function taskStages(
             : "waiting_deps";
   const pMeta =
     t.Release === "verified_in_book"
-      ? `${proof?.ID ? proof.ID + " · " : ""}Выпуск подтверждён`
+      ? `${proof?.ID ? proof.ID + ": " : ""}Выпуск подтверждён`
       : proof && !proof.Failed
-        ? `${proof.ID} · Принято в книге`
+        ? `${proof.ID}: принято в книге`
         : proof?.Failed
-          ? `${proof.ID} · Сбой: ${proof.Failed}`
+          ? `${proof.ID}: сбой ${proof.Failed}`
           : t.Status === "done"
             ? label(t.Release || "done")
             : "Book Proof";

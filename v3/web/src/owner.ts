@@ -1,4 +1,8 @@
+import { apiURL, HttpError } from "./api";
 import type { SpecReview } from "./model";
+
+export type OwnerPath = "request" | "answer" | "decide" | "decide/revoke";
+export type Submit = (path: OwnerPath, body: object) => Promise<void>;
 
 export type FindingOutcome = "approved" | "rejected" | "selected_option";
 
@@ -27,15 +31,18 @@ export function specDecisionPayload(
 }
 
 export async function postOwnerAction(
-  path: string,
+  path: OwnerPath,
   body: object,
   demo: boolean,
   headers: Record<string, string>,
+  mini = false,
 ) {
-  const res = await fetch(`/api/${path}?mode=${demo ? "demo" : "live"}`, {
+  const res = await fetch(apiURL({ mini, mode: demo ? "demo" : "live" }, path), {
     method: "POST",
+    credentials: "same-origin",
+    redirect: "error",
     headers: { ...headers, "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-  if (!res.ok) throw Error(`HTTP ${res.status}`);
+  if (!res.ok) throw new HttpError(res.status);
 }

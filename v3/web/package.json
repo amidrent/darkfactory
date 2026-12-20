@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "tsc --noEmit && vite build",
+    "build": "tsc --noEmit && vite build && node scripts/gen-pwa-icons.mjs",
     "test": "vitest run src",
     "e2e": "playwright test"
   },

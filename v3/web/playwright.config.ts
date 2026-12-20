@@ -10,7 +10,11 @@ process.env.DF_TEST_KEY = key;
 export default defineConfig({
   testDir: "e2e",
   workers: 1,
-  use: { baseURL: "http://127.0.0.1:17313", browserName: "chromium" },
+  use: {
+    baseURL: "http://127.0.0.1:17313",
+    browserName: "chromium",
+    launchOptions: { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH },
+  },
   webServer: {
     command: "../bin/dfc serve --demo --write --addr 127.0.0.1:17313",
     url: "http://127.0.0.1:17313/",

@@ -29,6 +29,59 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+func TestPWAStatic(t *testing.T) {
+	app := Server{Host: "127.0.0.1:17313", Assets: fstest.MapFS{
+		"index.html":           {Data: []byte("<html></html>")},
+		"manifest.webmanifest": {Data: []byte("{}")},
+		"sw.js":                {Data: []byte("self.skipWaiting()")},
+		"icons/icon-192.png":   {Data: []byte("icon")},
+		"assets/app.js":        {Data: []byte("export {}")},
+		"other.js":             {Data: []byte("not public")},
+	}}
+	for _, path := range []string{"/", "/manifest.webmanifest", "/sw.js", "/icons/icon-192.png", "/assets/app.js"} {
+		for _, tc := range []struct {
+			method, host, origin, site string
+			want                       int
+		}{
+			{"GET", app.Host, "http://" + app.Host, "same-origin", 200},
+			{"HEAD", app.Host, "", "same-origin", 200},
+			{"GET", app.Host, "", "cross-site", 403},
+			{"GET", app.Host, "https://other.test", "same-origin", 403},
+			{"HEAD", "other.test", "", "same-origin", 403},
+			{"POST", app.Host, "", "same-origin", 404},
+		} {
+			r := httptest.NewRequest(tc.method, path, nil)
+			r.Host = tc.host
+			r.Header.Set("Origin", tc.origin)
+			r.Header.Set("Sec-Fetch-Site", tc.site)
+			w := httptest.NewRecorder()
+			app.ServeHTTP(w, r)
+			if w.Code != tc.want {
+				t.Errorf("%s %s %s %s: got %d, want %d", tc.method, path, tc.host, tc.site, w.Code, tc.want)
+			}
+			if w.Code != http.StatusOK {
+				continue
+			}
+			h := w.Header()
+			if !strings.Contains(h.Get("Content-Security-Policy"), "manifest-src 'self'; worker-src 'self';") ||
+				(tc.method == "HEAD") != (w.Body.Len() == 0) ||
+				path == "/manifest.webmanifest" && h.Get("Content-Type") != "application/manifest+json; charset=utf-8" ||
+				path == "/sw.js" && (h.Get("Content-Type") != "application/javascript; charset=utf-8" || h.Get("Cache-Control") != "no-cache") {
+				t.Errorf("%s %s: headers %v, body length %d", tc.method, path, h, w.Body.Len())
+			}
+		}
+	}
+	for _, path := range []string{"/other.js", "/index.html", "/icons-missing.png", "/miniapp/other.js"} {
+		r := httptest.NewRequest("GET", path, nil)
+		r.Host = app.Host
+		w := httptest.NewRecorder()
+		app.ServeHTTP(w, r)
+		if w.Code != http.StatusNotFound {
+			t.Errorf("%s: got %d, want 404", path, w.Code)
+		}
+	}
+}
+
 func TestMiniOrigin(t *testing.T) {
 	const origin = "https://mini.example.test"
 	for _, bad := range []string{"", "http://mini.example.test", "https://", "https://*.test", "https://a..test", "https://u@" + "mini.example.test", origin + "/", origin + "?", origin + "#", origin + ":65536", origin + ":"} {
