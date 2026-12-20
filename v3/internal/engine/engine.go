@@ -516,17 +516,18 @@ func (a *attempt) prepare(s book.State) error {
 		// A rework stays on the original checkout. Sibling commits must not
 		// become part of the worker's diff or the base it must have merged.
 		pinned := cmp.Or(a.t.PinnedMain, a.t.BaseAfterDeps, main)
+		stepBase := cmp.Or(a.t.BaseAfterDeps, pinned)
 		if pinned != main {
 			if a.t.Role == "recovery" {
 				return fault.New("RECOVERY_BASE", "Base moved after rollback. Inspect the failed release SHA")
 			}
 			scope, err := runtime.IntersectScope(a.t.AllowedPaths, a.Scope)
-			if err != nil || !a.rebaseEligible(scope) || !runtime.DisjointBaseAdvance("", tree, pinned, main, scope) {
+			if err != nil || !a.disjointAdvance(s, pinned, stepBase, main, scope) {
 				return fault.New("BASE_MOVED", "Base branch advanced on overlapping or unscoped paths")
 			}
 		}
 		a.main, a.t.PinnedMain = pinned, pinned
-		a.t.BaseAfterDeps = cmp.Or(a.t.BaseAfterDeps, pinned)
+		a.t.BaseAfterDeps = stepBase
 	}
 	if a.t.Worktree != tree || !runtime.Clean(tree, a.t.SHA) || a.ScopeMode != "warn" && !runtime.WithinScope(tree, a.t.BaseAfterDeps, a.t.SHA, a.Scope) {
 		return fault.New("PREPARE_TREE", "Check current SHA, cleanliness, task directory and inherited changes against scope")

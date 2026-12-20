@@ -331,6 +331,22 @@ func TestMergeQueueRequiresDeclaredAndActualDisjointness(t *testing.T) {
 			if tc != "overlapping_delta" && m.proof("T01").Merge != m.mainSHA() {
 				t.Fatal("missing landed sibling")
 			}
+			if tc == "broad_landed" || tc == "unscoped_landed" {
+				b.onWorkerDone = nil
+				m.run("T02")
+				next := m.state()
+				got, q := next.Tasks[task.ID], next.Questions["Q1"]
+				if got.Status != "waiting_owner" || got.Rework != task.Rework || got.SHA != task.SHA ||
+					q.Task != task.ID || q.Kind != "red_stop" || !strings.HasPrefix(q.Text, "BASE_MOVED") {
+					t.Fatalf("rework did not stop at prepare: task=%+v question=%+v", got, q)
+				}
+				for _, mark := range next.History {
+					if mark.At > s.Last && mark.Kind == "prepared" && mark.ID == task.ID {
+						t.Fatal("rework passed prepare despite a conflicting landed declaration")
+					}
+				}
+				m.assertRuns(task.ID, 1, 1)
+			}
 			for _, j := range b.jobs {
 				if j.DisjointRebaseEligible != (tc != "unscoped_candidate") || len(j.Scope) == 0 {
 					t.Fatalf("wrong receipt eligibility: %+v", j)

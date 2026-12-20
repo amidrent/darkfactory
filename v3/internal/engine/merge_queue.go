@@ -117,13 +117,13 @@ func (a *attempt) integrateAccepted(s book.State, p book.Proof, effectiveScope [
 
 // A task's initial SHA is not evidence it landed. Attribute declarations only
 // to actual Merge receipts within the exact interval being replayed over.
-func (a *attempt) disjointAdvance(s book.State, replayBase, curMain string, scope []string) bool {
+func (a *attempt) disjointAdvance(s book.State, pinned, replayBase, curMain string, scope []string) bool {
 	tree := a.t.Worktree
 	if !a.rebaseEligible(scope) || !runtime.DisjointBaseAdvance("", tree, replayBase, curMain, scope) {
 		return false
 	}
-	if replayBase != a.main {
-		if _, err := runtime.Git(tree, "merge-base", "--is-ancestor", a.main, curMain); err != nil {
+	if replayBase != pinned {
+		if _, err := runtime.Git(tree, "merge-base", "--is-ancestor", pinned, curMain); err != nil {
 			return false
 		}
 	}
@@ -152,7 +152,7 @@ func (a *attempt) disjointAdvance(s book.State, replayBase, curMain string, scop
 func (a *attempt) rebase(s book.State, p *book.Proof, curMain string, scope []string) (bool, error) {
 	tree := a.t.Worktree
 	stepBase := cmp.Or(a.t.BaseAfterDeps, a.main)
-	if !a.disjointAdvance(s, stepBase, curMain, scope) {
+	if !a.disjointAdvance(s, a.main, stepBase, curMain, scope) {
 		return false, a.retry("BASE_MOVED · Base branch advanced on overlapping or unscoped paths")
 	}
 	prevHead := p.SHA
