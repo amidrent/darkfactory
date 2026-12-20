@@ -34,6 +34,7 @@ import re
 import secrets
 import shlex
 import stat
+import subprocess
 import sys
 
 home_raw = pathlib.Path(sys.argv[1])
@@ -393,6 +394,66 @@ def sync_regular_file(parent_fd: int, name: str, desired: bytes, mode: int, max_
     if hashlib.sha256(existing).hexdigest() == want_sha and (st.st_mode & 0o777) == mode:
         return
     atomic_replace_dirfd(parent_fd, name, desired, mode)
+
+
+def git_identity_value(key: str, config: bytes | None = None) -> str:
+    # Read the host global config or the exact bytes checked by read_existing_regular.
+    env = {k: os.environ[k] for k in ("HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL") if k in os.environ}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="")
+    scope = ["--global", "--includes"] if config is None else ["--file", "-", "--no-includes"]
+    try:
+        result = subprocess.run(
+            ["/usr/bin/git", "--no-pager", "config", *scope, "--get", key],
+            cwd="/", env=env, input=config, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2, check=True,
+        )
+        value = result.stdout.removesuffix(b"\n").decode("utf-8")
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
+        return ""
+    if not value.strip() or re.search(r"[\x00-\x1f\x7f-\x9f]", value):
+        return ""
+    return value
+
+
+def host_gitconfig() -> bytes:
+    # With control characters rejected, Git and JSON quote backslashes and double quotes identically.
+    name = json.dumps(git_identity_value("user.name") or "Factory", ensure_ascii=False)
+    email = json.dumps(git_identity_value("user.email") or "factory@localhost", ensure_ascii=False)
+    return f"[user]\n\tname = {name}\n\temail = {email}\n".encode("utf-8")
+
+
+def is_placeholder_gitconfig(config: bytes) -> bool:
+    env = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": ""}
+    try:
+        result = subprocess.run(
+            ["/usr/bin/git", "--no-pager", "config", "--file", "-", "--no-includes", "--list", "--null"],
+            cwd="/", env=env, input=config, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2, check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    pairs: list[tuple[str, str]] = []
+    for record in result.stdout.split(b"\x00"):
+        if not record:
+            continue
+        if b"\n" not in record:
+            return False
+        key_b, val_b = record.split(b"\n", 1)
+        try:
+            pairs.append((key_b.decode("utf-8"), val_b.decode("utf-8")))
+        except UnicodeDecodeError:
+            return False
+    return sorted(pairs) == [("user.email", "factory@localhost"), ("user.name", "Factory")]
+
+
+def sync_gitconfig(h_fd: int, desired: bytes) -> None:
+    try:
+        existing, _ = read_existing_regular(h_fd, ".gitconfig")
+    except FileNotFoundError:
+        write_if_missing(h_fd, ".gitconfig", desired)
+        return
+    except OSError as exc:
+        raise SystemExit(f"FATAL: refusing symlink or untrusted .gitconfig: {exc}")
+    if existing != desired and is_placeholder_gitconfig(existing):
+        atomic_replace_dirfd(h_fd, ".gitconfig", desired, 0o600)
 
 
 def sync_codex_hooks_json(cx_fd: int, hook_script_abs: pathlib.Path) -> None:
@@ -1056,6 +1117,7 @@ home_fd, cli_root_fd = open_cli_root_from_home(home_raw, cli_root)
 try:
     default_cfg = b'{"hasSeenWelcome":true,"theme":"dark","plugins":{"agy-persist":{"enabled":true}}}\n'
     missing_agy_auth = False
+    gitconfig = host_gitconfig()
     for proj in data["projects"]:
         pid = proj["project"]
         h_fd = open_sub_dir(cli_root_fd, pid)
@@ -1164,7 +1226,7 @@ try:
             finally:
                 os.close(pi_fd)
 
-            write_if_missing(h_fd, ".gitconfig", b"[user]\n\tname = Factory\n\temail = factory@localhost\n")
+            sync_gitconfig(h_fd, gitconfig)
         finally:
             os.close(h_fd)
 finally:

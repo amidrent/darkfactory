@@ -32,8 +32,9 @@ func gitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	c.Env = []string{
 		"PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
 		"GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1", "GIT_ASKPASS=",
-		"GIT_AUTHOR_NAME=Factory", "GIT_COMMITTER_NAME=Factory",
-		"GIT_AUTHOR_EMAIL=factory@localhost", "GIT_COMMITTER_EMAIL=factory@localhost",
+	}
+	for key, value := range resolveGitIdentityCtx(ctx, dir) {
+		c.Env = append(c.Env, key+"="+value)
 	}
 	return c
 }

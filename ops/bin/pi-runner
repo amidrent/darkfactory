@@ -2045,13 +2045,45 @@ if [ -n "${CATALOG_ROOT_REAL}" ]; then
 fi
 
 if [ "${SANDBOX_MODE}" = "bwrap-rw" ]; then
+  # Resolve on the host; only the four values cross --clearenv, not its Git config.
+  valid_git_identity() {
+    local LC_ALL=C
+    [[ "$1" == *[![:space:]]* && "$1" != *[[:cntrl:]]* && "$1" != *$'\xc2'[$'\x80'-$'\x9f']* ]]
+  }
+
+  add_git_identity_pair() {
+    local author="GIT_AUTHOR_$1" committer="GIT_COMMITTER_$1" key="$2" fallback="$3"
+    local a="${!author:-}" c="${!committer:-}" var scope value
+    valid_git_identity "${a}" || a=""
+    valid_git_identity "${c}" || c=""
+    if [[ -z "${a}" || -z "${c}" ]]; then
+      local -a lookup=(/usr/bin/env -i PATH=/usr/bin:/bin GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=)
+      for var in HOME XDG_CONFIG_HOME GIT_CONFIG_GLOBAL; do
+        if [[ -v "${var}" ]]; then lookup+=("${var}=${!var}"); fi
+      done
+      lookup+=(/usr/bin/timeout 2 /usr/bin/git --no-pager -c core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.allow=never)
+      local -a args
+      for scope in repo global; do
+        if [[ "${scope}" == repo ]]; then
+          args=(-C "${CWD_REAL}" config)
+        else
+          args=(-C / config --global --includes)
+        fi
+        # NUL framing preserves trailing newlines for rejection, unlike $(...).
+        if IFS= read -r -d '' value < <("${lookup[@]}" "${args[@]}" --null --get "${key}" 2>/dev/null) && valid_git_identity "${value}"; then
+          fallback="${value}"
+          break
+        fi
+      done
+    fi
+    BWRAP_CMD+=(--setenv "${author}" "${a:-${fallback}}" --setenv "${committer}" "${c:-${fallback}}")
+  }
+
+  add_git_identity_pair NAME user.name Factory
+  add_git_identity_pair EMAIL user.email factory@localhost
   BWRAP_CMD+=(
     --setenv DF_BASE_SHA "${RUN_BASE_SHA}"
     --setenv DF3_BASE_SHA "${RUN_BASE_SHA}"
-    --setenv GIT_AUTHOR_NAME "${GIT_AUTHOR_NAME:-Factory}"
-    --setenv GIT_COMMITTER_NAME "${GIT_COMMITTER_NAME:-Factory}"
-    --setenv GIT_AUTHOR_EMAIL "${GIT_AUTHOR_EMAIL:-factory@localhost}"
-    --setenv GIT_COMMITTER_EMAIL "${GIT_COMMITTER_EMAIL:-factory@localhost}"
   )
   if [ "${CONFINED_GIT_ACTIVE}" -eq 1 ]; then
     BWRAP_CMD+=(

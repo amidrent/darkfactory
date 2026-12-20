@@ -9,6 +9,126 @@ import (
 	"testing"
 )
 
+// Exercise the controller and the standalone bwrap runner with the same inputs.
+type gitIdentityCase struct {
+	name                string
+	global              bool
+	repoName, repoEmail string
+	env                 []string
+	want                string // author name | email | committer name | email
+}
+
+func gitIdentityCases() []gitIdentityCase {
+	const host = "Test Dev|test-dev@localhost|Test Dev|test-dev@localhost"
+	const fallback = "Factory|factory@localhost|Factory|factory@localhost"
+	return []gitIdentityCase{
+		{name: "host", global: true, want: host},
+		{name: "repo", global: true, repoName: "Repo Author", repoEmail: "repo@localhost",
+			want: "Repo Author|repo@localhost|Repo Author|repo@localhost"},
+		{name: "explicit", global: true, repoName: "Repo Author", repoEmail: "repo@localhost",
+			env: []string{"GIT_AUTHOR_NAME=Test Author", "GIT_AUTHOR_EMAIL=author@localhost",
+				"GIT_COMMITTER_NAME=Test Committer", "GIT_COMMITTER_EMAIL=commit@localhost"},
+			want: "Test Author|author@localhost|Test Committer|commit@localhost"},
+		{name: "independent_fields", global: true, repoName: "Repo Author",
+			env:  []string{"GIT_AUTHOR_NAME=Test Author", "GIT_AUTHOR_EMAIL=", "GIT_COMMITTER_EMAIL=commit@localhost"},
+			want: "Test Author|test-dev@localhost|Repo Author|commit@localhost"},
+		{name: "reject_controls", global: true, repoName: "Invalid\n",
+			env: []string{"GIT_AUTHOR_NAME=Bad\rName", "GIT_COMMITTER_EMAIL=bad\n"}, want: host},
+		{name: "reject_c1_controls", global: true, repoName: "Bad\xc2\x85Name",
+			env: []string{"GIT_AUTHOR_NAME=Dev\xc2\x9b[31m", "LC_ALL=C"}, want: host},
+		{name: "utf8_name_allowed", global: true, repoName: "Andr\u00e9",
+			want: "Andr\u00e9|test-dev@localhost|Andr\u00e9|test-dev@localhost"},
+		{name: "global_disabled", global: true, env: []string{"GIT_CONFIG_GLOBAL=/dev/null"}, want: fallback},
+		{name: "fallback", want: fallback},
+	}
+}
+
+func (tc gitIdentityCase) setup(t *testing.T) (dir, base, home string) {
+	t.Helper()
+	for _, key := range []string{"GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	dir, base = repo(t)
+	for k, v := range map[string]string{"user.name": tc.repoName, "user.email": tc.repoEmail} {
+		if v != "" {
+			if _, err := Git(dir, "config", "--local", k, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	home = t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.Unsetenv("GIT_CONFIG_GLOBAL"); err != nil { // restored by t.Setenv above
+		t.Fatal(err)
+	}
+	if tc.global {
+		if err := os.WriteFile(filepath.Join(home, ".gitconfig"), []byte("[user]\nname = Test Dev\nemail = test-dev@localhost\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir, base, home
+}
+
+func TestGitCommandAndLaunchEnvGitIdentity(t *testing.T) {
+	setupLaunchEnvHC(t)
+	t.Setenv("AGENT_CATALOG_ROOT", "")
+	for _, tc := range gitIdentityCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, _, _ := tc.setup(t)
+			for _, entry := range tc.env {
+				k, v, _ := strings.Cut(entry, "=")
+				t.Setenv(k, v)
+			}
+			env, err := launchEnv(t.Context(), Interactive{Home: t.TempDir()}, Job{Tree: dir}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := strings.Join([]string{env["GIT_AUTHOR_NAME"], env["GIT_AUTHOR_EMAIL"], env["GIT_COMMITTER_NAME"], env["GIT_COMMITTER_EMAIL"]}, "|")
+			if got != tc.want || env["GIT_CONFIG_GLOBAL"] != "/dev/null" {
+				t.Errorf("launchEnv: got %q, want %q with global config disabled", got, tc.want)
+			}
+			if _, err := Git(dir, "commit", "--allow-empty", "-m", "identity probe"); err != nil {
+				t.Fatal(err)
+			}
+			got, err = Git(dir, "log", "-1", "--format=%an|%ae|%cn|%ce")
+			if err != nil || got != tc.want {
+				t.Errorf("gitCommand commit: got %q, want %q, err=%v", got, tc.want, err)
+			}
+		})
+	}
+}
+
+func TestGitIdentityGlobalSourcesWithoutTree(t *testing.T) {
+	dir, _, home := (gitIdentityCase{repoName: "Unrelated Repo"}).setup(t)
+	t.Chdir(dir)
+	// Neither the controller's own repository nor ambient Git config injections
+	// should win when the target tree is absent.
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "user.name")
+	t.Setenv("GIT_CONFIG_VALUE_0", "Unrelated Override")
+	xdg := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "git")
+	if err := os.Mkdir(xdg, 0700); err != nil {
+		t.Fatal(err)
+	}
+	check := func(path, want string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte("[user]\nname = "+want+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		for _, tree := range []string{"", filepath.Join(home, "missing"), home} {
+			if got := resolveGitIdentity(tree)["GIT_COMMITTER_NAME"]; got != want {
+				t.Errorf("tree=%q: got %q, want %q", tree, got, want)
+			}
+		}
+	}
+	check(filepath.Join(xdg, "config"), "XDG Dev")
+	override := filepath.Join(home, "override")
+	t.Setenv("GIT_CONFIG_GLOBAL", override)
+	check(override, "Global Dev")
+}
+
 func TestControllerGitCannotRunHelpers(t *testing.T) {
 	d, _ := repo(t)
 	run := func(args ...string) {

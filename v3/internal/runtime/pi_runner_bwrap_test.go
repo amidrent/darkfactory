@@ -981,6 +981,40 @@ echo "RW_CONTROL_OK"
 	})
 }
 
+func TestPiRunnerBwrapRWGitIdentity(t *testing.T) {
+	requireBwrap(t)
+	wrapper := piRunnerWrapperPath(t)
+	probe := filepath.Join(t.TempDir(), "probe-identity")
+	const script = `#!/bin/sh
+set -eu
+[ "$DF_CONFINED_GIT" = 1 ] && [ "$GIT_CONFIG_GLOBAL" = /dev/null ] || exit 1
+printf '%s|%s|%s|%s\n' "$GIT_AUTHOR_NAME" "$GIT_AUTHOR_EMAIL" "$GIT_COMMITTER_NAME" "$GIT_COMMITTER_EMAIL"
+git commit --quiet --allow-empty -m 'identity probe'
+git log -1 --format='%an|%ae|%cn|%ce'
+`
+	if err := os.WriteFile(probe, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range gitIdentityCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, base, home := tc.setup(t)
+			wt := filepath.Join(t.TempDir(), "tree")
+			if _, err := Git(dir, "worktree", "add", "-b", "probe", wt, base); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.CommandContext(t.Context(), wrapper, "--sandbox", "bwrap-rw", "--cwd", wt, "--", "probe")
+			cmd.Env = append([]string{"PATH=/usr/bin:/bin", "HOME=" + home, "PI_BIN=" + probe, "DF_BASE_SHA=" + base}, tc.env...)
+			out, err := cmd.CombinedOutput()
+			if err != nil || string(out) != tc.want+"\n"+tc.want+"\n" {
+				t.Fatalf("bwrap-rw env and commit: want %q twice, got %q, err=%v", tc.want, out, err)
+			}
+			if head, err := Git(wt, "rev-parse", "HEAD"); err != nil || head != base {
+				t.Fatalf("host HEAD changed: %q, err=%v", head, err)
+			}
+		})
+	}
+}
+
 func TestPiRunnerBwrapTerminalColorEnv(t *testing.T) {
 	requireBwrap(t)
 	wrapper := piRunnerWrapperPath(t)
