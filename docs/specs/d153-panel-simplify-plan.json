@@ -37,7 +37,7 @@
     {
       "id_ref": "D153-02",
       "title": "Parallel 2-family Stage 3 panel controller, DeepSeek author provenance, collision-free artifacts, and CLI --panel flag",
-      "dod": "Add deepseek support to specreview/session.go NormalizeFamily/attribution, implement SelectPanelSeats (2 distinct non-author families by default, --panel 1 quick-only, graceful degradation with PanelDegraded=true), concurrent bwrap-ro execution with fail-closed sibling cancellation, collision-free per-run report publication in manifest.go, collision-safe finding aggregation (disambiguating unrelated same-ID new findings while conservatively merging prior findings with FoundBy/RunIDs), and --panel CLI flag in cmd/df3/spec_review.go. Synchronize test fixtures and test concurrency, DeepSeek provenance, and degradation.",
+      "dod": "Add deepseek support to specreview/session.go NormalizeFamily/attribution, implement SelectPanelSeats (2 distinct non-author families by default, --panel 1 quick-only, graceful degradation with PanelDegraded=true), concurrent bwrap-ro execution with fail-closed sibling cancellation, collision-free per-invocation bundle directory (<caseID>/r<N>/<primaryRunID>/report.json + snapshots) with backward-compatible ResolveReviewBundle in manifest.go (plus panel->ResolveReviewBundle->Enqueue test), collision-safe finding aggregation (disambiguating unrelated same-ID new findings while conservatively merging prior findings with FoundBy/RunIDs), and --panel CLI flag in cmd/df3/spec_review.go. Synchronize test fixtures and test concurrency, DeepSeek provenance, and degradation.",
       "deps": [
         "D153-01"
       ],
@@ -59,7 +59,7 @@
     {
       "id_ref": "D153-03",
       "title": "Engine 1-shot Simplify stage with D-144 routing, closing-snapshot scope, cold crash recovery, fail-closed rollback, and --simplify enqueue idempotency",
-      "dod": "Implement 1-shot Simplify in engine/simplify.go wired into engine.go after Stage 5 approval and before integrateAccepted (reloading fresh book.State), durable SimplificationAttempted+SimplifiedFromSHA lock before Step 1, D-144-aware routing in quota.go, BaseAfterDeps and directory-prefix closingFiles computation, pre-apply foreign drift preservation, scoped apply + FastTrack recheck + full L1 + hygiene + fresh cross-family RO hunk check (with CompareBaseSHA), fenced verified rollback on Step 2 failure, cold crash recovery in reconcile.go + reconstructGreenProof, and --simplify / plan.json opt-in bound into enqueue idempotency in enqueue.go and cmd/df3/enqueue.go.",
+      "dod": "Implement 1-shot Simplify in engine/simplify.go wired into engine.go after Stage 5 approval and before integrateAccepted (reloading fresh book.State), durable SimplificationAttempted before Step 1 and SimplifyApplyStarted+SimplifiedFromSHA only after pre-apply drift check, D-144 + D-137 (filterTaskSeats + d88ExcludedFamilies) routing in quota.go (with OpenAI-only SecurityAudit negative test), BaseAfterDeps and directory-prefix closingFiles computation, fail-closed pre-apply foreign drift preservation (never git clean/reset, never integrateAccepted), scoped apply + FastTrack recheck + full L1 + hygiene + fresh cross-family RO hunk check (with CompareBaseSHA), fenced verified rollback on Step 2 failure, cold crash recovery in reconcile.go (distinguishing pre-apply vs post-apply crash) + reconstructGreenProof, and --simplify / plan.json opt-in bound into enqueue idempotency in enqueue.go and cmd/df3/enqueue.go.",
       "deps": [
         "D153-01"
       ],
@@ -68,6 +68,7 @@
         "v3/internal/engine/simplify_test.go",
         "v3/internal/engine/engine.go",
         "v3/internal/engine/quota.go",
+        "v3/internal/engine/quota_test.go",
         "v3/internal/engine/reconcile.go",
         "v3/internal/engine/merge_queue.go",
         "v3/internal/engine/enqueue.go",
