@@ -12,19 +12,19 @@ import (
 	"sort"
 )
 
-type queryContext interface {
-	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+// eventChain advances independently of decoded state during prefix verification.
+type eventChain struct {
+	last int64
+	head string
 }
 
 // eventsIndex owns its replay state independently of Book.live. Only sequences
 // with projected events need a count; the slice is ordered by (Seq, Idx).
 type eventsIndex struct {
+	eventChain
 	s      State
-	last   int64
-	head   string
 	events []notify.Event
 	counts map[int64]int
-	schema int // schema_version at verification, independent of Book.replay
 }
 
 func validCursorShape(seq int64, idx int) bool {
@@ -34,6 +34,11 @@ func validCursorShape(seq int64, idx int) bool {
 // EventsSince extends the verified projection through the current head and
 // returns a <=64 KiB page strictly after the cursor, or the bootstrap suffix.
 func (b *Book) EventsSince(afterSeq int64, afterIdx int, limit int) (notify.Response, error) {
+	return b.EventsSinceContext(context.Background(), afterSeq, afterIdx, limit)
+}
+
+// EventsSinceContext allows cancellation while waiting for or scanning the Book.
+func (b *Book) EventsSinceContext(ctx context.Context, afterSeq int64, afterIdx int, limit int) (notify.Response, error) {
 	if b == nil || b.db == nil {
 		return notify.Response{}, ErrDenied
 	}
@@ -44,12 +49,11 @@ func (b *Book) EventsSince(afterSeq int64, afterIdx int, limit int) (notify.Resp
 	if !validCursorShape(afterSeq, afterIdx) {
 		return notify.Response{}, notify.ErrInvalidCursor
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if err := b.syncEventsIndexLocked(context.Background()); err != nil {
+	idx, err := b.lockEventsIndex(ctx)
+	if err != nil {
 		return notify.Response{}, err
 	}
-	idx := b.events
+	defer b.unlockEventsIndex()
 	headSeq := int64(idx.s.Seq)
 	after := notify.Cursor{Seq: afterSeq, Idx: afterIdx}
 	// Both notify builders copy the selected events into caller-owned slices.
@@ -79,88 +83,190 @@ func EventsSinceFile(ctx context.Context, path string, afterSeq int64, afterIdx 
 	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0600 {
 		return notify.Response{}, errors.New("unsafe database")
 	}
-	uri := url.URL{Scheme: "file", Path: abs, RawQuery: "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)"}
-	db, err := sql.Open("sqlite", uri.String())
+	db, err := openEventsDB(abs)
 	if err != nil {
 		return notify.Response{}, err
 	}
 	defer db.Close()
-	db.SetMaxOpenConns(1)
 	return eventsSinceQuery(ctx, db, afterSeq, afterIdx, limit)
+}
+
+func openEventsDB(path string) (*sql.DB, error) {
+	uri := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)&vfs=unix"}
+	db, err := sql.Open("sqlite", uri.String())
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	return db, nil
+}
+
+func (b *Book) eventsReader() (*sql.DB, error) {
+	b.eventsDBMu.Lock()
+	defer b.eventsDBMu.Unlock()
+	if b.eventsClosed {
+		return nil, ErrDenied
+	}
+	if b.path == "" {
+		return b.db, nil // Books constructed directly around an existing pool
+	}
+	if b.eventsDB == nil {
+		db, err := openEventsDB(b.path)
+		if err != nil {
+			return nil, err
+		}
+		b.eventsDB = db
+	}
+	return b.eventsDB, nil
+}
+
+func (b *Book) eventsConn(ctx context.Context) (*sql.Conn, error) {
+	db, err := b.eventsReader()
+	if err != nil {
+		return nil, err
+	}
+	if b.tracked {
+		if _, err := validateExistingFilePath(b.path, &b.fileID); err != nil {
+			return nil, ErrDenied
+		}
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if b.tracked {
+		if err := conn.Raw(b.verifyEventsConn); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+	}
+	return conn, nil
 }
 
 // InspectCursor validates a cursor against the same verified projection used
 // by EventsSince. A well-formed but out-of-range cursor still gets a bootstrap.
 func (b *Book) InspectCursor(seq int64, idx int) (headSeq int64, bootstrap notify.Cursor, err error) {
+	return b.InspectCursorContext(context.Background(), seq, idx)
+}
+
+// InspectCursorContext shares the cancellable scan and index with EventsSinceContext.
+func (b *Book) InspectCursorContext(ctx context.Context, seq int64, idx int) (headSeq int64, bootstrap notify.Cursor, err error) {
 	if b == nil || b.db == nil {
 		return 0, notify.Cursor{}, ErrDenied
 	}
 	if !validCursorShape(seq, idx) {
 		return 0, notify.Cursor{}, notify.ErrInvalidCursor
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if err := b.syncEventsIndexLocked(context.Background()); err != nil {
+	index, err := b.lockEventsIndex(ctx)
+	if err != nil {
 		return 0, notify.Cursor{}, err
 	}
-	headSeq = int64(b.events.s.Seq)
-	bootstrap = notify.BootstrapCursor(headSeq, b.events.counts[headSeq])
-	if !notify.ValidCursorForSeq(notify.Cursor{Seq: seq, Idx: idx}, headSeq, b.events.counts[seq]) {
+	defer b.unlockEventsIndex()
+	headSeq = int64(index.s.Seq)
+	bootstrap = notify.BootstrapCursor(headSeq, index.counts[headSeq])
+	if !notify.ValidCursorForSeq(notify.Cursor{Seq: seq, Idx: idx}, headSeq, index.counts[seq]) {
 		return headSeq, bootstrap, notify.ErrInvalidCursor
 	}
 	return headSeq, bootstrap, nil
 }
 
-func eventRows(ctx context.Context, db queryContext, after int) (*sql.Rows, error) {
-	const query = `SELECT seq,ts,entity_type,entity_id,event_kind,payload_json,sha256_prev,sha256 FROM book_events`
-	if after == 0 {
-		// A genesis scan must also reject any non-positive sequence numbers.
-		return db.QueryContext(ctx, query+` ORDER BY seq`)
+// Hold the slot until the caller has copied its response out of the index.
+func (b *Book) lockEventsIndex(ctx context.Context) (*eventsIndex, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	return db.QueryContext(ctx, query+` WHERE seq > ? ORDER BY seq`, after)
+	b.eventsInitOnce.Do(func() { b.eventsSem = make(chan struct{}, 1) })
+	select {
+	case b.eventsSem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if err := b.syncEventsIndex(ctx); err != nil {
+		b.unlockEventsIndex()
+		// A canceled transaction may also surface as sql.ErrTxDone or a driver error.
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	return b.events, nil
 }
 
-// syncEventsIndexLocked runs under b.mu. Check the prefix and read the tail in
-// one SQLite snapshot, without taking the writer lock on an immediate-mode DB.
-func (b *Book) syncEventsIndexLocked(ctx context.Context) error {
-	idx := b.events
-	b.events = nil // publish only after a complete scan; applyPatch mutates maps
-	tx, err := b.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+func (b *Book) unlockEventsIndex() { <-b.eventsSem }
+
+func eventRows(ctx context.Context, tx *sql.Tx) (*sql.Rows, error) {
+	return tx.QueryContext(ctx, `SELECT seq,ts,entity_type,entity_id,event_kind,payload_json,sha256_prev,sha256 FROM book_events ORDER BY seq`)
+}
+
+// Never trust the stored head or the schema alone. Recompute the entire chain
+// without decoding any cached patches, leaving rows positioned before the tail.
+func (b *Book) verifyEventsPrefix(rows *sql.Rows) (bool, error) {
+	var chain eventChain
+	for seq := 1; seq <= b.events.s.Seq; seq++ {
+		if !rows.Next() {
+			return false, rows.Err()
+		}
+		if _, err := chain.verify(rows, seq); err != nil {
+			return false, err
+		}
+		if seq == 1 && b.afterEventsPrefixRow != nil {
+			b.afterEventsPrefixRow()
+		}
+	}
+	return chain == b.events.eventChain, nil
+}
+
+func (b *Book) eventTail(ctx context.Context, tx *sql.Tx) (*sql.Rows, error) {
+	rows, err := eventRows(ctx, tx)
+	if err != nil || b.events == nil {
+		return rows, err
+	}
+	match, err := b.verifyEventsPrefix(rows)
+	if match {
+		return rows, nil
+	}
+	closeErr := rows.Close()
+	if ctx.Err() != nil {
+		return nil, ctx.Err() // the cached state has not been touched
+	}
+	b.events = nil
+	if err != nil {
+		return nil, err
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	// A valid shorter or different chain needs a fresh replay in this snapshot.
+	return eventRows(ctx, tx)
+}
+
+func (b *Book) syncEventsIndex(ctx context.Context) error {
+	conn, err := b.eventsConn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-
-	// The head hash alone cannot reveal an edit to an earlier payload. A
-	// dropped (even subsequently restored) append-only trigger changes the
-	// schema version. Never reuse a prefix while any guard is missing.
-	var schema int
-	var guarded bool
-	if err := tx.QueryRowContext(ctx, `SELECT schema_version,
-		(SELECT count(*) = 3 FROM sqlite_schema WHERE type='trigger' AND tbl_name='book_events'
-		 AND name IN ('sequential','immutable','permanent')) FROM pragma_schema_version`).Scan(&schema, &guarded); err != nil {
-		return err
-	}
-	if idx != nil && idx.s.Seq > 0 {
-		var hash string
-		err := tx.QueryRowContext(ctx, `SELECT sha256 FROM book_events WHERE seq = ?`, idx.s.Seq).Scan(&hash)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		if err != nil || hash != idx.head || !guarded || schema != idx.schema {
-			idx = nil
-		}
-	}
-	if idx == nil {
-		idx = &eventsIndex{counts: make(map[int64]int)}
-	}
-	idx.schema = schema
-	rows, err := eventRows(ctx, tx, idx.s.Seq)
+	rows, err := b.eventTail(ctx, tx)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
+	idx := b.events
+	if idx == nil {
+		idx = &eventsIndex{counts: make(map[int64]int)}
+	}
 	for rows.Next() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Applying a tail patch mutates maps. Republish only after commit.
+		b.events = nil
 		evts, err := idx.advance(rows, true)
 		if err != nil {
 			return err
@@ -263,7 +369,7 @@ func buildTxInput(seq int64, atMs int64, prevExisted map[string]bool, prevStatus
 	return in
 }
 
-func eventsSinceQuery(ctx context.Context, db queryContext, afterSeq int64, afterIdx int, limit int) (notify.Response, error) {
+func eventsSinceQuery(ctx context.Context, db *sql.DB, afterSeq int64, afterIdx int, limit int) (notify.Response, error) {
 	if limit <= 0 {
 		return notify.Response{}, notify.ErrInvalidLimit
 	}
@@ -276,7 +382,12 @@ func eventsSinceQuery(ctx context.Context, db queryContext, afterSeq int64, afte
 	isBootstrap := afterSeq == 0 && afterIdx == 0
 	recentCap := min(limit, notify.MaxRecentEvents)
 
-	rows, err := eventRows(ctx, db, 0)
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return notify.Response{}, err
+	}
+	defer tx.Rollback()
+	rows, err := eventRows(ctx, tx)
 	if err != nil {
 		return notify.Response{}, err
 	}
@@ -332,6 +443,9 @@ func eventsSinceQuery(ctx context.Context, db queryContext, afterSeq int64, afte
 	if err := rows.Err(); err != nil {
 		return notify.Response{}, err
 	}
+	if err := tx.Commit(); err != nil {
+		return notify.Response{}, err
+	}
 
 	headSeq := int64(replay.s.Seq)
 	if isBootstrap {
@@ -344,18 +458,30 @@ func eventsSinceQuery(ctx context.Context, db queryContext, afterSeq int64, afte
 	return notify.BuildIncrementalResponse(afterCur, headSeq, collected, hasMoreAfterLimit), nil
 }
 
-// advance verifies and applies one row. Stateless file reads can skip projection
-// outside the requested page, but must still verify and apply every patch.
-func (idx *eventsIndex) advance(rows *sql.Rows, project bool) ([]notify.Event, error) {
+// verify is shared by hash-only prefix checks and full replay. The returned
+// payload is borrowed from rows and must be consumed before the next Next.
+func (c *eventChain) verify(rows *sql.Rows, expectedSeq int) (sql.RawBytes, error) {
 	var seq int
 	var m Mark
 	var typ, prev, hash string
-	var p []byte
+	var p sql.RawBytes
 	if err := rows.Scan(&seq, &m.At, &typ, &m.ID, &m.Kind, &p, &prev, &hash); err != nil {
 		return nil, fmt.Errorf("%w: scan: %v", notify.ErrBookCorrupt, err)
 	}
-	if seq != idx.s.Seq+1 || m.At <= idx.last || prev != idx.head || digest(seq, m, typ, prev, p) != hash {
+	if seq != expectedSeq || m.At <= c.last || prev != c.head || digest(seq, m, typ, prev, p) != hash {
 		return nil, fmt.Errorf("%w: broken book chain at seq %d", notify.ErrBookCorrupt, seq)
+	}
+	c.last, c.head = m.At, hash
+	return p, nil
+}
+
+// advance verifies and applies one row. Stateless file reads can skip projection
+// outside the requested page, but must still verify and apply every patch.
+func (idx *eventsIndex) advance(rows *sql.Rows, project bool) ([]notify.Event, error) {
+	seq := idx.s.Seq + 1
+	p, err := idx.verify(rows, seq)
+	if err != nil {
+		return nil, err
 	}
 	_, patch, err := decodePatch(p)
 	if err != nil {
@@ -383,13 +509,11 @@ func (idx *eventsIndex) advance(rows *sql.Rows, project bool) ([]notify.Event, e
 	}
 	var evts []notify.Event
 	if project && (len(patch.Tasks) > 0 || len(patch.Questions) > 0 || len(patch.SpecReviews) > 0) {
-		txIn := buildTxInput(int64(seq), m.At, prevExisted, prevStatus, idx.s, patch)
+		txIn := buildTxInput(int64(seq), idx.last, prevExisted, prevStatus, idx.s, patch)
 		evts = notify.ProjectTx(txIn, Sensitive)
 	}
 	idx.s.Seq = seq
-	idx.s.Last = m.At
-	idx.last = m.At
-	idx.head = hash
+	idx.s.Last = idx.last
 	if seq%256 == 0 {
 		trim(idx.s, idx.last)
 	}

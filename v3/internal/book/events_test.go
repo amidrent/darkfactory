@@ -268,6 +268,30 @@ func TestEventsSinceTamperRejectionBeforeAtAndAfterCursor(t *testing.T) {
 		return b
 	}
 
+	t.Run("inert_trigger_unchanged_schema_and_head", func(t *testing.T) {
+		b := seedBook(t)
+		if _, err := b.db.Exec(`DROP TRIGGER immutable;
+			CREATE TRIGGER immutable BEFORE UPDATE ON book_events BEGIN SELECT 1; END`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.EventsSince(0, 0, 50); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := b.InspectCursor(3, 0); err != nil {
+			t.Fatal(err)
+		}
+		// Only the payload changes after warmup, not the schema or any stored hash.
+		if _, err := b.db.Exec(`UPDATE book_events SET payload_json = replace(CAST(payload_json AS TEXT), 'Task T1', 'Tampered') WHERE seq = 1`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.EventsSince(3, 0, 50); !errors.Is(err, notify.ErrBookCorrupt) {
+			t.Errorf("EventsSince accepted warm prefix tamper: %v", err)
+		}
+		if _, _, err := b.InspectCursor(3, 0); !errors.Is(err, notify.ErrBookCorrupt) {
+			t.Errorf("InspectCursor accepted prefix tamper: %v", err)
+		}
+	})
+
 	t.Run("tampered_seq_before_afterSeq", func(t *testing.T) {
 		b := seedBook(t)
 		if _, err := b.db.Exec(`DROP TRIGGER immutable; UPDATE book_events SET payload_json = replace(CAST(payload_json AS TEXT), 'Task T1', 'Tampered') WHERE seq = 1`); err != nil {
@@ -802,6 +826,57 @@ func TestInspectCursorIndexRechecksHistory(t *testing.T) {
 	}
 }
 
+func TestEventsSinceIndexReplacedChain(t *testing.T) {
+	b, path := openTestEventsBook(t)
+	for i := 1; i <= 3; i++ {
+		if err := appendDoneEvent(b, i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writer, err := OpenExisting(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if _, err := b.db.Exec(`DROP TRIGGER permanent;
+		CREATE TRIGGER permanent BEFORE DELETE ON book_events BEGIN SELECT 1; END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.EventsSince(0, 0, 50); err != nil {
+		t.Fatal(err)
+	}
+	// Replace every row, preserving the schema, chain length and timestamps.
+	// The writer has never replayed the original chain.
+	if _, err := b.db.Exec(`DELETE FROM book_events`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 3; i++ {
+		if err := writer.Change(int64(i*1000), "done", func(x *Tx) error {
+			x.Put(Task{ID: fmt.Sprintf("R%d", i), Status: "done", FastTrack: true})
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A write after the first row must not leak into the replacement replay.
+	var writeErr error
+	b.afterEventsPrefixRow = sync.OnceFunc(func() { writeErr = appendDoneEvent(writer, 4) })
+	if head, cur, err := b.InspectCursor(1, 1); err != nil || head != 3 || cur != (notify.Cursor{Seq: 3, Idx: 1}) {
+		t.Fatalf("replacement cursor: %d %v %v", head, cur, err)
+	}
+	if writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	got, err := b.EventsSince(0, 0, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := EventsSinceFile(t.Context(), path, 0, 0, 50)
+	if err != nil || got.HeadSeq != 4 || len(got.RecentEvents) != 7 || !reflect.DeepEqual(got, want) || len(b.events.s.Tasks) != 4 {
+		t.Fatalf("after replacement: cached %+v; file %+v %v", got, want, err)
+	}
+}
+
 func TestEventsSinceIndexTruncatedHead(t *testing.T) {
 	b, path := openTestEventsBook(t)
 	for i := 1; i <= 3; i++ {
@@ -823,6 +898,143 @@ func TestEventsSinceIndexTruncatedHead(t *testing.T) {
 	want, err := EventsSinceFile(context.Background(), path, 0, 0, 50)
 	if err != nil || got.HeadSeq != 1 || !reflect.DeepEqual(got, want) {
 		t.Fatalf("after truncation: cached %+v; file %+v %v", got, want, err)
+	}
+}
+
+func TestEventsSinceReaderLifecycle(t *testing.T) {
+	b, path := openTestEventsBook(t)
+	existing, err := OpenExisting(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer existing.Close()
+	for _, reader := range []*Book{b, existing} {
+		if reader.eventsDB != nil || reader.path != path {
+			t.Fatal("expected a lazy events reader bound to the Book path")
+		}
+		if _, _, err := reader.InspectCursorContext(t.Context(), 0, 0); err != nil {
+			t.Fatal(err)
+		}
+		db := reader.eventsDB
+		if db == nil || db == reader.db || db.Stats().MaxOpenConnections != 1 {
+			t.Fatal("expected a separate single-connection pool")
+		}
+		var queryOnly int
+		if err := db.QueryRow(`PRAGMA query_only`).Scan(&queryOnly); err != nil || queryOnly != 1 {
+			t.Fatalf("query_only=%d: %v", queryOnly, err)
+		}
+		reader.Close()
+		if reader.eventsDB != nil || db.Stats().OpenConnections != 0 {
+			t.Fatal("events pool still open after Close")
+		}
+		if _, err := reader.EventsSince(0, 0, 1); !errors.Is(err, ErrDenied) {
+			t.Fatalf("EventsSince after Close: %v", err)
+		}
+		if _, _, err := reader.InspectCursor(0, 0); !errors.Is(err, ErrDenied) {
+			t.Fatalf("InspectCursor after Close: %v", err)
+		}
+	}
+}
+
+func TestEventsSinceReaderRejectsDifferentBook(t *testing.T) {
+	b, _ := openTestEventsBook(t)
+	_, otherPath := openTestEventsBook(t)
+	// Simulate a different SQLite handle at lazy open despite a matching path.
+	var err error
+	b.eventsDB, err = openEventsDB(otherPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.EventsSince(0, 0, 50); !errors.Is(err, ErrDenied) {
+		t.Fatalf("read through a mismatched Book connection: %v", err)
+	}
+}
+
+// Signal when the waiter evaluates ctx.Done in the slot acquisition select.
+type eventsWaitContext struct {
+	context.Context
+	waiting func()
+}
+
+func (c eventsWaitContext) Done() <-chan struct{} {
+	c.waiting()
+	return c.Context.Done()
+}
+
+func awaitEventsTest[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case result := <-ch:
+		return result
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for events test barrier")
+		var zero T
+		return zero
+	}
+}
+
+func TestEventsSinceScanIsolationAndCancellation(t *testing.T) {
+	b, _ := openTestEventsBook(t)
+	for i := 1; i <= 3; i++ {
+		if err := appendDoneEvent(b, i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := b.EventsSince(0, 0, 50); err != nil {
+		t.Fatal(err)
+	}
+	warm := b.events
+	if err := appendDoneEvent(b, 4); err != nil {
+		t.Fatal(err)
+	}
+	paused, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	b.afterEventsPrefixRow = sync.OnceFunc(func() {
+		close(paused)
+		<-resume
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	scanDone := make(chan error, 1)
+	go func() {
+		_, err := b.EventsSinceContext(ctx, 0, 0, 50)
+		scanDone <- err
+	}()
+	awaitEventsTest(t, paused)
+
+	// Both the scan slot and the SQLite read transaction are still held.
+	viewDone := make(chan error, 1)
+	go func() {
+		_, err := b.View(0)
+		viewDone <- err
+	}()
+	if err := awaitEventsTest(t, viewDone); err != nil {
+		t.Fatal(err)
+	}
+	for _, wait := range []func(context.Context) error{
+		func(ctx context.Context) error { _, err := b.EventsSinceContext(ctx, 0, 0, 1); return err },
+		func(ctx context.Context) error { _, _, err := b.InspectCursorContext(ctx, 1, 0); return err },
+	} {
+		waiting, done := make(chan struct{}), make(chan error, 1)
+		wctx, stop := context.WithCancel(t.Context())
+		go func() { done <- wait(eventsWaitContext{wctx, sync.OnceFunc(func() { close(waiting) })}) }()
+		awaitEventsTest(t, waiting)
+		stop()
+		if err := awaitEventsTest(t, done); !errors.Is(err, context.Canceled) {
+			t.Fatalf("waiting for scan slot: %v", err)
+		}
+	}
+	cancel()
+	release()
+	if err := awaitEventsTest(t, scanDone); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel during prefix verification: %v", err)
+	}
+	if b.events != warm || warm.s.Seq != 3 {
+		t.Fatal("prefix cancellation evicted or mutated the warm cache")
+	}
+	if resp, err := b.EventsSince(1, 0, 50); err != nil || len(resp.Events) != 3 || b.events != warm {
+		t.Fatalf("retry after cancellation: %+v %v", resp, err)
 	}
 }
 
@@ -858,20 +1070,26 @@ func TestEventsSinceIndexConcurrent(t *testing.T) {
 	wg.Wait()
 }
 
-// Run with DF_BOOK_EVENTS_BENCH_DB set and -benchtime=1x to time the second
-// poll on a real Book. Use a query-only connection, not the read-write Open.
+// Run with DF_LIVE_BOOK and -benchtime=2x. Never use the read-write Open on
+// the live Book; both pools here are read-only and query-only.
 func BenchmarkEventsSinceLive(b *testing.B) {
-	path := os.Getenv("DF_BOOK_EVENTS_BENCH_DB")
+	path := os.Getenv("DF_LIVE_BOOK")
 	if path == "" {
-		b.Skip("set DF_BOOK_EVENTS_BENCH_DB to an existing Book")
+		path = os.Getenv("DF_BOOK_EVENTS_BENCH_DB")
 	}
-	uri := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)"}
-	db, err := sql.Open("sqlite", uri.String())
+	if path == "" {
+		b.Skip("set DF_LIVE_BOOK to an existing Book")
+	}
+	id, err := validateExistingFilePath(path, nil)
 	if err != nil {
 		b.Fatal(err)
 	}
-	db.SetMaxOpenConns(1)
-	live := &Book{db: db}
+	db, err := openEventsDB(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	acquireBookFDRef(id)
+	live := &Book{db: db, path: path, fileID: id, tracked: true}
 	defer live.Close()
 	start := time.Now()
 	resp, err := live.EventsSince(0, 0, notify.DefaultLimit)
@@ -879,11 +1097,17 @@ func BenchmarkEventsSinceLive(b *testing.B) {
 		b.Fatal(err)
 	}
 	b.Logf("cold=%v head=%d projected=%d", time.Since(start), resp.HeadSeq, len(live.events.events))
+	warm := make([]time.Duration, 0, 2)
 	for b.Loop() {
+		start := time.Now()
 		if _, err := live.EventsSince(0, 0, notify.DefaultLimit); err != nil {
 			b.Fatal(err)
 		}
+		if len(warm) < cap(warm) {
+			warm = append(warm, time.Since(start))
+		}
 	}
+	b.Logf("warm=%v head=%d projected=%d", warm, live.events.s.Seq, len(live.events.events))
 }
 
 func TestOpenExisting(t *testing.T) {

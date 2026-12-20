@@ -602,7 +602,7 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			deny()
 			return
 		}
-		s.serveFactoryEvents(w, db, q)
+		s.serveFactoryEvents(w, r, db, q)
 		return
 	}
 	var scorecardWindow scorecard.Window
@@ -746,7 +746,7 @@ func writeJSONError(w http.ResponseWriter, code int, errCode string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": errCode})
 }
 
-func (s Server) serveFactoryEvents(w http.ResponseWriter, db *book.Book, q url.Values) {
+func (s Server) serveFactoryEvents(w http.ResponseWriter, r *http.Request, db *book.Book, q url.Values) {
 	if q.Has("consumer") {
 		vals := q["consumer"]
 		if len(vals) != 1 || !notify.ValidConsumer(vals[0]) {
@@ -782,7 +782,7 @@ func (s Server) serveFactoryEvents(w http.ResponseWriter, db *book.Book, q url.V
 		}
 		after = parsed
 	}
-	resp, err := db.EventsSince(after.Seq, after.Idx, limit)
+	resp, err := db.EventsSinceContext(r.Context(), after.Seq, after.Idx, limit)
 	if err != nil {
 		switch {
 		case errors.Is(err, notify.ErrInvalidCursor):

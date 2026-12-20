@@ -1768,7 +1768,7 @@ func (s Server) handleFactoryEvents(w http.ResponseWriter, r *http.Request) {
 	var resp notify.Response
 	switch {
 	case s.Book != nil:
-		resp, err = s.Book.EventsSince(after.Seq, after.Idx, limit)
+		resp, err = s.Book.EventsSinceContext(r.Context(), after.Seq, after.Idx, limit)
 	case s.ReadOnlyPath != "":
 		resp, err = book.EventsSinceFile(r.Context(), s.ReadOnlyPath, after.Seq, after.Idx, limit)
 	default:
@@ -1890,7 +1890,7 @@ func (s Server) handleFactoryEventsAck(w http.ResponseWriter, r *http.Request) {
 	sigID := deliverySignalID(req.Consumer)
 	var writeErr error
 	for range 3 {
-		headSeq, bootstrapCur, inspectErr := s.Book.InspectCursor(cur.Seq, cur.Idx)
+		headSeq, bootstrapCur, inspectErr := s.Book.InspectCursorContext(r.Context(), cur.Seq, cur.Idx)
 		if inspectErr != nil {
 			switch {
 			case errors.Is(inspectErr, notify.ErrInvalidCursor):
@@ -2197,7 +2197,7 @@ func (p *WebhookPump) Step(ctx context.Context) error {
 	sig := st.Signals[sigID]
 	if sig.ID == "" {
 		for range 5 {
-			resp, bErr := p.book.EventsSince(0, 0, 1)
+			resp, bErr := p.book.EventsSinceContext(ctx, 0, 0, 1)
 			if bErr != nil {
 				p.log("dfc bridge webhook: error=BOOTSTRAP_FAILED")
 				return bErr
@@ -2263,7 +2263,7 @@ func (p *WebhookPump) Step(ctx context.Context) error {
 			}
 			after = notify.Cursor{Seq: 1, Idx: 0}
 		}
-		resp, eErr := p.book.EventsSince(after.Seq, after.Idx, notify.MaxLimit)
+		resp, eErr := p.book.EventsSinceContext(ctx, after.Seq, after.Idx, notify.MaxLimit)
 		if eErr != nil {
 			if errors.Is(eErr, notify.ErrBookCorrupt) {
 				p.log("dfc bridge webhook: error=BOOK_CORRUPT")

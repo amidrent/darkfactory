@@ -162,14 +162,23 @@ type State struct {
 }
 type Book struct {
 	db        *sql.DB
+	path      string
 	mu        sync.Mutex
 	live      State
 	head      string
-	events    *eventsIndex
 	schema    int
 	fileID    fileIdentity
 	tracked   bool
 	closeOnce sync.Once
+
+	// Event scans serialize with each other, never with View or Change.
+	eventsInitOnce       sync.Once
+	eventsSem            chan struct{}
+	events               *eventsIndex
+	eventsDBMu           sync.Mutex // protects lazy pool creation and shutdown only
+	eventsDB             *sql.DB
+	eventsClosed         bool
+	afterEventsPrefixRow func() // test hook after the first verified prefix row
 }
 type Tx struct {
 	State
@@ -1406,6 +1415,21 @@ func defaultInspectSQLiteConnReadOnly(conn driver.Conn) (bool, error) {
 	return checker.IsReadOnly("main")
 }
 
+// Lazy opens and reconnects must read the same file as View and Change. A
+// pathname check alone cannot establish which file SQLite actually opened.
+func (b *Book) verifyEventsConn(raw any) error {
+	dc, ok := raw.(driver.Conn)
+	if !ok || inspectSQLiteConnMainFD == nil {
+		return ErrDenied
+	}
+	fd, moved, err := inspectSQLiteConnMainFD(dc)
+	var st unix.Stat_t
+	if err != nil || moved || fstatBookFD(fd, &st) != nil || (fileIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino)}) != b.fileID {
+		return ErrDenied
+	}
+	return nil
+}
+
 func verifyOpenBookConn(db *sql.DB, dir, abs string, dirID, fileID fileIdentity, excludeFD int) (connOpened bool, connID fileIdentity, connIDKnown bool, err error) {
 	conn, err := db.Conn(context.Background())
 	if err != nil {
@@ -1772,7 +1796,7 @@ func Open(path string) (*Book, error) {
 	if e = ensureBookObjects(db); e != nil {
 		return nil, e
 	}
-	b := &Book{db: db, fileID: fileID, tracked: true}
+	b := &Book{db: db, path: abs, fileID: fileID, tracked: true}
 	tracked = false
 	return b, nil
 }
@@ -1884,7 +1908,7 @@ func OpenExisting(path string) (*Book, error) {
 	if e = ensureBookObjects(db); e != nil {
 		return nil, e
 	}
-	b := &Book{db: db, fileID: fileID, tracked: true}
+	b := &Book{db: db, path: abs, fileID: fileID, tracked: true}
 	tracked = false
 	return b, nil
 }
@@ -1893,6 +1917,14 @@ func (b *Book) Close() {
 		return
 	}
 	b.closeOnce.Do(func() {
+		b.eventsDBMu.Lock()
+		b.eventsClosed = true
+		edb := b.eventsDB
+		b.eventsDB = nil
+		b.eventsDBMu.Unlock()
+		if edb != nil {
+			_ = edb.Close()
+		}
 		if b.db != nil {
 			_ = b.db.Close()
 		}
