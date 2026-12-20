@@ -1,0 +1,82 @@
+{
+  "plan_id": "wave2-b-parallelism-v1",
+  "project": "darkfactory",
+  "profile": "feature",
+  "outcome": "Eliminate false BASE_MOVED invalidation for disjoint AllowedPaths tasks, add a serialized per-project Disjoint-AllowedPaths Merge Queue with mechanical git rebase + bit-identical diff digest + fast post-rebase L1 + immutable rebased book.Proof, add fail-closed automatic Worktree GC, and scale active fleet slots to 4 (global 8) with local_merge opt-in and Diamond Plan guidance (D-142).",
+  "spec_path": "docs/specs/wave2-b-parallelism-spec.md",
+  "tickets": [
+    {
+      "id_ref": "W2B-01",
+      "title": "W2B-01: Disjoint base-advance runtime gate, streaming DiffDigest & rebased book.Proof contract (D-142)",
+      "dod": "Per docs/specs/wave2-b-parallelism-spec.md (§3.1, W2B-01): (1) In v3/internal/runtime/gates.go, add PathsDisjointFromScope(changed, scope) (failing closed on empty/invalid scope, invalid changed paths, exact/directory-prefix/file-vs-dir collisions), DisjointBaseAdvance(gitDir, tree, oldMain, curMain, scope) (requiring strict ancestry oldMain->curMain and disjoint diff --raw -z --no-renames), and streaming DiffDigest(tree, base, sha) (SHA-256 of git diff --binary --no-ext-diff --no-textconv without buffering); update Job.checkHeadPinned so main != j.Main avoids BASE_MOVED ONLY when len(j.Scope) > 0 && DisjointBaseAdvance(...) holds, keeping fail-closed BASE_MOVED for empty scope, overlapping paths, or rewound base; (2) In v3/internal/book/book.go, add omitempty ReviewedSHA, RebasedFrom, RebaseL1, DiffSHA256 fields to book.Proof; (3) In v3/internal/release/release.go, extend release.Green so normal proofs (ReviewedSHA==\"\") reject any partial rebase fields, while rebased proofs require non-empty t.AllowedPaths, valid distinct ReviewedSHA/RebasedFrom/Main/SHA, valid 64-hex DiffSHA256, !L2Skipped, Worker/L1/5A/5B/Arbiter all green on ReviewedSHA, and RebaseL1 containing p.Files distinct passing check runs bound to p.SHA==t.SHA with matching check paths starting at/after reviewEnd and before p.At; (4) Add comprehensive tests in v3/internal/runtime/boundary_test.go and v3/internal/release/release_test.go covering disjoint vs overlapping vs file/dir-collision vs empty-scope vs rewound-base BASE_MOVED, DiffDigest determinism, and positive/negative rebased Proof validation; (5) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/runtime/... ./internal/book/... ./internal/release/... passes with 0 hygiene hits.",
+      "allowed_paths": [
+        "v3/internal/runtime/gates.go",
+        "v3/internal/runtime/boundary_test.go",
+        "v3/internal/book/book.go",
+        "v3/internal/release/release.go",
+        "v3/internal/release/release_test.go"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "bluefield",
+      "preferred_model": "codex/gpt-6.3-astra",
+      "review_mode": "dual"
+    },
+    {
+      "id_ref": "W2B-02",
+      "title": "W2B-02: Serialized Disjoint-AllowedPaths Merge Queue, mechanical auto-rebase & fast post-rebase L1 (D-142)",
+      "dod": "Per docs/specs/wave2-b-parallelism-spec.md (§3.2, W2B-02): (1) In v3/internal/engine/engine.go, add LocalMerge bool (yaml:\"local_merge\") to Policy, fix prepare() existing-worktree rework scope check to compare against BaseAfterDeps when set, and route post-approval integration in execute() through integrateAccepted(s, p, effectiveScope); (2) In new v3/internal/engine/merge_queue.go, serialize Merge Queue integration under a.integration.Lock() for Publish || LocalMerge: verify target repo clean on baseBranch (else fail closed LOCAL_MERGE_DIRTY); when curMain != a.main, verify fail-closed disjoint preconditions (non-empty effectiveScope, a.main->curMain ancestry, replayBase==a.main or replayBase->curMain ancestry, DisjointBaseAdvance(replayBase..curMain)), capture preDigest via runtime.DiffDigest, execute git rebase --onto curMain replayBase (abort + REBASE_CONFLICT retry on error), verify clean rebasedSHA != origSHA + ancestry + Inspect + WithinScope + postDigest == preDigest (reset --hard origSHA + REBASE_DRIFT retry on mismatch), persist rebased task state, run fast post-rebase L1 checks (POST_REBASE_L1 targeted retry on failure keeping rebasedSHA), populate ReviewedSHA/RebasedFrom/RebaseL1/DiffSHA256, verify curMain unchanged + fence + release.Green, then either run release.Execute + release.Record (when Publish, without double-locking integration) or clean git merge --ff-only + p.Merge = p.SHA + accepted Proof record (when !Publish && LocalMerge); preserve existing no-merge behavior when !Publish && !LocalMerge; (3) Add real-Git tests in new v3/internal/engine/merge_queue_test.go proving concurrent disjoint T1+T2 auto-rebase with zero BASE_MOVED and zero repeat worker/5A/5B runs, overlapping AllowedPaths BASE_MOVED fail-closed, post-rebase L1 failure targeted rework, dirty repo LOCAL_MERGE_DIRTY fail-closed, and Publish:true rebased release; (4) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/engine/... ./internal/release/... passes with 0 hygiene hits.",
+      "allowed_paths": [
+        "v3/internal/engine/engine.go",
+        "v3/internal/engine/merge_queue.go",
+        "v3/internal/engine/merge_queue_test.go"
+      ],
+      "deps": [
+        "W2B-01"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "bluefield",
+      "preferred_model": "codex/gpt-6.3-astra",
+      "review_mode": "dual"
+    },
+    {
+      "id_ref": "W2B-03",
+      "title": "W2B-03: Fail-closed automatic Worktree GC for terminal tasks & Portfolio periodic hook (D-142)",
+      "dod": "Per docs/specs/wave2-b-parallelism-spec.md (§3.3, W2B-03): (1) In new v3/internal/engine/gc.go, export WorktreeGCInterval = 10 * time.Minute and implement (e *Engine) PruneWorktrees(s book.State) (int, error) serialized under e.register.Lock(), removing ONLY directories under e.Root matching known project tasks with Status in {done, stopped}, empty Lease.Token, zero open Questions for that task, and verified non-symlink containment inside e.Root (never e.Repo); use git worktree remove --force + git worktree prune (with guarded os.RemoveAll fallback only for already-unregistered orphan dirs), preserve all Git branches/commits, and record worktree_gc:<project> signal when removed > 0; (2) In v3/internal/engine/portfolio.go, invoke best-effort startup and periodic WorktreeGCInterval PruneWorktrees passes across non-stopped members in Portfolio.Run without crashing the daemon on transient GC errors; (3) Add real-Git tests in new v3/internal/engine/gc_test.go proving done/stopped worktrees are reclaimed with branches/commits preserved while running/queued/rework/failed/leased/open-question/unknown/symlink directories are strictly untouched; (4) Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/engine/... passes with 0 hygiene hits.",
+      "allowed_paths": [
+        "v3/internal/engine/gc.go",
+        "v3/internal/engine/gc_test.go",
+        "v3/internal/engine/portfolio.go"
+      ],
+      "deps": [
+        "W2B-01"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "bluefield",
+      "preferred_model": "codex/gpt-6.3-astra",
+      "review_mode": "dual"
+    },
+    {
+      "id_ref": "W2B-04",
+      "title": "W2B-04: Scale fleet slots to 4 (global 8), wire local_merge in generate-fleet.sh & document Diamond Plans (D-142)",
+      "dod": "Per docs/specs/wave2-b-parallelism-spec.md (§3.4, W2B-04): (1) In v3/ops/cutover/fleet-prod.json, raise global slots from 6 to 8, raise darkfactory/optimization/armwrestling-world-model/hilbert-agent/autoresearcher/agent-catalog slots to 4, lh-interview-coach/music-restoration/bsu-cabinet-skill to 2, keep personal-intel strictly slots:1/publish:false/publish_locked:true/local_merge:false, and set local_merge:true on darkfactory; (2) In v3/ops/cutover/generate-fleet.sh, validate optional boolean local_merge (default false), reject local_merge:true on PRIVATE_LOCKED projects, and emit local_merge: true|false per project in generated fleet YAML; (3) In v3/cmd/df3/cutover_test.go, update global slots assertion (8) and add assertions verifying darkfactory slots=4 + local_merge=true, personal-intel slots=1 + local_merge=false, and fail-closed rejection of invalid local_merge or PRIVATE_LOCKED local_merge:true; (4) In docs/lead-intake.md, add a concise Diamond Plan subsection under Stage 2 documenting Contract -> 2-4 disjoint AllowedPaths subsystems -> thin Join for true parallelism; (5) Verify cd v3 && go vet ./... && go test -race -count=1 ./cmd/df3/... ./internal/engine/... passes with 0 hygiene hits.",
+      "allowed_paths": [
+        "v3/ops/cutover/fleet-prod.json",
+        "v3/ops/cutover/generate-fleet.sh",
+        "v3/cmd/df3/cutover_test.go",
+        "docs/lead-intake.md"
+      ],
+      "deps": [
+        "W2B-02",
+        "W2B-03"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "bluefield",
+      "preferred_model": "codex/gpt-6.3-astra",
+      "review_mode": "dual"
+    }
+  ]
+}
