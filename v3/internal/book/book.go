@@ -52,6 +52,8 @@ type Task struct {
 	RequireSpecReview, SecurityAudit, FastTrack, UrgentIncident, Stage3Required                                           bool     `json:",omitempty"`
 	AllowedPaths                                                                                                          []string `json:",omitempty"`
 	ResumeCheckSHA                                                                                                        string   `json:",omitempty"`
+	PinnedMain, ReviewedSHA, RebasedFrom, RebasedReplayBase, DiffSHA256                                                   string   `json:",omitempty"`
+	PendingMergeMain, PendingMergeBranch                                                                                  string   `json:",omitempty"`
 }
 type Word struct {
 	ID, Request, Task, Decision, Text string
@@ -119,6 +121,7 @@ type Proof struct {
 	At                                                                                                            int64
 	AttemptID, L2Spec, SpecArbiter, ManifestSHA256                                                                string `json:",omitempty"`
 	FastTrack, SharedCriticFamily                                                                                 bool   `json:",omitempty"`
+	ReviewedSHA, RebasedFrom, RebasedReplayBase, RebaseL1, DiffSHA256                                             string `json:",omitempty"`
 }
 type Signal struct {
 	ID, Kind, Ref string

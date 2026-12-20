@@ -255,6 +255,7 @@ type Job struct {
 	WallBudgetSeconds                                     int      `json:",omitempty"`
 	MaxContinuations                                      int      `json:",omitempty"`
 	BaseAfterDeps                                         string   `json:",omitempty"`
+	DisjointRebaseEligible                                bool     `json:",omitempty"`
 	FastTrack                                             bool     `json:",omitempty"`
 	UrgentIncident                                        bool     `json:",omitempty"`
 	SpecSnapshotPath                                      string   `json:",omitempty"`

@@ -212,7 +212,8 @@ func TestGreenDualReviewBindingAndRejections(t *testing.T) {
 	}
 }
 
-func TestGreenBranchSpecificArbiterTargetRunID(t *testing.T) {
+func seedArbitratedState(t *testing.T) (book.State, book.Proof) {
+	t.Helper()
 	s, p := seedDualState(t)
 	sha := p.SHA
 	att := p.AttemptID
@@ -238,7 +239,11 @@ func TestGreenBranchSpecificArbiterTargetRunID(t *testing.T) {
 	}
 	p.Arbiter = "ARB_B"
 	p.SpecArbiter = "ARB_A"
+	return s, p
+}
 
+func TestGreenBranchSpecificArbiterTargetRunID(t *testing.T) {
+	s, p := seedArbitratedState(t)
 	if !Green(s, p) {
 		t.Fatalf("expected valid dual-branch arbitration proof to be green")
 	}
@@ -274,6 +279,160 @@ func TestGreenBranchSpecificArbiterTargetRunID(t *testing.T) {
 	sEmptyTarget.Runs["ARB_B"] = arbB
 	if Green(sEmptyTarget, p) {
 		t.Fatalf("expected empty ArbiterTargetRunID on post-cutover proof to be rejected")
+	}
+}
+
+func TestGreenRejectsPartialRebase(t *testing.T) {
+	s, p := seedDualState(t)
+	for _, field := range []*string{&p.RebasedFrom, &p.RebasedReplayBase, &p.RebaseL1, &p.DiffSHA256} {
+		*field = "unexpected"
+		if Green(s, p) {
+			t.Errorf("accepted partial rebase: %+v", p)
+		}
+		*field = ""
+	}
+}
+
+// Keep the original review receipts and replay the same two checks in reverse
+// path order on the new SHA. The second pass starts at the latest arbiter end.
+func rebaseProof(s book.State, p book.Proof) book.Proof {
+	p.ReviewedSHA, p.RebasedFrom, p.RebasedReplayBase = p.SHA, p.Main, p.Main
+	p.Main, p.SHA = strings.Repeat("d", 40), strings.Repeat("e", 40)
+	p.DiffSHA256, p.Hygiene = strings.Repeat("f", 64), p.SHA
+	p.L1, p.RebaseL1, p.Files = "C1,C2", "R1,R2", 2
+	task := s.Tasks[p.Task]
+	task.SHA, task.AllowedPaths = p.SHA, []string{"src/b"}
+	s.Tasks[p.Task] = task
+	for _, c := range []struct {
+		id, path, sha string
+		start, end    int64
+	}{
+		{"C1", "unit", p.ReviewedSHA, 1100, 1150}, {"C2", "lint", p.ReviewedSHA, 1150, 1200},
+		{"R1", "lint", p.SHA, 1360, 1380}, {"R2", "unit", p.SHA, 1380, 1400},
+	} {
+		r := s.Runs["C1"]
+		r.ID, r.SHA, r.Start, r.End = c.id, c.sha, c.start, c.end
+		s.Runs[r.ID] = r
+		s.Checks[r.ID] = book.Check{ID: r.ID, Run: r.ID, SHA: r.SHA, Path: c.path, Passed: 1}
+	}
+	return p
+}
+
+func TestGreenRebasedReplayBases(t *testing.T) {
+	s, p := seedDualState(t)
+	p = rebaseProof(s, p)
+	if p.RebasedReplayBase != p.RebasedFrom || !Green(s, p) {
+		t.Fatal("ordinary diamond should replay from the original main")
+	}
+	p.RebasedReplayBase = strings.Repeat("c", 40)
+	if !Green(s, p) {
+		t.Fatal("dependency merge should allow a distinct replay base")
+	}
+	p.At = 0
+	if !Green(s, p) {
+		t.Fatal("provisional proof rejected")
+	}
+	task := s.Tasks[p.Task]
+	task.AllowedPaths = nil
+	s.Tasks[p.Task] = task
+	if Green(s, p) {
+		t.Fatal("rebased task without declared paths accepted")
+	}
+}
+
+func TestGreenRebasedMetadataAndCheckList(t *testing.T) {
+	s, p := seedDualState(t)
+	p = rebaseProof(s, p)
+	for name, change := range map[string]func(*book.Proof){
+		"no review":      func(q *book.Proof) { q.ReviewedSHA = "" },
+		"unchanged head": func(q *book.Proof) { q.ReviewedSHA = q.SHA },
+		"unchanged base": func(q *book.Proof) { q.RebasedFrom = q.Main },
+		"bad main":       func(q *book.Proof) { q.Main = "HEAD" },
+		"bad original":   func(q *book.Proof) { q.RebasedFrom = strings.Repeat("z", 40) },
+		"no replay base": func(q *book.Proof) { q.RebasedReplayBase = "" },
+		"short digest":   func(q *book.Proof) { q.DiffSHA256 = q.SHA },
+		"non-hex digest": func(q *book.Proof) { q.DiffSHA256 = strings.Repeat("g", 64) },
+		"old hygiene":    func(q *book.Proof) { q.Hygiene = q.ReviewedSHA },
+		"old checks":     func(q *book.Proof) { q.RebaseL1 = q.L1 },
+		"missing checks": func(q *book.Proof) { q.RebaseL1 = "" },
+		"incomplete":     func(q *book.Proof) { q.RebaseL1 = "R1" },
+		"duplicate":      func(q *book.Proof) { q.RebaseL1 = "R1,R1" },
+		"reversed":       func(q *book.Proof) { q.RebaseL1 = "R2,R1" },
+		"early receipt":  func(q *book.Proof) { q.At-- },
+	} {
+		q := p
+		change(&q)
+		if Green(s, q) {
+			t.Errorf("accepted %s", name)
+		}
+	}
+}
+
+func TestGreenRebasedReviewBindings(t *testing.T) {
+	s, p := seedArbitratedState(t)
+	p = rebaseProof(s, p)
+	if !Green(s, p) {
+		t.Fatal("rebased dual arbitration rejected")
+	}
+	for id, r := range s.Runs {
+		bad := r
+		bad.SHA = p.SHA
+		if r.Role == "check" && r.SHA == p.SHA {
+			bad.SHA = p.ReviewedSHA
+		}
+		s.Runs[id] = bad
+		if Green(s, p) {
+			t.Errorf("wrong SHA accepted for %s", id)
+		}
+		s.Runs[id] = r
+	}
+	for _, id := range []string{p.L2, p.L2Spec, p.Arbiter, p.SpecArbiter} {
+		r := s.Runs[id]
+		bad := r
+		bad.End = s.Runs["R1"].Start + 1
+		s.Runs[id] = bad
+		if Green(s, p) {
+			t.Errorf("post-rebase checks started before %s finished", id)
+		}
+		s.Runs[id] = r
+	}
+}
+
+func TestGreenRebasedCheckBinding(t *testing.T) {
+	s, p := seedDualState(t)
+	p = rebaseProof(s, p)
+	for name, change := range map[string]func(*book.Run, *book.Check){
+		"overlap":     func(r *book.Run, _ *book.Check) { r.Start-- },
+		"other role":  func(r *book.Run, _ *book.Check) { r.Role = "worker" },
+		"attempt":     func(r *book.Run, _ *book.Check) { r.AttemptID = "other" },
+		"manifest":    func(r *book.Run, _ *book.Check) { r.ManifestSHA256 = "" },
+		"old receipt": func(_ *book.Run, f *book.Check) { f.SHA = p.ReviewedSHA },
+		"failed":      func(_ *book.Run, f *book.Check) { f.Failed++ },
+		"wrong run":   func(_ *book.Run, f *book.Check) { f.Run = "C1" },
+		"path drift":  func(_ *book.Run, f *book.Check) { f.Path = "other" },
+		"repeat path": func(_ *book.Run, f *book.Check) { f.Path = "lint" },
+	} {
+		r, f := s.Runs["R2"], s.Checks["R2"]
+		oldRun, oldCheck := r, f
+		change(&r, &f)
+		s.Runs["R2"], s.Checks["R2"] = r, f
+		if Green(s, p) {
+			t.Errorf("accepted %s", name)
+		}
+		s.Runs["R2"], s.Checks["R2"] = oldRun, oldCheck
+	}
+}
+
+func TestGreenRebasedCannotSkipL2(t *testing.T) {
+	s, p := seedDualState(t)
+	s.Projects["demo"] = book.Project{ID: "demo"}
+	s.Tasks[p.Task] = book.Task{ID: p.Task, Project: "demo", Role: "worker", Profile: book.ProfileQuick, SHA: p.SHA}
+	p.L2Skipped, p.L2, p.L2Spec = true, "", ""
+	if !Green(s, p) {
+		t.Fatal("expected legacy quick proof to allow a skip")
+	}
+	if Green(s, rebaseProof(s, p)) {
+		t.Fatal("rebased proof must never skip L2")
 	}
 }
 

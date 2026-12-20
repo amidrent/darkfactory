@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"df3/internal/book"
 	"df3/internal/fault"
+	"encoding/hex"
 	"io"
 	"os/exec"
 	"path/filepath"
@@ -39,6 +41,114 @@ func validPath(name string) bool {
 		}
 	}
 	return true
+}
+
+func validScopeEntry(s string) bool {
+	return s != "" && s != "." && !strings.HasPrefix(s, "./") && !strings.Contains(s, "//") &&
+		validPath(strings.TrimSuffix(s, "/"))
+}
+
+func validScope(scope []string) bool {
+	for _, s := range scope {
+		if !validScopeEntry(s) {
+			return false
+		}
+	}
+	return len(scope) > 0
+}
+
+// A file and a directory occupying the same path cannot coexist in a Git tree.
+func scopeEntriesOverlap(a, b string) bool {
+	a, b = strings.TrimSuffix(a, "/"), strings.TrimSuffix(b, "/")
+	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+}
+
+func disjointEntries(a, b []string) bool {
+	for _, x := range a {
+		for _, y := range b {
+			if scopeEntriesOverlap(x, y) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// ScopesDisjoint requires two explicit, valid declarations, not just disjoint edits.
+func ScopesDisjoint(scopeA, scopeB []string) bool {
+	return validScope(scopeA) && validScope(scopeB) && disjointEntries(scopeA, scopeB)
+}
+
+// PathsDisjointFromScope allows an empty delta but never an empty scope.
+func PathsDisjointFromScope(changed, scope []string) bool {
+	for _, name := range changed {
+		if !validPath(name) {
+			return false
+		}
+	}
+	return validScope(scope) && disjointEntries(changed, scope)
+}
+
+// With --no-renames each ordinary file change has one header and one path.
+// Git can abbreviate the object IDs, but not the modes or status.
+var rawChangeHeader = regexp.MustCompile(`^:(000000|100644|100755) (000000|100644|100755) [0-9a-f]{4,40} [0-9a-f]{4,40} ([AMD])$`)
+
+func disjointRawDiff(raw string, scope []string) bool {
+	var changed []string
+	for raw != "" {
+		header, rest, ok := strings.Cut(raw, "\x00")
+		if !ok {
+			return false
+		}
+		fields := rawChangeHeader.FindStringSubmatch(header)
+		if fields == nil || (fields[1] == "000000") != (fields[3] == "A") || (fields[2] == "000000") != (fields[3] == "D") {
+			return false
+		}
+		name, rest, ok := strings.Cut(rest, "\x00")
+		if !ok {
+			return false
+		}
+		changed = append(changed, name)
+		raw = rest
+	}
+	return PathsDisjointFromScope(changed, scope)
+}
+
+// DisjointBaseAdvance only permits a forward move with a proven disjoint delta.
+func DisjointBaseAdvance(gitDir, tree, oldMain, curMain string, scope []string) bool {
+	if !objectID.MatchString(oldMain) || !objectID.MatchString(curMain) || !validScope(scope) {
+		return false
+	}
+	if oldMain == curMain {
+		return true
+	}
+	if _, err := gitOrPinned(gitDir, tree, "merge-base", "--is-ancestor", oldMain, curMain); err != nil {
+		return false
+	}
+	raw, err := gitOrPinned(gitDir, tree, "diff", "--raw", "-z", "--no-renames", oldMain, curMain)
+	return err == nil && disjointRawDiff(raw, scope)
+}
+
+// DiffDigest hashes the exact binary patch, including its final newline, without
+// collecting the patch in memory or letting Git invoke external diff helpers.
+func DiffDigest(tree, base, sha string) (string, error) {
+	if !objectID.MatchString(base) || !objectID.MatchString(sha) {
+		return "", fault.New("INVALID_BASE", "Pin valid base and candidate commits")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	args := []string{"diff", "--binary", "--no-ext-diff", "--no-textconv", base, sha}
+	cmd := gitCommand(ctx, tree, args...)
+	digest := sha256.New()
+	cmd.Stdout = digest
+	err := startGit(cmd)
+	if err == nil {
+		err = cmd.Wait()
+	}
+	if err != nil {
+		return "", gitFaultForArgs(args, err)
+	}
+	return hex.EncodeToString(digest.Sum(nil)), nil
 }
 
 // Scan added lines, including commits later reverted. Deleting a previously
@@ -205,7 +315,9 @@ func (j Job) checkHeadPinned(sha string, partial bool, gitDir string) (string, e
 	}
 	if j.Main != "" && j.BaseBranch != "" {
 		main, err := gitOrPinned(gitDir, j.Tree, "rev-parse", "refs/heads/"+j.BaseBranch)
-		if err != nil || main != j.Main {
+		// Project scope alone must never opt an unscoped task into rebasing.
+		eligible := j.DisjointRebaseEligible && len(j.Scope) > 0
+		if err != nil || main != j.Main && (!eligible || !DisjointBaseAdvance(gitDir, j.Tree, j.Main, main, j.Scope)) {
 			return "", fault.New("BASE_MOVED", "Base branch advanced during this run. Refresh the task before retrying")
 		}
 	}

@@ -2,12 +2,14 @@
 package release
 
 import (
+	"cmp"
 	"context"
 	"df3/internal/book"
 	"df3/internal/fault"
 	"df3/internal/runtime"
 	"df3/internal/verify"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -22,103 +24,143 @@ func (digestFormat) MatchString(v string) bool {
 	return len(v) == 40 && strings.Trim(v, "0123456789abcdef") == "" && strings.Trim(v, "0") != ""
 }
 
+var diffSHA256 = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+func validRebase(t book.Task, p book.Proof) bool {
+	if p.ReviewedSHA == "" {
+		return p.RebasedFrom == "" && p.RebasedReplayBase == "" && p.RebaseL1 == "" && p.DiffSHA256 == ""
+	}
+	// Without a dependency merge the replay base is exactly the original main.
+	return len(t.AllowedPaths) > 0 && !p.L2Skipped && p.RebaseL1 != "" && diffSHA256.MatchString(p.DiffSHA256) &&
+		SHA.MatchString(p.ReviewedSHA) && p.ReviewedSHA != p.SHA && SHA.MatchString(p.RebasedReplayBase) &&
+		SHA.MatchString(p.RebasedFrom) && SHA.MatchString(p.Main) && p.RebasedFrom != p.Main
+}
+
+// Green keeps the original worker, L1 and reviews bound to the reviewed commit.
+// Only a complete mechanical rebase proof can bind a second L1 to another SHA.
 func Green(s book.State, p book.Proof) bool {
 	t := s.Tasks[p.Task]
-	w := s.Runs[p.Worker]
-	valid := func(r book.Run, role string) bool {
-		return r.ID != "" && r.Task == t.ID && r.Role == role && r.SHA == t.SHA && r.Status == "ok" && r.Exit == 0 && r.End >= r.Start && r.Start > 0 && (role == "check" || (runtime.Seat{Provider: r.Provider, Family: r.Family, Model: r.Model}).Eligible(role))
-	}
-	if !SHA.MatchString(t.SHA) || p.SHA != t.SHA || p.Hygiene != t.SHA || !valid(w, "worker") || w.Verdict != "DONE" || w.ID != p.Worker {
+	if !SHA.MatchString(t.SHA) || p.SHA != t.SHA || p.Hygiene != t.SHA || !validRebase(t, p) {
 		return false
 	}
-	attemptID := p.AttemptID
-	if t.Stage3Required && attemptID == "" {
+	v := proofValidator{s, t, p}
+	if !v.validSpecBinding() {
 		return false
 	}
-	if w.AttemptID != attemptID {
+	reviewed := cmp.Or(p.ReviewedSHA, p.SHA)
+	w, ok := v.run(p.Worker, "worker", reviewed)
+	if !ok || w.Verdict != "DONE" {
 		return false
 	}
-	if t.SpecReviewID != "" {
-		sr, ok := s.SpecReviews[t.SpecReviewID]
-		if ok && sr.ManifestSHA256 != "" {
-			if p.ManifestSHA256 != sr.ManifestSHA256 {
-				return false
-			}
-		} else if t.Stage3Required && !t.FastTrack {
-			return false
-		}
-	} else if t.Stage3Required && !t.FastTrack {
+	paths, end := v.checks(p.L1, reviewed, w.End)
+	if paths == nil {
 		return false
 	}
-	if p.ManifestSHA256 != "" && w.ManifestSHA256 != p.ManifestSHA256 {
-		return false
+	reviewEnd, ok := v.reviews(w, end)
+	if !ok || p.ReviewedSHA == "" {
+		return ok
 	}
-	rp := book.ResolveReviewPolicy(t)
-	skipL2 := p.L2Skipped && p.L2 == "" && p.Arbiter == "" && p.L2Spec == "" && p.SpecArbiter == "" && !p.SharedCriticFamily && rp.AllowL2Skipped && !s.Projects[t.Project].Push
-	var c, sc book.Run
-	if !skipL2 {
-		if p.L2Skipped {
-			return false
-		}
-		c = s.Runs[p.L2]
-		if c.ID != p.L2 || !valid(c, "critic") || c.AttemptID != attemptID || w.Family == c.Family || (p.ManifestSHA256 != "" && c.ManifestSHA256 != p.ManifestSHA256) || (p.At != 0 && p.At < c.End) {
-			return false
-		}
-		if rp.RequireSpecCritic {
-			if p.L2Spec == "" || p.L2Spec == p.L2 {
-				return false
-			}
-			sc = s.Runs[p.L2Spec]
-			if sc.ID != p.L2Spec || !valid(sc, "spec_critic") || sc.AttemptID != attemptID || w.Family == sc.Family || (p.ManifestSHA256 != "" && sc.ManifestSHA256 != p.ManifestSHA256) || (p.At != 0 && p.At < sc.End) {
-				return false
-			}
-			if p.SharedCriticFamily != (sc.Family == c.Family) {
-				return false
-			}
-		} else if p.L2Spec != "" || p.SpecArbiter != "" || p.SharedCriticFamily {
-			return false
-		}
-	}
-	paths := map[string]bool{}
-	end := w.End
-	for _, id := range strings.Split(p.L1, ",") {
-		l, f := s.Runs[id], s.Checks[id]
-		if !valid(l, "check") || l.ID != id || l.Verdict != "DONE" || l.AttemptID != attemptID || (p.ManifestSHA256 != "" && l.ManifestSHA256 != p.ManifestSHA256) || l.Start < end || (!skipL2 && l.End > c.Start) || (sc.ID != "" && l.End > sc.Start) || f.ID != id || f.Run != id || f.SHA != p.SHA || !verify.Passed(f) || f.Skipped < 0 || f.Failure != "" || !filepath.IsLocal(f.Path) || paths[filepath.Clean(f.Path)] {
-			return false
-		}
-		paths[filepath.Clean(f.Path)] = true
-		end = l.End
-	}
-	if len(paths) != p.Files {
-		return false
-	}
-	if skipL2 {
-		return p.At == 0 || p.At >= end
-	}
-	if p.Arbiter != "" {
-		a := s.Runs[p.Arbiter]
-		targetOK := a.ArbiterTargetRunID == c.ID || (a.ArbiterTargetRunID == "" && !t.Stage3Required && attemptID == "")
-		if a.ID != p.Arbiter || (p.At != 0 && p.At < a.End) || !valid(a, "arbiter") || a.AttemptID != attemptID || (p.ManifestSHA256 != "" && a.ManifestSHA256 != p.ManifestSHA256) || a.Family == w.Family || a.Family == c.Family || a.Verdict != "APPROVE" || a.Start < c.End || c.Verdict != "DEADLOCK" || !targetOK {
-			return false
-		}
-	} else if c.Verdict != "APPROVE" {
-		return false
-	}
-	if sc.ID != "" {
-		if p.SpecArbiter != "" {
-			if p.SpecArbiter == p.Arbiter {
-				return false
-			}
-			sa := s.Runs[p.SpecArbiter]
-			if sa.ID != p.SpecArbiter || (p.At != 0 && p.At < sa.End) || !valid(sa, "arbiter") || sa.AttemptID != attemptID || (p.ManifestSHA256 != "" && sa.ManifestSHA256 != p.ManifestSHA256) || sa.Family == w.Family || sa.Family == sc.Family || sa.Verdict != "APPROVE" || sa.Start < sc.End || sc.Verdict != "DEADLOCK" || sa.ArbiterTargetRunID != sc.ID {
-				return false
-			}
-		} else if sc.Verdict != "APPROVE" {
-			return false
-		}
-	}
-	return true
+	rebased, _ := v.checks(p.RebaseL1, p.SHA, reviewEnd)
+	return maps.Equal(paths, rebased)
 }
+
+type proofValidator struct {
+	s book.State
+	t book.Task
+	p book.Proof
+}
+
+func (v *proofValidator) validSpecBinding() bool {
+	if v.t.Stage3Required && v.p.AttemptID == "" {
+		return false
+	}
+	if id := v.t.SpecReviewID; id != "" {
+		if manifest := v.s.SpecReviews[id].ManifestSHA256; manifest != "" {
+			return v.p.ManifestSHA256 == manifest
+		}
+	}
+	return !v.t.Stage3Required || v.t.FastTrack
+}
+
+func (v *proofValidator) run(id, role, sha string) (book.Run, bool) {
+	r := v.s.Runs[id]
+	if id == "" || r.ID != id || r.Task != v.t.ID || r.Role != role || r.SHA != sha || r.AttemptID != v.p.AttemptID {
+		return r, false
+	}
+	if v.p.ManifestSHA256 != "" && r.ManifestSHA256 != v.p.ManifestSHA256 {
+		return r, false
+	}
+	if r.Status != "ok" || r.Exit != 0 || r.Start <= 0 || r.End < r.Start || v.p.At != 0 && r.End > v.p.At {
+		return r, false
+	}
+	seat := runtime.Seat{Provider: r.Provider, Family: r.Family, Model: r.Model}
+	return r, role == "check" || seat.Eligible(role)
+}
+
+// Both L1 passes must be sequential with distinct check paths. Key by clean
+// path to reject aliases within a pass; retain the exact spelling for parity.
+func (v *proofValidator) checks(ids, sha string, after int64) (map[string]string, int64) {
+	paths := make(map[string]string)
+	for id := range strings.SplitSeq(ids, ",") {
+		r, ok := v.run(id, "check", sha)
+		if !ok || r.Verdict != "DONE" || r.Start < after {
+			return nil, 0
+		}
+		f := v.s.Checks[id]
+		if f.ID != id || f.Run != id || f.SHA != sha || !verify.Passed(f) || f.Skipped < 0 || f.Failure != "" {
+			return nil, 0
+		}
+		path := filepath.Clean(f.Path)
+		if !filepath.IsLocal(f.Path) || paths[path] != "" {
+			return nil, 0
+		}
+		paths[path] = f.Path
+		after = r.End
+	}
+	if len(paths) != v.p.Files {
+		return nil, 0
+	}
+	return paths, after
+}
+
+func (v *proofValidator) reviews(w book.Run, after int64) (int64, bool) {
+	p := v.p
+	rp := book.ResolveReviewPolicy(v.t)
+	if p.L2Skipped {
+		return after, rp.AllowL2Skipped && !v.s.Projects[v.t.Project].Push && p.L2 == "" && p.Arbiter == "" &&
+			p.L2Spec == "" && p.SpecArbiter == "" && !p.SharedCriticFamily
+	}
+	c, ok := v.run(p.L2, "critic", w.SHA)
+	if !ok || c.Start < after || c.Family == w.Family {
+		return 0, false
+	}
+	end, ok := v.approval(w, c, p.Arbiter)
+	if !ok || !rp.RequireSpecCritic {
+		return end, ok && p.L2Spec == "" && p.SpecArbiter == "" && !p.SharedCriticFamily
+	}
+	sc, ok := v.run(p.L2Spec, "spec_critic", w.SHA)
+	if !ok || sc.Start < after || sc.Family == w.Family || p.SharedCriticFamily != (sc.Family == c.Family) {
+		return 0, false
+	}
+	if p.SpecArbiter != "" && p.SpecArbiter == p.Arbiter {
+		return 0, false
+	}
+	specEnd, ok := v.approval(w, sc, p.SpecArbiter)
+	return max(end, specEnd), ok
+}
+
+func (v *proofValidator) approval(w, critic book.Run, arbiter string) (int64, bool) {
+	if arbiter == "" {
+		return critic.End, critic.Verdict == "APPROVE"
+	}
+	a, ok := v.run(arbiter, "arbiter", w.SHA)
+	if !ok || critic.Verdict != "DEADLOCK" || a.Verdict != "APPROVE" || a.Start < critic.End || a.Family == w.Family || a.Family == critic.Family {
+		return 0, false
+	}
+	legacy := critic.Role == "critic" && a.ArbiterTargetRunID == "" && !v.t.Stage3Required && v.p.AttemptID == ""
+	return a.End, a.ArbiterTargetRunID == critic.ID || legacy
+}
+
 func Allowed(project string) bool {
 	return regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`).MatchString(project) && project != "personal-intel" && project != "moml-course"
 }
