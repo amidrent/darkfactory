@@ -1,4 +1,4 @@
-import { useState, useLayoutEffect, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import {
   Search,
   Plus,
@@ -24,6 +24,10 @@ import {
   lanes,
   profiles,
   taskStages,
+  actionableSpecReviews,
+  type Decision,
+  type SpecFinding,
+  type SpecReview,
   type Run,
   type Row,
   type Host,
@@ -31,6 +35,7 @@ import {
   type MemGuard,
 } from "./model";
 import { useUI, Switch, Empty, Status, mini } from "./main";
+import { specDecisionPayload, type FindingOutcome } from "./owner";
 export { Timeline, Ledger, Detail, Diagnostics };
 
 const HOST_ORDER: Record<string, number> = {
@@ -520,6 +525,176 @@ function Timeline({ machines }: { machines: boolean }) {
   );
 }
 
+export function SpecReviewActions() {
+  const { s, project } = useUI();
+  const [success, setSuccess] = useState("");
+  const actions = actionableSpecReviews(s).filter(
+    ({ review }) => !project || review.Project === project,
+  );
+  useEffect(() => {
+    if (!success) return;
+    const timer = setTimeout(() => setSuccess(""), 6000);
+    return () => clearTimeout(timer);
+  }, [success]);
+  if (!actions.length && !success) return null;
+  return (
+    <section
+      className="specActions pad stack"
+      aria-label="Решения по спецификациям"
+    >
+      {actions.length > 0 && (
+        <h2 className="amber">Нужен владелец · Проверка спецификаций</h2>
+      )}
+      {success && (
+        <p className="green" role="status">
+          {success}
+        </p>
+      )}
+      {actions.map(
+        ({ review, maxRounds, needsRoundCapReset, pendingDecisions }) => (
+          <div className="specCase" key={review.ID}>
+            <div className="badgeRow">
+              <strong>{review.Project}</strong>
+              <code>{review.CaseID}</code>
+              <code>
+                {review.ID} · Round {review.Round}/{maxRounds}
+              </code>
+            </div>
+            <small>{review.SpecPath}</small>
+            {needsRoundCapReset && (
+              <SpecDecision review={review} onSuccess={setSuccess} />
+            )}
+            {pendingDecisions.map((finding) => (
+              <SpecDecision
+                key={finding.ID}
+                review={review}
+                finding={finding}
+                onSuccess={setSuccess}
+              />
+            ))}
+          </div>
+        ),
+      )}
+    </section>
+  );
+}
+
+function SpecDecision({
+  review,
+  finding,
+  onSuccess,
+}: {
+  review: SpecReview;
+  finding?: SpecFinding;
+  onSuccess: (message: string) => void;
+}) {
+  const { s, write, at } = useUI();
+  const [comment, setComment] = useState("");
+  const [choice, setChoice] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(false);
+  const ref = finding?.ID ?? "ROUND_CAP";
+  const submit = async (outcome: FindingOutcome) => {
+    if (busy || (outcome === "selected_option" && !choice.trim())) return;
+    setBusy(true);
+    setError(false);
+    onSuccess("");
+    try {
+      await write(
+        "decide",
+        specDecisionPayload(review, ref, outcome, comment, choice),
+        { stayOpen: true },
+      );
+      onSuccess(`${review.ID} · ${ref}: решение записано в Книгу.`);
+    } catch {
+      setError(true);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="specDecision" aria-busy={busy}>
+      {finding ? (
+        <div>
+          <b>
+            {finding.ID} · {finding.Category}
+          </b>
+          <p>
+            {finding.EvidenceRef?.slice(0, 320)}
+            {(finding.EvidenceRef?.length ?? 0) > 320 && "…"}
+          </p>
+        </div>
+      ) : (
+        <p>
+          Лимит исчерпан. Сброс разрешает новый кейс с первого раунда. По
+          замечаниям нужны отдельные решения.
+        </p>
+      )}
+      {s.Writable && !at ? (
+        <div className="decisionBtns">
+          <input
+            aria-label={`Комментарий · ${ref}`}
+            placeholder="Комментарий (необязательно)"
+            maxLength={240}
+            value={comment}
+            disabled={busy}
+            onChange={(e) => setComment(e.target.value)}
+          />
+          {finding && (
+            <input
+              aria-label={`Вариант · ${ref}`}
+              placeholder="Ваш вариант"
+              maxLength={240}
+              value={choice}
+              disabled={busy}
+              onChange={(e) => setChoice(e.target.value)}
+            />
+          )}
+          <button
+            type="button"
+            className="key accentKey"
+            disabled={busy}
+            onClick={() => submit("approved")}
+          >
+            {finding ? "Одобрить" : "Снять лимит раундов (ROUND_CAP)"}
+          </button>
+          {finding && (
+            <>
+              <button
+                type="button"
+                className="key"
+                disabled={busy || !choice.trim()}
+                onClick={() => submit("selected_option")}
+              >
+                Выбрать вариант
+              </button>
+              {review.Round < (s.MaxSpecReviewRounds ?? 5) && (
+                <button
+                  type="button"
+                  className="key red"
+                  disabled={busy}
+                  onClick={() => submit("rejected")}
+                >
+                  Отклонить
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      ) : (
+        <small>Только просмотр</small>
+      )}
+      {busy && <small role="status">Записываем решение…</small>}
+      {error && (
+        <p role="alert" className="red">
+          Решение не записано. Обновите Книгу, проверьте доступ и уберите из
+          текста личные данные и ключи.
+        </p>
+      )}
+    </div>
+  );
+}
+
 const lenses = {
   Tasks: "Задачи",
   Requests: "Просьбы",
@@ -535,8 +710,9 @@ function Ledger({ filter }: { filter: (p: string) => void }) {
     [show, setShow] = useState("Все"),
     [query, search] = useState(""),
     [state, setState] = useState("");
-  const entities = list<Row>(s[lens]).map((r) => ({
+  const entities = list<Row | Decision>(s[lens]).map((r) => ({
     ...r,
+    SHA: r.SHA ?? "",
     Project:
       r.Project ||
       s.Tasks?.[r.Task ?? ""]?.Project ||
@@ -587,7 +763,7 @@ function Ledger({ filter }: { filter: (p: string) => void }) {
         >
           {(Object.keys(lenses) as (keyof typeof lenses)[]).map((k) => (
             <option key={k} value={k}>
-              {lenses[k]} · {list<Row>(s[k]).length}
+              {lenses[k]} · {list<Row | Decision>(s[k]).length}
             </option>
           ))}
         </select>
@@ -602,7 +778,7 @@ function Ledger({ filter }: { filter: (p: string) => void }) {
                 setState("");
               }}
             >
-              {lenses[k]} <code>{list<Row>(s[k]).length}</code>
+              {lenses[k]} <code>{list<Row | Decision>(s[k]).length}</code>
             </button>
           ))}
         </div>
@@ -869,7 +1045,7 @@ function Detail({ id }: { id: string }) {
           </div>
           {!t && (
             <p>
-              {[r.Outcome || name(r.Project), r.Kind && label(r.Kind)]
+              {[r.Outcome || name(r.Project ?? ""), r.Kind && label(r.Kind)]
                 .filter(Boolean)
                 .join(" · ")}
             </p>

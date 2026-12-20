@@ -9,6 +9,8 @@ import { exec, panes, run, shared, spaces, terminals } from "herdr";
 const { h_flex, v_flex, Textarea, TextareaState } = gpuiBase;
 import {
   DF3_WEB_URL,
+  DECIDE_PATH,
+  LOCAL_DECIDE_SH,
   LOCAL_ANSWER_SH,
   LOCAL_API_SH,
   LOCAL_PUBLIC_ORIGIN_SH,
@@ -33,6 +35,7 @@ import {
   normalizeRequestParams,
   pickActiveRequest,
   safeLogText,
+  sanitizeText,
   sortRequests,
   statusLabel,
   statusTone,
@@ -85,6 +88,11 @@ function effectiveOwnerKey(key) {
   return typeof value === "string" ? value : "";
 }
 
+function ownerHeaders(key) {
+  const auth = key && `Bearer ${key}`;
+  return auth ? { Authorization: auth } : {};
+}
+
 // Both mods use the same read path. The zero-configuration path keeps
 // serve.env and its credentials on cloud-worker, including on errors.
 async function readDf3({ path, script }, decode, options) {
@@ -92,12 +100,11 @@ async function readDf3({ path, script }, decode, options) {
   const ownerKey = effectiveOwnerKey(options.ownerKey);
   if (baseHttps && typeof globalThis.fetch === "function") {
     try {
-      const auth = ownerKey && `Bearer ${ownerKey}`;
       const res = await globalThis.fetch(joinDf3Url(baseHttps, path), {
         method: "GET",
         redirect: "error",
         signal: globalThis.AbortSignal?.timeout?.(15000),
-        headers: auth ? { Authorization: auth } : {},
+        headers: ownerHeaders(ownerKey),
       });
       if (res?.ok) return decode(await res.json(), "api_https");
     } catch {
@@ -147,6 +154,8 @@ export class Df3Controller {
     this.composerProfile = PROJECT_REGISTRY.darkfactory.defaultProfile;
     this.composerBusy = false;
     this.answeringId = null;
+    this.deciding = false;
+    this.decisionInputs = new Map();
 
     if (typeof TextareaState?.new === "function") {
       this.taskInput = TextareaState.new({ placeholder: "Опишите задачу для Darkfactory…", rows: 3 });
@@ -191,6 +200,9 @@ export class Df3Controller {
       if (generation !== this.generation) return;
       this.state = state;
       this.error = null;
+      for (const key of this.decisionInputs.keys()) {
+        if (!state.specActions.some(({ review }) => key.startsWith(`${review.ID}-`))) this.decisionInputs.delete(key);
+      }
     } catch (err) {
       if (generation !== this.generation) return;
       this.error = safeLogText(err?.message ?? err ?? "dfc unavailable", 160);
@@ -325,6 +337,54 @@ export class Df3Controller {
     }
   }
 
+  async submitDecision(payload) {
+    if (this.deciding) return false;
+    const { Project, CaseID, Ref, Outcome, ChoiceText } = payload;
+    const current = this.state?.specActions.find(({ review }) => review.Project === Project && review.CaseID === CaseID);
+    const pending = Ref === "ROUND_CAP"
+      ? current?.needsRoundCapReset && Outcome === "approved"
+      : current?.pendingDecisions.some((finding) => finding.ID === Ref);
+    if (this.error || !this.state?.writable || !pending || this.state.source === "book_status") {
+      this.actionMessage = "Решение не отправлено. Обновите Книгу и проверьте доступ к записи.";
+      return false;
+    }
+    if (Outcome === "selected_option" && !ChoiceText?.trim()) {
+      this.actionMessage = "Введите выбранный вариант.";
+      return false;
+    }
+    this.deciding = true;
+    this.actionMessage = "Записываем решение…";
+    try {
+      const body = JSON.stringify(payload);
+      // Write through the same route as the snapshot. Never retry a POST via
+      // the worker after a rejected or ambiguous HTTPS response.
+      if (this.state.source === "api_https") {
+        const base = this.effectiveWebUrl();
+        if (!isExpandedUrl(base)) throw new Error("Нет HTTPS-адреса Книги");
+        const res = await globalThis.fetch(joinDf3Url(base, DECIDE_PATH), {
+          method: "POST",
+          redirect: "error",
+          signal: globalThis.AbortSignal?.timeout?.(10000),
+          headers: { "Content-Type": "application/json", ...ownerHeaders(this.effectiveOwnerKey()) },
+          body,
+        });
+        if (!res?.ok) throw new Error(`HTTP ${res?.status ?? "err"}`);
+      } else {
+        const res = await exec("sh", ["-c", LOCAL_DECIDE_SH, "_", body], { on: "cloud-worker", timeout: 10000 });
+        if (res?.code !== 0) throw new Error(`код ${res?.code ?? "?"}`);
+      }
+      this.decisionInputs.delete(`${current.review.ID}-${Ref}`);
+      this.actionMessage = `${current.review.ID} · ${Ref}: решение записано в Книгу`;
+      await this.refresh();
+      return true;
+    } catch (err) {
+      this.actionMessage = `Решение отклонено: ${safeLogText(err?.message ?? err, 160)}. Проверьте доступ и текст.`;
+      return false;
+    } finally {
+      this.deciding = false;
+    }
+  }
+
   renderSubHeader(c, u, mono) {
     const srcLabel = !this.state || this.error
       ? "Офлайн"
@@ -332,7 +392,7 @@ export class Df3Controller {
         ? "Book"
         : "Live API";
     const srcColor = !this.state || this.error ? c.danger : (c.doneText ?? c.done);
-    const openQCount = this.state?.openQuestions?.length ?? 0;
+    const openQCount = (this.state?.openQuestions?.length ?? 0) + (this.state?.specDecisionCount ?? 0);
 
     return h_flex()
       .id("df3-sub-header")
@@ -969,8 +1029,58 @@ export class Df3Controller {
       );
   }
 
+  renderSpecDecision(c, u, action, finding) {
+    const { review } = action;
+    const ref = finding?.ID ?? "ROUND_CAP";
+    const key = `${review.ID}-${ref}`;
+    const writable = this.state.writable && !this.error && this.state.source !== "book_status";
+    if (writable && !this.decisionInputs.has(key) && TextareaState?.new && Textarea?.new) {
+      const placeholder = finding ? "Комментарий или выбранный вариант" : "Комментарий (необязательно)";
+      this.decisionInputs.set(key, TextareaState.new({ placeholder, rows: 1 }));
+    }
+    const input = this.decisionInputs.get(key);
+    const button = (outcome, label) => {
+      const enabled = writable && !this.deciding && (outcome !== "selected_option" || Boolean(input));
+      return div().id(`decide-${key}-${outcome}`).px(8).py(5).rounded(6).bg(u.cardBg)
+        .border(1).border_color(u.border).text_size(11).font_weight(600).text_color(enabled ? c.text : c.dim)
+        .when(enabled, (el) => el.cursor_pointer().hover((s) => s.bg(c.hover)).on_click((_e, cx) =>
+          cx.spawn(async (cx2) => {
+            const text = sanitizeText(input?.value(), 241);
+            if (!this.state?.specActions.includes(action)) {
+              this.actionMessage = "Книга обновилась. Проверьте актуальное решение.";
+            } else if (text.length > 240) {
+              this.actionMessage = "Сократите текст до 240 символов.";
+            } else {
+              const selecting = outcome === "selected_option";
+              const payload = {
+                Project: review.Project, Kind: "spec_finding", CaseID: review.CaseID, Ref: ref, Outcome: outcome,
+                Reason: (!selecting && text) || (finding ? "Owner decision via Herdr Book" : "Owner approved round-cap reset via Herdr Book"),
+                ...(selecting ? { ChoiceText: text } : {}),
+              };
+              const posted = this.submitDecision(payload);
+              cx2.notify();
+              await posted;
+            }
+            cx2.notify();
+          })))
+        .child(label);
+    };
+    return v_flex().gap(5)
+      .when(Boolean(finding), (el) => el
+        .child(div().text_size(11).font_weight(600).text_color(c.text).child(`${ref} · ${finding.Category ?? ""}`))
+        .child(div().text_size(11).text_color(c.dim).child(trunc(finding.EvidenceRef, 220))))
+      .when(writable && Boolean(input), (el) => el.child(div().border(1).border_color(u.border).rounded(6).bg(u.tileBg).child(Textarea.new(input))))
+      .child(h_flex().gap(5).flex_wrap()
+        .child(button("approved", finding ? "Одобрить" : "Снять лимит раундов (ROUND_CAP)"))
+        .when(Boolean(finding), (el) => el
+          .child(button("selected_option", "Выбрать вариант"))
+          .when(review.Round < (action.maxRounds ?? 5), (sub) => sub.child(button("rejected", "Отклонить")))));
+  }
+
   renderBookTab(c, u, mono) {
     const canAnswer = this.state.writable && !this.error && !this.answeringId;
+    const specActions = this.state.specActions ?? [];
+    const count = this.state.openQuestions.length + (this.state.specDecisionCount ?? 0);
     return v_flex()
       .gap(12)
       .child(
@@ -981,10 +1091,20 @@ export class Df3Controller {
               .px(2)
               .text_size(11.5)
               .font_weight(600)
-              .text_color(this.state.openQuestions.length ? c.accent : c.dim)
-              .child(`Нужен владелец (${this.state.openQuestions.length})`),
+              .text_color(count ? c.accent : c.dim)
+              .child(`Нужен владелец (${count})`),
           )
-          .when(this.state.openQuestions.length === 0, (el) =>
+          .children(specActions.map((action) => {
+            const { review, maxRounds, needsRoundCapReset, pendingDecisions } = action;
+            return v_flex().id(`spec-review-${review.ID}`).gap(8).p(11).rounded(10)
+              .bg(c.accentBg).border(1).border_color(c.accent)
+              .child(div().text_size(11).font_weight(600).text_color(c.accent)
+                .child(`Спецификация · ${review.Project} · ${review.CaseID}`))
+              .child(div().text_size(11).font_family(mono).text_color(c.text).child(`${review.ID} · Round ${review.Round}/${maxRounds}`))
+              .when(needsRoundCapReset, (el) => el.child(this.renderSpecDecision(c, u, action)))
+              .children(pendingDecisions.map((finding) => this.renderSpecDecision(c, u, action, finding)));
+          }))
+          .when(count === 0, (el) =>
             el.child(div().p(10).rounded(8).bg(u.cardBg).border(1).border_color(u.border).text_size(11).text_color(c.dim).child("Открытых вопросов нет")),
           )
           .children(

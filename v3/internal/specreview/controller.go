@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -115,6 +116,19 @@ func ResolveCaseRound(s book.State, project, cleanSpec, reqCaseID, reqPrevID str
 	return ResolveCaseRoundAt(s, project, cleanSpec, reqCaseID, reqPrevID, time.Now().UnixMilli())
 }
 
+var plainArg = regexp.MustCompile(`^[a-zA-Z0-9_.:-]+$`)
+
+func roundCapGuidance(project, caseID string) string {
+	// Case IDs are clean text, not necessarily shell identifiers.
+	arg := func(v string) string {
+		if plainArg.MatchString(v) {
+			return v
+		}
+		return "'" + strings.ReplaceAll(v, "'", `'"'"'`) + "'"
+	}
+	return fmt.Sprintf("Open Observatory (:7313) or Herdr Book and click the round-cap reset button (or run: dfc decide --write --project %s --kind spec_finding --case-id %s --ref ROUND_CAP --outcome approved --reason '...' --book DB --owner-key-file PATH). Resolve pending owner choices separately before starting a fresh case at round 1.", arg(project), arg(caseID))
+}
+
 // ResolveCaseRoundAt evaluates the same launch and commit gates at the supplied time.
 func ResolveCaseRoundAt(s book.State, project, cleanSpec, reqCaseID, reqPrevID string, now int64) (CasePlan, error) {
 	caseID := strings.TrimSpace(reqCaseID)
@@ -137,13 +151,13 @@ func ResolveCaseRoundAt(s book.State, project, cleanSpec, reqCaseID, reqPrevID s
 		return CasePlan{}, fault.New("SPEC_REVIEW_CHAIN_BROKEN", "CaseID belongs to a different project or spec_path")
 	}
 	if latestSame.Round >= MaxSpecReviewRounds {
-		return CasePlan{}, fault.New("SPEC_REVIEW_ROUND_CAP", "Spec review round limit reached for case "+caseID+"; use a new case ID")
+		return CasePlan{}, fault.New("SPEC_REVIEW_ROUND_CAP", "Spec review round limit reached for case "+caseID+". "+roundCapGuidance(project, caseID))
 	}
 	nextRound := latestSame.Round + 1
 	for cid, latest := range latestByCase {
 		if cid != caseID && latest.Project == project && latest.SpecPath == cleanSpec && latest.Status != "pass" &&
 			!book.IsSupersededCappedCase(s, project, cid, latest, caseID, nextRound, now) {
-			return CasePlan{}, fault.New("SPEC_REVIEW_OPEN_CASE_EXISTS", "An unclosed spec review case blocks this review: "+cid)
+			return CasePlan{}, fault.New("SPEC_REVIEW_OPEN_CASE_EXISTS", "An unclosed spec review case blocks this review: "+cid+". Continue that case if rounds remain. At the cap: "+roundCapGuidance(project, cid))
 		}
 	}
 
@@ -333,7 +347,7 @@ func BuildReviewPromptWithSkill(pkt Packet, plan CasePlan, ownerDecisions []book
 		b.WriteString("Scope is delta-only: check prior open findings and only new P0/P1 defects introduced by the revision. Do not reopen unrelated issues.\n")
 	}
 	if plan.Round == MaxSpecReviewRounds {
-		b.WriteString("Round 3 is the final convergence sign-off: pass if no concrete P0/P1 remain. Mark unresolved product trade-offs as User decision needed; there is no fourth round.\n")
+		b.WriteString(fmt.Sprintf("Round %d is the final convergence sign-off: pass if no concrete P0/P1 remain. Mark unresolved product trade-offs as User decision needed; there is no round %d.\n", MaxSpecReviewRounds, MaxSpecReviewRounds+1))
 	}
 	b.WriteString("Return ONLY a JSON object with keys: {\"status\": \"pass\"|\"revise\"|\"block\", \"summary\": \"...\", \"findings\": [{\"ID\": \"...\", \"Category\": \"...\", \"ResolutionMarker\": \"...\", \"Status\": \"open\"|\"fixed\"|\"dismissed\"|\"still_open\", \"EvidenceRef\": \"...\"}]}.\n")
 
@@ -369,6 +383,16 @@ func extractDecisionRef(evidenceRef string) string {
 	return s
 }
 
+func invalidFindingField(field, value string) error {
+	if book.Sensitive(value) {
+		return fault.New("FINDING_INVALID", "Finding "+field+" contains sensitive data (email, token, or private path) and must be redacted before retrying")
+	}
+	if field == "ID" {
+		return fault.New("FINDING_INVALID", "Every finding must have a clean non-empty ID")
+	}
+	return fault.New("FINDING_INVALID", "Finding "+field+" contains unsafe characters")
+}
+
 // ValidateFindings enforces closed-loop finding tracking, still_open non-pass rule,
 // EvidenceRef requirement, and verified owner Decision alignment via s.DecisionStatus.
 func ValidateFindings(s book.State, project, caseID string, prev *book.SpecReview, out ReviewOutput, now int64) (int, error) {
@@ -379,19 +403,19 @@ func ValidateFindings(s book.State, project, caseID string, prev *book.SpecRevie
 			return 0, fault.New("FINDING_INVALID", "Finding ID ROUND_CAP is reserved for reset authorization")
 		}
 		if !book.Clean(f.ID) {
-			return 0, fault.New("FINDING_INVALID", "Every finding must have a clean non-empty ID")
+			return 0, invalidFindingField("ID", f.ID)
 		}
 		if f.Status != "open" && f.Status != "fixed" && f.Status != "dismissed" && f.Status != "still_open" {
 			return 0, fault.New("FINDING_INVALID", "Finding status must be open, fixed, dismissed, or still_open")
 		}
 		if f.Category != "" && !book.Clean(f.Category) {
-			return 0, fault.New("FINDING_INVALID", "Finding category contains unsafe characters")
+			return 0, invalidFindingField("category", f.Category)
 		}
 		if f.ResolutionMarker != "" && !book.Clean(f.ResolutionMarker) {
-			return 0, fault.New("FINDING_INVALID", "Finding resolution marker contains unsafe characters")
+			return 0, invalidFindingField("resolution marker", f.ResolutionMarker)
 		}
 		if f.EvidenceRef != "" && !book.Clean(f.EvidenceRef) {
-			return 0, fault.New("FINDING_INVALID", "Finding evidence_ref contains unsafe characters")
+			return 0, invalidFindingField("evidence_ref", f.EvidenceRef)
 		}
 		if _, dup := byID[f.ID]; dup {
 			return 0, fault.New("FINDING_DUPLICATE", "Duplicate finding ID in Stage 3 output: "+f.ID)

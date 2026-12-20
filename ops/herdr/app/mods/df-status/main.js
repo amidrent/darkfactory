@@ -278,7 +278,7 @@ export default class DarkfactoryStatus extends View {
     const tasks = this.state?.tasks ?? [];
     const running = tasks.filter((task) => ACTIVE_STATUSES.has(task.status));
     const queued = this.state?.queue.length ?? 0;
-    const needsYou = this.state?.openQuestions.length ?? 0;
+    const needsYou = (this.state?.openQuestions.length ?? 0) + (this.state?.specDecisionCount ?? 0);
     const queueText = this.state ? `${running.length} running · ${queued} queued` : "dfc offline";
     const active = activeNativeIdentity(space);
     const localTasks = spaceTasks(this.state, space, running);

@@ -71,8 +71,9 @@ import "@fontsource/ibm-plex-sans/latin-600.css";
 import "@fontsource/ibm-plex-mono/latin-400.css";
 import "@fontsource/ibm-plex-mono/cyrillic-400.css";
 import "./style.css";
-import { Timeline, Ledger, Detail, Diagnostics } from "./panels";
+import { Timeline, Ledger, Detail, Diagnostics, SpecReviewActions } from "./panels";
 import { ScorecardContent } from "./scorecard";
+import { postOwnerAction } from "./owner";
 import { Switch, Status } from "./controls";
 export { useUI, mini, Switch, Empty, Status };
 
@@ -501,12 +502,7 @@ function App() {
   ) => {
     if (!s?.Writable || at || mini) throw Error();
     const prevReqIds = new Set(Object.keys(s.Requests ?? {}));
-    const res = await fetch(api(path), {
-      method: "POST",
-      headers: { ...headers, "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    if (!res.ok) throw Error();
+    await postOwnerAction(path, body, s.Demo, headers);
     const refetched = await live.refetch();
     const updated = refetched.data;
     if (path === "request" && updated?.Requests) {
@@ -866,6 +862,7 @@ function App() {
                 play(!playing);
               }}
             />
+            {!mini && <SpecReviewActions key={`${data}:${at}:${project}`} />}
             {page === "map" ? (
               <MapView />
             ) : page === "queue" ? (

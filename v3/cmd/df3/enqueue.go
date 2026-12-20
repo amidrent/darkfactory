@@ -16,7 +16,25 @@ import (
 
 func runEnqueue(_ context.Context, args []string, out io.Writer) error {
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
-		fmt.Fprintln(out, `dfc enqueue --write --book DB [--fleet PATH] --project ID --plan-file PATH [--spec-review-id SR_ID | --fast-track --fast-track-reason TEXT [--urgent-decision-id D_ID]] [--request-id R_ID] [--json]`)
+		fmt.Fprintln(out, `dfc enqueue --write --book DB [--fleet PATH] --project ID --plan-file PATH [--spec-review-id SR_ID | --fast-track --fast-track-reason TEXT [--urgent-decision-id D_ID]] [--request-id R_ID] [--json]
+
+--plan-file plan.json (strict JSON; unknown and duplicate keys are rejected):
+{
+  "plan_id": "change-1", "project": "demo", "profile": "feature",
+  "outcome": "Report includes totals", "spec_path": "docs/spec.md",
+  "tickets": [{
+    "id_ref": "totals", "title": "Add totals", "dod": "Report tests pass",
+    "allowed_paths": ["report.go", "report_test.go"], "deps": [],
+    "priority": 2, "stack": "go", "field": "brownfield",
+    "review_mode": "dual", "security_audit": false
+  }]
+}
+project must match --project; profile: quick | feature | hardened | research.
+spec_path is required except with --fast-track (omit it then). Optional: tickets_path.
+tickets: 1–25; unique id_ref; allowed_paths: non-empty repo-relative paths.
+priority: 1–5; field: brownfield | bluefield | greenfield.
+Optional per ticket: deps (other id_ref values, acyclic), review_mode (code_only | dual),
+security_audit (boolean), new_service (boolean), exception and preferred_model (strings).`)
 		return nil
 	}
 

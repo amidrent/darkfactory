@@ -644,7 +644,10 @@ func TestEnqueueSpecReviewVerificationFailures(t *testing.T) {
 
 	// 3. Round 2 pass -> then Round 3 revise supersedes Round 2 -> SPEC_REVIEW_SUPERSEDED
 	sr2, _ := env.recordSpecReview("demo", "docs/spec.md", "docs/plan.json", "", book.ProfileFeature, "pass", 0, sr1.CaseID, sr1.ID, 2)
-	sr3, _ := env.recordSpecReview("demo", "docs/spec.md", "docs/plan.json", "", book.ProfileFeature, "revise", 1, sr1.CaseID, sr2.ID, 3)
+	srLast := sr2
+	for round := 3; round <= book.MaxSpecReviewRounds; round++ {
+		srLast, _ = env.recordSpecReview("demo", "docs/spec.md", "docs/plan.json", "", book.ProfileFeature, "revise", 1, sr1.CaseID, srLast.ID, round)
+	}
 	_, err = Enqueue(env.cfg(), EnqueueRequest{PlanFile: "docs/plan.json", SpecReviewID: sr2.ID})
 	assertFaultCode(t, err, "SPEC_REVIEW_SUPERSEDED")
 
@@ -656,7 +659,7 @@ func TestEnqueueSpecReviewVerificationFailures(t *testing.T) {
 			CaseID:     sr1.CaseID,
 			Ref:        book.RoundCapResetRef,
 			Outcome:    "approved",
-			Reason:     "Start a new case after " + sr3.ID,
+			Reason:     "Start a new case after " + srLast.ID,
 			AuthSource: "cli_owner_key",
 		})
 		return err

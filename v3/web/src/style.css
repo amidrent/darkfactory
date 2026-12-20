@@ -1316,6 +1316,26 @@ meter.Wait::-webkit-meter-optimum-value {
   align-items: center;
   gap: 8px;
 }
+.specActions {
+  border-color: color-mix(in srgb, var(--amber) 55%, var(--seam));
+}
+.specCase + .specCase {
+  border-top: 1px solid var(--seam);
+  padding-top: 14px;
+}
+.specDecision {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+}
+.specDecision input {
+  flex: 1 1 15rem;
+  max-width: 30rem;
+}
+.specDecision button {
+  min-height: 42px;
+  white-space: normal;
+}
 .decisionCard {
   padding: 14px;
   border-radius: 11px;

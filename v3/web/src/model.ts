@@ -143,6 +143,40 @@ export type MemGuard = {
   at: number;
   message: string;
 };
+export type SpecFinding = {
+  ID: string;
+  Category?: string;
+  ResolutionMarker?: string;
+  Status: "open" | "still_open" | "fixed" | "dismissed";
+  EvidenceRef?: string;
+};
+export type SpecReview = {
+  ID: string;
+  CaseID: string;
+  PreviousID: string;
+  Project: string;
+  Round: number;
+  SpecPath: string;
+  Status: "pass" | "revise" | "block";
+  OpenFindings: number;
+  Findings?: SpecFinding[];
+  Summary?: string;
+  At: number;
+};
+export type Decision = Partial<Row> & {
+  ID: string;
+  Actor: string;
+  Kind?: string;
+  Project?: string;
+  CaseID?: string;
+  Ref?: string;
+  Outcome?: string;
+  ChoiceText?: string;
+  Reason: string;
+  AuthSource?: string;
+  ExpiresAt?: number;
+  At: number;
+};
 export type Mark = { At: number; Kind: string; ID: string };
 export type State = {
   At: number;
@@ -153,7 +187,10 @@ export type State = {
   Requests?: Record<string, Row>;
   Questions?: Record<string, Row>;
   Words?: Record<string, Row>;
-  Decisions?: Record<string, Row>;
+  MaxSpecReviewRounds?: number;
+  SpecReviews?: Record<string, SpecReview>;
+  Decisions?: Record<string, Decision>;
+  Signals?: Record<string, Mark>;
   Runs?: Record<string, Run>;
   Checks?: Record<string, Check>;
   Proofs?: Record<string, Proof>;
@@ -172,6 +209,70 @@ export type State = {
 };
 export const list = <T>(items?: Record<string, T> | null) =>
   Object.values(items ?? {});
+// Evaluate expiry at snapshot time, including when replaying the Book.
+export function actionableSpecReviews(state: State) {
+  const maxRounds = state.MaxSpecReviewRounds ?? 5;
+  const reviews = list(state.SpecReviews);
+  const latest = new Map<string, SpecReview>();
+  for (const review of reviews) {
+    if (review.Round > (latest.get(review.CaseID)?.Round ?? 0))
+      latest.set(review.CaseID, review);
+  }
+  const active = list(state.Decisions).filter(
+    (d) =>
+      d.Actor === "owner" &&
+      d.Kind === "spec_finding" &&
+      d.At <= state.At &&
+      (!d.ExpiresAt || d.ExpiresAt > state.At) &&
+      !state.Signals?.[`decision_revoked:${d.ID}`],
+  );
+  return [...latest.values()].flatMap((review) => {
+    if (review.Status === "pass") return [];
+    const atCap = review.Round >= maxRounds;
+    // Exclude capped cases already superseded by a successor Round 1 on the same spec.
+    if (
+      atCap &&
+      reviews.some(
+        (other) =>
+          other.CaseID !== review.CaseID &&
+          other.Project === review.Project &&
+          other.SpecPath === review.SpecPath &&
+          other.Round === 1 &&
+          other.At >= review.At,
+      )
+    ) {
+      return [];
+    }
+    const decisions = active.filter(
+      (d) => d.Project === review.Project && d.CaseID === review.CaseID,
+    );
+    const needsRoundCapReset =
+      atCap &&
+      !decisions.some(
+        (d) =>
+          d.Ref === "ROUND_CAP" &&
+          d.Outcome === "approved" &&
+          !state.Signals?.[`decision_consumed:${d.ID}`],
+      );
+    // At round cap, book.approvedHistoricalReset only clears findings on approved or selected_option.
+    const pendingDecisions = (review.Findings ?? []).filter(
+      (f) =>
+        (f.Status === "open" || f.Status === "still_open") &&
+        f.ResolutionMarker === "User decision needed" &&
+        !decisions.some(
+          (d) =>
+            d.Ref === f.ID &&
+            (!atCap ||
+              d.Outcome === "approved" ||
+              d.Outcome === "selected_option"),
+        ),
+    );
+    return needsRoundCapReset || pendingDecisions.length
+      ? [{ review, maxRounds, needsRoundCapReset, pendingDecisions }]
+      : [];
+  });
+}
+
 export const labels: Record<string, string> = {
   running: "В работе",
   done: "Готово",
@@ -260,7 +361,7 @@ export const dur = (ms: number) =>
       : ms < 3600000
         ? `${Math.floor(ms / 60000)} мин`
         : `${Math.floor(ms / 3600000)} ч ${Math.floor(ms / 60000) % 60} мин`;
-export const title = (r: Row) => r.Title || r.Text || r.Reason || r.ID;
+export const title = (r: Row | Decision) => r.Title || r.Text || r.Reason || r.ID;
 export const tone = (s: string) =>
   ["done", "ok", "answered", "auto_accepted", "APPROVE"].includes(s)
     ? "green"

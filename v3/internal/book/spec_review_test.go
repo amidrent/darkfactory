@@ -674,8 +674,8 @@ func TestSpecReviewLegacyReplayAndLiveWriteFence(t *testing.T) {
 	if err != nil || legacy.Round != 3 || HasApprovedRoundCapReset(s, "df", legacy.CaseID, legacy, 100) {
 		t.Fatalf("legacy collision must not authorize reset: %v, %+v", err, legacy)
 	}
-	assertDeniedReviewWrite(t, b, 101, SpecReview{At: 101, Project: "df", CaseID: "F4", SpecPath: "F4.md", Round: 4, PreviousID: "SR74", Status: "pass"})
-	legal := SpecReview{At: 101, Project: "df", CaseID: "new", SpecPath: "new.md", Round: 1, Status: "pass"}
+	// A pre-D-152 case without a successor can now continue at round four.
+	legal := SpecReview{At: 101, Project: "df", CaseID: "F4", SpecPath: "F4.md", Round: 4, PreviousID: "SR74", Status: "pass"}
 	for _, id := range []string{"ROUND_CAP", "round_cap", " Round_Cap "} {
 		reserved := legal
 		reserved.Findings = []SpecFinding{{ID: id, Status: "fixed"}}
@@ -698,8 +698,53 @@ func TestSpecReviewLegacyReplayAndLiveWriteFence(t *testing.T) {
 	}
 	b.Close()
 	_, s = reopen()
-	if sr := s.SpecReviews["SR75"]; sr.CaseID != legal.CaseID || sr.Round != 1 || sr.At != 101 {
+	if sr := s.SpecReviews["SR75"]; sr.CaseID != legal.CaseID || sr.Round != 4 || sr.At != 101 {
 		t.Fatalf("legal write after replay: %+v", sr)
+	}
+}
+
+func TestSpecReviewLegacyThreeRoundHandoffIsReplayOnly(t *testing.T) {
+	b, path := openTestBook(t)
+	if err := b.Change(1, "legacy", func(x *Tx) error {
+		x.Put(Project{ID: "df"})
+		prev := ""
+		for r := 1; r <= 3; r++ {
+			sr, err := x.RecordSpecReview(SpecReview{Project: "df", CaseID: "A", SpecPath: "spec.md",
+				Round: r, PreviousID: prev, Status: "revise", Findings: []SpecFinding{{ID: "F", Status: "open"}}})
+			if err != nil {
+				return err
+			}
+			prev = sr.ID
+		}
+		_, err := x.RecordOwnerDecision(Decision{Project: "df", CaseID: "A", Kind: "spec_finding", Ref: RoundCapResetRef,
+			Outcome: "approved", AuthSource: "cli_owner_key", Reason: "legacy reset", ExpiresAt: 3})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	first := SpecReview{Project: "df", CaseID: "B", SpecPath: "spec.md", Round: 1, At: 2, Status: "revise"}
+	assertDeniedReviewWrite(t, b, 2, first)
+	first.ID = "SR4"
+	raw, err := json.Marshal(State{SpecReviews: map[string]SpecReview{first.ID: first}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendRawEvent(t, b, "book.SpecReview", first.ID, "legacy", raw)
+	b.Close()
+	cold, err := OpenExisting(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cold.Close()
+	if err := cold.Change(3, "continue", func(x *Tx) error {
+		_, err := x.RecordSpecReview(SpecReview{Project: "df", CaseID: "B", SpecPath: "spec.md",
+			Round: 2, PreviousID: first.ID, Status: "pass"})
+		return err
+	}); err != nil {
+		t.Fatalf("legacy handoff must survive replay and reset expiry: %v", err)
+	}
+	if s, err := cold.View(0); err != nil || s.SpecReviews["SR5"].Status != "pass" {
+		t.Fatalf("replay after continuation: %v", err)
 	}
 }
 
@@ -708,7 +753,7 @@ func TestSpecReviewBackdatingCannotReuseExpiredReset(t *testing.T) {
 	if err := b.Change(100, "cap", func(x *Tx) error {
 		x.Put(Project{ID: "df"})
 		prev := ""
-		for r := 1; r <= 3; r++ {
+		for r := 1; r <= MaxSpecReviewRounds; r++ {
 			sr, err := x.RecordSpecReview(SpecReview{Project: "df", CaseID: "A", SpecPath: "spec.md", Round: r,
 				PreviousID: prev, Status: "revise", Findings: []SpecFinding{{ID: "F", Status: "open"}}})
 			if err != nil {
@@ -727,8 +772,8 @@ func TestSpecReviewBackdatingCannotReuseExpiredReset(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Even an active reset never authorizes a fourth round on the same case.
-	assertDeniedReviewWrite(t, b, 120, SpecReview{Project: "df", CaseID: "A", SpecPath: "spec.md", Round: 4, PreviousID: "SR3", At: 120, Status: "pass"})
+	// Even an active reset never authorizes a sixth round on the same case.
+	assertDeniedReviewWrite(t, b, 120, SpecReview{Project: "df", CaseID: "A", SpecPath: "spec.md", Round: 6, PreviousID: "SR5", At: 120, Status: "pass"})
 	backdated := SpecReview{Project: "df", CaseID: "B", SpecPath: "spec.md", Round: 1, At: 120, Status: "pass"}
 	assertDeniedReviewWrite(t, b, 200, backdated)
 	if err := b.Change(200, "mutate_tx_clock", func(x *Tx) error {
@@ -747,13 +792,13 @@ func TestSpecReviewBackdatingCannotReuseExpiredReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cold.Close()
-	if s, err := cold.View(0); err != nil || len(s.SpecReviews) != 3 || s.Last != 110 {
+	if s, err := cold.View(0); err != nil || len(s.SpecReviews) != 5 || s.SpecReviews["SR5"].Round != 5 || s.Last != 110 {
 		t.Fatalf("rejected writes leaked into cold replay: last=%d, err=%v", s.Last, err)
 	}
 }
 
 func TestRoundCapResetAsOfRequiresAllOwnerChoices(t *testing.T) {
-	capped := SpecReview{ID: "SR9", SpecPath: "spec.md", Round: 3, Status: "block", At: 100, Findings: []SpecFinding{
+	capped := SpecReview{ID: "SR9", SpecPath: "spec.md", Round: MaxSpecReviewRounds, Status: "block", At: 100, Findings: []SpecFinding{
 		{ID: "F1", Status: "open", ResolutionMarker: "User decision needed"},
 		{ID: "F2", Status: "still_open", ResolutionMarker: "User decision needed"},
 		{ID: "F3", Status: "fixed", ResolutionMarker: "User decision needed"},
@@ -770,8 +815,8 @@ func TestRoundCapResetAsOfRequiresAllOwnerChoices(t *testing.T) {
 		}
 	}
 	for _, invalid := range []SpecReview{
-		{Round: 2, Status: "revise"}, {Round: 3, Status: "pass"},
-		{Round: 4, Status: "revise", Findings: []SpecFinding{{ID: " round_cap ", Status: "still_open"}}},
+		{Round: 3, Status: "revise"}, {Round: 4, Status: "revise"}, {Round: 5, Status: "pass"},
+		{Round: 5, Status: "revise", Findings: []SpecFinding{{ID: " round_cap ", Status: "still_open"}}},
 	} {
 		if HasApprovedRoundCapReset(s, "df", "A", invalid, 120) || IsSupersededCappedCase(s, "df", "A", invalid, "B", 1, 120) {
 			t.Errorf("invalid handoff: %+v", invalid)

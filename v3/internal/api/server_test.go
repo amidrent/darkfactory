@@ -884,6 +884,60 @@ func TestAPIDecideAndRevokeAuthSources(t *testing.T) {
 	}
 }
 
+func TestSpecReviewTailscaleResetWithoutOwnerKey(t *testing.T) {
+	live, err := book.Open(filepath.Join(t.TempDir(), "private", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
+	var latest book.SpecReview
+	if err := live.Change(1, "review", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "demo"})
+		for r := 1; r <= book.MaxSpecReviewRounds; r++ {
+			latest, err = x.RecordSpecReview(book.SpecReview{Project: "demo", CaseID: "case-a", SpecPath: "spec.md",
+				Round: r, PreviousID: latest.ID, Status: "revise", Findings: []book.SpecFinding{
+					{ID: "F1", Status: "open", ResolutionMarker: "User decision needed"},
+				}})
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const host = "worker.example.test:7313"
+	srv := Server{Live: live, Write: true, PublicOrigin: "https://" + host, TailscaleOwner: "owner-login"}
+	call := func(method, path, body string, result any) {
+		t.Helper()
+		r := httptest.NewRequest(method, "/api/"+path+"?mode=live", strings.NewReader(body))
+		r.Host = host
+		r.Header.Set("Origin", srv.PublicOrigin)
+		r.Header.Set("Tailscale-User-Login", srv.TailscaleOwner)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, r)
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), result) != nil {
+			t.Fatalf("%s %s: HTTP %d or invalid JSON", method, path, w.Code)
+		}
+	}
+	for i, body := range []string{
+		`{"Project":"demo","Kind":"spec_finding","CaseID":"case-a","Ref":"ROUND_CAP","Outcome":"approved","Reason":"Owner approved round-cap reset via Observatory"}`,
+		`{"Project":"demo","Kind":"spec_finding","CaseID":"case-a","Ref":"F1","Outcome":"selected_option","ChoiceText":"B","Reason":"Owner decision via Herdr Book"}`,
+	} {
+		var d book.Decision
+		call("POST", "decide", body, &d)
+		var snap Snapshot
+		call("GET", "state", "", &snap)
+		if d.AuthSource != "api_tailscale" || !snap.Writable || snap.Decisions[d.ID] != d || snap.MaxSpecReviewRounds != latest.Round {
+			t.Fatal("owner action or live snapshot did not preserve Tailscale access and review state")
+		}
+		if book.HasApprovedRoundCapReset(snap.State, "demo", "case-a", snap.SpecReviews[latest.ID], snap.At) != (i == 1) {
+			t.Fatal("reset must also require the outstanding product choice")
+		}
+	}
+}
+
 func TestAPIDecideRejections(t *testing.T) {
 	dir := t.TempDir()
 	_ = os.Chmod(dir, 0700)
@@ -1818,6 +1872,19 @@ func TestAPIStateScrubsSpecReviewsReportRelPathAndLogSource(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if err := live.Change(1001, "owner", func(x *book.Tx) error {
+		d, err := x.RecordOwnerDecision(book.Decision{Project: "darkfactory", CaseID: "w1-a4b", Kind: "spec_finding",
+			Ref: book.RoundCapResetRef, Outcome: "approved", Reason: "restart", AuthSource: "api_owner_key"})
+		if err != nil {
+			return err
+		}
+		x.Put(book.Signal{ID: "unrelated", Kind: "diagnostic", Ref: "other signal", At: x.At})
+		x.Put(book.Signal{ID: book.DecisionConsumedSignalID(d.ID), Kind: book.SignalDecisionConsumed, Ref: "private consumer", At: x.At})
+		return x.RevokeOwnerDecision(d.ID, "private revocation")
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	// 1. Direct api.Project call scrubs ReportRelPath & LogSource without mutating caller's input map.
 	st, err := live.View(0)
 	if err != nil {
@@ -1834,6 +1901,10 @@ func TestAPIStateScrubsSpecReviewsReportRelPathAndLogSource(t *testing.T) {
 		t.Fatal("Project mutated caller's input SpecReviews map")
 	}
 
+	if len(st.Signals) != 3 || st.Signals[book.DecisionRevokedSignalID("D1")].Ref == "" || len(Project(st, 2000, 1000, false, true).Signals) != 0 {
+		t.Fatal("projection changed source signals or exposed them to the miniapp")
+	}
+
 	// 2. HTTP GET /api/state?mode=live omits ReportRelPath and LogSource completely from JSON.
 	key := rand.Text() + rand.Text()
 	srv := Server{Host: "127.0.0.1:7313", Live: live, Secret: key}
@@ -1846,7 +1917,7 @@ func TestAPIStateScrubsSpecReviewsReportRelPathAndLogSource(t *testing.T) {
 		t.Fatalf("GET /api/state got %d: %s", w.Code, w.Body.String())
 	}
 	body := w.Body.String()
-	for _, forbidden := range []string{"ReportRelPath", "LogSource", "private-report-SR1.md", "transcript_full.jsonl"} {
+	for _, forbidden := range []string{"ReportRelPath", "LogSource", "private-report-SR1.md", "transcript_full.jsonl", "private consumer", "private revocation", "other signal"} {
 		if strings.Contains(body, forbidden) {
 			t.Fatalf("/api/state leaked %q in body: %s", forbidden, body)
 		}
@@ -1854,6 +1925,10 @@ func TestAPIStateScrubsSpecReviewsReportRelPathAndLogSource(t *testing.T) {
 	var got Snapshot
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
+	}
+	if got.MaxSpecReviewRounds != book.MaxSpecReviewRounds || got.Decisions["D1"].Ref != book.RoundCapResetRef || len(got.Signals) != 2 ||
+		got.Signals["decision_revoked:D1"].ID == "" || got.Signals["decision_consumed:D1"].ID == "" {
+		t.Fatalf("missing round cap or decision markers: cap=%d signals=%v", got.MaxSpecReviewRounds, got.Signals)
 	}
 	if got.SpecReviews["SR1"].ID != "SR1" || got.SpecReviews["SR1"].Status != "pass" || got.SpecReviews["SR1"].ReportSHA256 != strings.Repeat("c", 64) {
 		t.Fatalf("unexpected SpecReviews in /api/state: %+v", got.SpecReviews)

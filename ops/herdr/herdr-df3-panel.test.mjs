@@ -32,6 +32,9 @@ import {
   DF3_BOOK_REL,
   DF3_SERVE_ENV_REL,
   DF3_WEB_URL,
+  DF3_LOCAL_DECIDE_URL,
+  DF3_REMOTE_DECIDE_URL,
+  LOCAL_DECIDE_SH,
   LOCAL_ANSWER_SH,
   LOCAL_API_SH,
   LOCAL_PUBLIC_ORIGIN_SH,
@@ -39,6 +42,7 @@ import {
   LOCAL_SCORECARD_SH,
   LOCAL_STATUS_SH,
   PROJECT_REGISTRY,
+  actionableSpecReviews,
   buildAnswerPayload,
   buildRequestCommandArgs,
   buildTaskPipeline,
@@ -63,6 +67,7 @@ const appDir = fileURLToPath(new URL("./app/", import.meta.url));
 const nativeStubSource = `
 export * from ${JSON.stringify(fixtureUrl)};
 import { div as stubDiv } from ${JSON.stringify(fixtureUrl)};
+export const nextCommand = () => {};
 export class TextareaState {
   constructor(opts = {}) { this.opts = opts; this.text = ""; }
   static new(opts = {}) { return new TextareaState(opts); }
@@ -81,9 +86,10 @@ const hooks = registerHooks({
     return next(id, context);
   },
 });
-const [{ default: FactoryMap, fetchLiveDf3State, normalizePiGeminiUltra, resolveDf3WebUrl }, { fetchFactoryEvents }] = await Promise.all([
+const [{ default: FactoryMap, fetchLiveDf3State, normalizePiGeminiUltra, resolveDf3WebUrl }, { fetchFactoryEvents }, { default: Status }] = await Promise.all([
   import("./app/mods/factory-map/main.js"),
   import("./app/mods/factory-map/df3-view.js"),
+  import("./app/mods/df-status/main.js"),
 ]).finally(() => hooks.deregister());
 
 const SHA_A = "3f2313cb0c648c06fe73818f2df9df74c7947369";
@@ -427,6 +433,7 @@ test("POSIX sh syntax check (/bin/sh -n -c) passes on ALL df3 shell helpers with
     LOCAL_API_SH,
     LOCAL_SCORECARD_SH,
     LOCAL_EVENTS_SH: factoryEventsRequest("101:3").script,
+    LOCAL_DECIDE_SH,
     LOCAL_ANSWER_SH,
     LOCAL_STATUS_SH,
     LOCAL_REQUEST_SH,
@@ -1073,6 +1080,154 @@ test("non-blocking concurrent refresh: offline snapshot does not block df3 and o
   assert.match(view.df3.error, /worker sleeping/);
 });
 
+const specFinding = {
+  ID: "F1", Category: "Requirements gap", ResolutionMarker: "User decision needed",
+  Status: "still_open", EvidenceRef: "Section 3: choose a mode",
+};
+const specReview = {
+  ID: "SR5", CaseID: "case-a", Project: "darkfactory", SpecPath: "docs/spec.md", Round: 5, Status: "revise", Findings: [specFinding], At: 50,
+};
+const specState = { ...LIVE_API_STATE_JSON, Questions: {}, SpecReviews: { SR5: specReview } };
+const capDecision = {
+  ID: "D1", Actor: "owner", At: 10, Kind: "spec_finding", Project: "darkfactory", CaseID: "case-a",
+  Ref: "ROUND_CAP", Outcome: "approved",
+};
+
+test("spec actions use only latest non-pass reviews, live cap and matching active decisions", () => {
+  const [initial] = actionableSpecReviews(specState);
+  assert.deepEqual(initial, { review: specReview, maxRounds: 5, needsRoundCapReset: true, pendingDecisions: [specFinding] });
+  const later = { ...specReview, ID: "SR6", Round: 6, Findings: [
+    { ...specFinding, Status: "open" }, { ...specFinding, ID: "F2", Status: "fixed" },
+    { ...specFinding, ID: "F3", ResolutionMarker: "Author fix" },
+  ] };
+  const custom = { ...specState, MaxSpecReviewRounds: 7, SpecReviews: { SR6: later, SR5: specReview } };
+  assert.deepEqual(actionableSpecReviews(custom), [
+    { review: later, maxRounds: 7, needsRoundCapReset: false, pendingDecisions: [later.Findings[0]] },
+  ]);
+  assert.deepEqual(actionableSpecReviews({ ...custom, SpecReviews: { SR5: specReview, SR6: { ...later, Status: "pass" } } }), []);
+  const choice = { ...capDecision, ID: "D2", Ref: "F1", Outcome: "selected_option", ChoiceText: "option B" };
+  const decided = { ...specState, Decisions: { D1: capDecision, D2: choice } };
+  assert.deepEqual(actionableSpecReviews(decided), []);
+  // At round cap, Outcome: "rejected" does not clear a User decision needed finding.
+  const [rejectedAtCap] = actionableSpecReviews({ ...specState, Decisions: { D1: capDecision, D2: { ...choice, Outcome: "rejected" } } });
+  assert.equal(rejectedAtCap.needsRoundCapReset, false);
+  assert.deepEqual(rejectedAtCap.pendingDecisions, [specFinding]);
+  // Below round cap, Outcome: "rejected" clears the finding for the next round.
+  const midRound = { ...specReview, ID: "SR2", Round: 2 };
+  assert.deepEqual(actionableSpecReviews({ ...specState, SpecReviews: { SR2: midRound }, Decisions: { D2: { ...choice, Outcome: "rejected" } } }), []);
+  // Superseded capped Case A stays excluded even after ROUND_CAP expires or is revoked.
+  const successor = { ...specReview, ID: "SR6", CaseID: "case-b", Round: 1, Status: "pass", Findings: [], At: 70 };
+  assert.deepEqual(actionableSpecReviews({
+    ...specState,
+    SpecReviews: { SR5: specReview, SR6: successor },
+    Decisions: { D1: { ...capDecision, ExpiresAt: 80 } },
+    Signals: { "decision_revoked:D1": { ID: "decision_revoked:D1" } },
+  }), []);
+  for (const mismatch of [
+    { Actor: "worker" }, { Kind: "urgent_fast_track" }, { Project: "other" }, { CaseID: "B" },
+    { Ref: "F2" }, { Outcome: "rejected" }, { ExpiresAt: specState.At }, { At: specState.At + 1 },
+  ]) {
+    const [action] = actionableSpecReviews({ ...specState, Decisions: { D1: { ...capDecision, ...mismatch }, D2: choice } });
+    assert.equal(action.needsRoundCapReset, true);
+    assert.deepEqual(action.pendingDecisions, []);
+  }
+  for (const id of ["decision_revoked:D1", "decision_consumed:D1", "decision_revoked:D2"]) {
+    const [action] = actionableSpecReviews({ ...decided, Signals: { [id]: { ID: id } } });
+    assert.equal(action.needsRoundCapReset, id.endsWith("D1"));
+    assert.deepEqual(action.pendingDecisions, id.endsWith("D2") ? [specFinding] : []);
+  }
+});
+
+function specInbox(source) {
+  resetHost();
+  const view = new FactoryMap();
+  view.init();
+  view.tab = "df3";
+  view.df3.subtab = "book";
+  view.df3.state = normalizeDf3State(specState, source);
+  return view;
+}
+
+test("Book ROUND_CAP posts once through the worker with a separate JSON argument, then refreshes", async () => {
+  const view = specInbox("api_local");
+  const status = new Status();
+  status.init();
+  status.state = view.df3.state;
+  const pill = byId(status.render(), "df-needs-you-pill");
+  assert.equal(textOf(pill), "Needs you · 2");
+  view.df3.subtab = "queue";
+  click(pill);
+  const rendered = view.render();
+  const card = byId(rendered, "spec-review-SR5");
+  assert.match(textOf(rendered), /Нужен владелец \(2\)/);
+  assert.match(textOf(card), /darkfactory · case-a.*SR5 · Round 5\/5.*ROUND_CAP.*F1 · Requirements gap.*Section 3/);
+  assert.doesNotMatch(textOf(card), /df3|v3/i);
+  assert.match(textOf(card), /Одобрить.*Выбрать вариант/);
+  assert.doesNotMatch(textOf(card), /Отклонить/);
+  assert.equal(DF3_LOCAL_DECIDE_URL, "http://127.0.0.1:7313/api/decide?mode=live");
+  assert.equal(DF3_REMOTE_DECIDE_URL, `${DF3_WEB_URL}/api/decide?mode=live`);
+  const after = { ...specState, Decisions: { D1: capDecision } };
+  const pending = Promise.withResolvers();
+  host.execImpl = (_cmd, args) => args[1] === LOCAL_DECIDE_SH ? pending.promise : { code: 0, stdout: JSON.stringify(after) };
+  const button = byId(card, "decide-SR5-ROUND_CAP-approved");
+  const sent = click(button);
+  await click(button);
+  assert.equal(host.execCalls.length, 1);
+  const [cmd, args, opts] = host.execCalls[0];
+  assert.equal(cmd, "sh");
+  assert.equal(opts.on, "cloud-worker");
+  assert.deepEqual(args.slice(0, 3), ["-c", LOCAL_DECIDE_SH, "_"]);
+  assert.deepEqual(JSON.parse(args[3]), {
+    Project: "darkfactory", Kind: "spec_finding", CaseID: "case-a", Ref: "ROUND_CAP", Outcome: "approved",
+    Reason: "Owner approved round-cap reset via Herdr Book",
+  });
+  pending.resolve({ code: 0 });
+  await sent;
+  assert.equal(byId(view.render(), "decide-SR5-ROUND_CAP-approved"), undefined);
+  assert.match(textOf(view.render()), /решение записано в Книгу/);
+  await click(button);
+  assert.equal(host.execCalls.filter(([, args]) => args[1] === LOCAL_DECIDE_SH).length, 1, "stale click");
+});
+
+test("Book decision buttons use Tailscale HTTPS without a key and never retry a denied POST locally", async (t) => {
+  const view = specInbox("api_https");
+  view.df3.webUrl = "https://worker.example.test/";
+  const send = t.mock.method(globalThis, "fetch", async () => ({ ok: false, status: 403 }));
+  const rendered = view.render();
+  await click(byId(rendered, "decide-SR5-F1-selected_option"));
+  assert.equal(send.mock.callCount(), 0);
+  assert.match(view.df3.actionMessage, /Введите выбранный вариант/);
+  view.df3.decisionInputs.get("SR5-F1").set_value("  option B  ");
+  assert.equal(byId(view.render(), "decide-SR5-F1-rejected"), undefined);
+  for (const outcome of ["approved", "selected_option"]) {
+    await click(byId(view.render(), `decide-SR5-F1-${outcome}`));
+    const [url, opts] = send.mock.calls.at(-1).arguments;
+    assert.equal(url, "https://worker.example.test/api/decide?mode=live");
+    assert.equal(opts.method, "POST");
+    assert.equal(opts.redirect, "error");
+    assert.deepEqual(opts.headers, { "Content-Type": "application/json" });
+    assert.deepEqual(JSON.parse(opts.body), {
+      Project: "darkfactory", Kind: "spec_finding", CaseID: "case-a", Ref: "F1", Outcome: outcome,
+      Reason: outcome === "selected_option" ? "Owner decision via Herdr Book" : "option B",
+      ...(outcome === "selected_option" ? { ChoiceText: "option B" } : {}),
+    });
+    assert.match(view.df3.actionMessage, /Решение отклонено.*403/);
+  }
+  // Below round cap, rejected IS available and posts cleanly.
+  view.df3.state = normalizeDf3State({ ...specState, SpecReviews: { SR2: { ...specReview, ID: "SR2", Round: 2 } } }, "api_https");
+  view.render();
+  view.df3.decisionInputs.get("SR2-F1").set_value("  reject note  ");
+  await click(byId(view.render(), "decide-SR2-F1-rejected"));
+  assert.deepEqual(JSON.parse(send.mock.calls.at(-1).arguments[1].body), {
+    Project: "darkfactory", Kind: "spec_finding", CaseID: "case-a", Ref: "F1", Outcome: "rejected", Reason: "reject note",
+  });
+  view.df3.state.writable = false;
+  assert.equal(byId(view.render(), "decide-SR2-F1-approved").events.on_click, undefined);
+  await click(byId(rendered, "decide-SR5-F1-approved"));
+  assert.equal(send.mock.callCount(), 3);
+  assert.deepEqual(host.execCalls, []);
+});
+
 test("+ Новая задача composer, 1-click NeedsYou answer, df.mapTab routing, and expand toggle", async () => {
   resetHost();
   assert.throws(() => buildRequestCommandArgs({ project: "../bad", profile: "feature", text: "a", outcome: "b" }));
@@ -1384,7 +1539,7 @@ test("strict GPUI runtime contract & flex scroll-chain verification across ALL v
     // Populated render of ALL views (including expanded composer + NeedsYou + Sparklines + Trends + Cloud €)
     view.piGeminiUltra = piSample(Date.now());
     view.snap = USAGE_SNAPSHOT_FIXTURE;
-    view.df3.state = modelMod.normalizeDf3State(LIVE_API_STATE_JSON, "api_local");
+    view.df3.state = modelMod.normalizeDf3State(specState, "api_local");
     view.df3.scorecard = normalizeFactoryScorecard(LIVE_SCORECARD);
     view.df3.latestEvent = normalizeFactoryEvents(LIVE_EVENTS).recent.at(-1);
     view.df3.error = null;
@@ -1921,6 +2076,14 @@ test("W2R-P1-13: POSIX sh helpers enforce single-active-Book, matching serve.env
     assert.equal(apiRes.status, 0);
     assert.equal(await readFile(`${cap}.stdin`, "utf8"), ["Authorization:", "Bearer", legacyKey].join(" ") + "\n");
     assert.doesNotMatch(await readFile(`${cap}.argv`, "utf8"), new RegExp(legacyKey));
+
+    const decision = JSON.stringify({ Ref: "ROUND_CAP", Reason: "literal $(text)" });
+    const decideRes = runSh(LOCAL_DECIDE_SH, home, [decision], fakeBin);
+    assert.equal(decideRes.status, 0);
+    assert.equal(await readFile(`${cap}.stdin`, "utf8"), ["Authorization:", "Bearer", legacyKey].join(" ") + "\n");
+    const argv = (await readFile(`${cap}.argv`, "utf8")).trim().split("\n");
+    assert.deepEqual(argv.slice(-3), ["--data-raw", decision, DF3_LOCAL_DECIDE_URL]);
+    assert.ok(!argv.join(" ").includes(legacyKey));
 
     const ansRes = runSh(LOCAL_ANSWER_SH, home, ['{"ID":"Q1"}'], fakeBin);
     assert.equal(ansRes.status, 0);

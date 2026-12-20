@@ -5,6 +5,8 @@ export const DF3_WEB_URL = "__DF_DF3_WEB_URL__";
 const LOOPBACK = "http://127.0.0.1:7313";
 export const STATE_PATH = "/api/state?mode=live";
 export const SCORECARD_PATH = "/api/scorecard?window=24h";
+export const DECIDE_PATH = "/api/decide?mode=live";
+export const DF3_LOCAL_DECIDE_URL = LOOPBACK + DECIDE_PATH;
 export const DF3_LOCAL_API_URL = LOOPBACK + STATE_PATH;
 export const DF3_LOCAL_ANSWER_URL = "http://127.0.0.1:7313/api/answer?mode=live";
 export const DF_BOOK_REL = ".local/state/df-live/book.db";
@@ -37,6 +39,7 @@ export function joinDf3Url(baseUrl, suffix = "/") {
 }
 
 export const DF3_REMOTE_API_URL = joinDf3Url(DF3_WEB_URL, STATE_PATH);
+export const DF3_REMOTE_DECIDE_URL = joinDf3Url(DF3_WEB_URL, DECIDE_PATH);
 export const DF3_REMOTE_ANSWER_URL = joinDf3Url(DF3_WEB_URL, "/api/answer?mode=live");
 
 // POSIX sh scripts executed on cloud-worker.
@@ -120,11 +123,14 @@ export const LOCAL_STATUS_SH = [
   'exec "$BIN" status --book "$BOOK" --json',
 ].join("; ");
 
-export const LOCAL_ANSWER_SH = [
+const localPost = (url) => [
   ...readServeEnvKeySh("DF_OWNER_KEY", "DF3_OWNER_KEY", "KEY"),
   'PAYLOAD="$1"',
-  `printf 'Authorization: %s %s\\n' Bearer "$KEY" | curl -fsS --max-time 6 -X POST -H 'Content-Type: application/json' -H @- --data-raw "$PAYLOAD" '${DF3_LOCAL_ANSWER_URL}'`,
+  `printf 'Authorization: %s %s\\n' Bearer "$KEY" | curl -fsS --max-time 6 -X POST -H 'Content-Type: application/json' -H @- --data-raw "$PAYLOAD" '${url}'`,
 ].join("; ");
+
+export const LOCAL_ANSWER_SH = localPost(DF3_LOCAL_ANSWER_URL);
+export const LOCAL_DECIDE_SH = localPost(DF3_LOCAL_DECIDE_URL);
 
 export const LOCAL_REQUEST_SH = [
   ...SELECT_ACTIVE_STATE_SH,
@@ -338,6 +344,39 @@ function valuesOf(objOrArr) {
   if (Array.isArray(objOrArr)) return objOrArr;
   if (objOrArr && typeof objOrArr === "object") return Object.values(objOrArr);
   return [];
+}
+
+// Keep in sync with the Observatory projection in web/src/model.ts. Expiry
+// uses the Book timestamp, never the workstation's clock.
+export function actionableSpecReviews(state) {
+  const maxRounds = state.MaxSpecReviewRounds ?? 5;
+  const reviews = valuesOf(state.SpecReviews);
+  const latest = new Map();
+  for (const review of reviews) {
+    if (review.Round > (latest.get(review.CaseID)?.Round ?? 0)) latest.set(review.CaseID, review);
+  }
+  const active = valuesOf(state.Decisions).filter((d) =>
+    d.Actor === "owner" && d.Kind === "spec_finding" && d.At <= state.At &&
+    (!d.ExpiresAt || d.ExpiresAt > state.At) && !state.Signals?.[`decision_revoked:${d.ID}`]);
+  return [...latest.values()].flatMap((review) => {
+    if (review.Status === "pass") return [];
+    const atCap = review.Round >= maxRounds;
+    // Exclude capped cases already superseded by a successor Round 1 on the same spec.
+    if (atCap && reviews.some((other) =>
+      other.CaseID !== review.CaseID && other.Project === review.Project &&
+      other.SpecPath === review.SpecPath && other.Round === 1 && other.At >= review.At)) {
+      return [];
+    }
+    const decisions = active.filter((d) => d.Project === review.Project && d.CaseID === review.CaseID);
+    const needsRoundCapReset = atCap && !decisions.some((d) =>
+      d.Ref === "ROUND_CAP" && d.Outcome === "approved" && !state.Signals?.[`decision_consumed:${d.ID}`]);
+    // At round cap, book.approvedHistoricalReset only clears findings on approved or selected_option.
+    const pendingDecisions = (review.Findings ?? []).filter((f) =>
+      (f.Status === "open" || f.Status === "still_open") && f.ResolutionMarker === "User decision needed" &&
+      !decisions.some((d) => d.Ref === f.ID && (!atCap || d.Outcome === "approved" || d.Outcome === "selected_option")));
+    return needsRoundCapReset || pendingDecisions.length
+      ? [{ review, maxRounds, needsRoundCapReset, pendingDecisions }] : [];
+  });
 }
 
 /**
@@ -560,10 +599,14 @@ export function normalizeDf3State(raw, source = "api_local") {
   const queue = Array.isArray(rawQueue) ? rawQueue
     : tasks.filter((task) => ["queued", "rework"].includes(task.status)).map((task) => task.id);
 
+  const specActions = actionableSpecReviews(raw);
+  const specDecisionCount = specActions.reduce((n, a) => n + Number(a.needsRoundCapReset) + a.pendingDecisions.length, 0);
   return {
     source,
     atMs,
     writable,
+    specActions,
+    specDecisionCount,
     slots,
     freeMiB,
     projects,

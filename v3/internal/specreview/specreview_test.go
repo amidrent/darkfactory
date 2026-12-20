@@ -1243,7 +1243,7 @@ func TestRound1ReviseDecideRound2PassAndAntiReset(t *testing.T) {
 
 func TestCalibratedPromptAndVerdict(t *testing.T) {
 	const doc = "/catalog/releases/r1/reviewer.md"
-	for round := 1; round <= 3; round++ {
+	for round := 1; round <= MaxSpecReviewRounds; round++ {
 		plan := CasePlan{CaseID: "A", Round: round}
 		prompt := BuildReviewPromptWithSkill(Packet{}, plan, nil, doc)
 		for _, want := range []string{doc, "MUST read", "before issuing a verdict", "Agreed-decision violation", "Requirements conflict",
@@ -1254,7 +1254,9 @@ func TestCalibratedPromptAndVerdict(t *testing.T) {
 			}
 		}
 		if strings.Contains(prompt, "delta-only") != (round >= 2) || strings.Contains(prompt, "new P0/P1") != (round >= 2) ||
-			strings.Contains(prompt, "final convergence sign-off") != (round == 3) {
+			strings.Contains(prompt, "final convergence sign-off") != (round == MaxSpecReviewRounds) ||
+			strings.Contains(prompt, "Round 5 is the final convergence sign-off") != (round == 5) ||
+			strings.Contains(prompt, "there is no round 6.") != (round == 5) {
 			t.Errorf("wrong R%d scope: %s", round, prompt)
 		}
 		plain := BuildReviewPrompt(Packet{}, plan, nil)
@@ -1271,6 +1273,34 @@ func TestCalibratedPromptAndVerdict(t *testing.T) {
 			_, err := ValidateFindings(book.State{}, "df", "A", nil, ReviewOutput{Status: status, Findings: findings}, 1)
 			assertFaultCode(t, err, "SPEC_REVIEW_NO_OPEN_FINDINGS")
 		}
+	}
+}
+
+func TestValidateFindingsSensitiveFields(t *testing.T) {
+	mail := strings.Join([]string{"sample", "example.invalid"}, "@")
+	for _, tc := range []struct {
+		field string
+		f     book.SpecFinding
+	}{
+		{"ID", book.SpecFinding{ID: mail}},
+		{"category", book.SpecFinding{ID: "F", Category: mail}},
+		{"resolution marker", book.SpecFinding{ID: "F", ResolutionMarker: mail}},
+		{"evidence_ref", book.SpecFinding{ID: "F", EvidenceRef: mail}},
+		{"evidence_ref", book.SpecFinding{ID: "F", EvidenceRef: "Bearer " + strings.Repeat("x", 12)}},
+	} {
+		tc.f.Status = "open"
+		_, err := ValidateFindings(book.State{}, "df", "A", nil, ReviewOutput{Status: "revise", Findings: []book.SpecFinding{tc.f}}, 1)
+		assertFaultCode(t, err, "FINDING_INVALID")
+		if msg := err.Error(); !strings.Contains(msg, tc.field+" contains sensitive data") || !strings.Contains(msg, "redacted before retrying") ||
+			strings.Contains(msg, "unsafe characters") || strings.Contains(msg, mail) || strings.Contains(msg, "Bearer") {
+			t.Errorf("misleading or unredacted diagnostic: %s", msg)
+		}
+	}
+	out := ReviewOutput{Status: "revise", Findings: []book.SpecFinding{{ID: "F", Status: "open", EvidenceRef: "bad\x00value"}}}
+	_, err := ValidateFindings(book.State{}, "df", "A", nil, out, 1)
+	assertFaultCode(t, err, "FINDING_INVALID")
+	if !strings.Contains(err.Error(), "unsafe characters") {
+		t.Errorf("non-sensitive validation changed: %v", err)
 	}
 }
 
@@ -1336,13 +1366,18 @@ func TestRoundCapHandoffAndColdReplay(t *testing.T) {
 				before := executor.callCount
 				_, err := Run(t.Context(), cfg, f.reviewRequest(caseID))
 				assertFaultCode(t, err, code)
+				for _, want := range []string{"Observatory (:7313)", "Herdr Book", "round-cap reset button", "dfc decide --write --project " + f.project, "--kind spec_finding --case-id A --ref ROUND_CAP --outcome approved --reason"} {
+					if !strings.Contains(err.Error(), want) {
+						t.Fatalf("missing %q in %v", want, err)
+					}
+				}
 				if executor.callCount != before {
 					t.Fatalf("launched reviewer despite %s", code)
 				}
 				err = f.book.Change(f.nowMs, "denied", func(x *book.Tx) error {
 					sr := book.SpecReview{Project: f.project, SpecPath: f.specRel, CaseID: caseID, Round: 1, Status: "pass"}
 					if caseID == "A" {
-						sr.Round, sr.PreviousID = 4, "SR3"
+						sr.Round, sr.PreviousID = 6, "SR5"
 					}
 					_, err := x.RecordSpecReview(sr)
 					return err
@@ -1351,7 +1386,7 @@ func TestRoundCapHandoffAndColdReplay(t *testing.T) {
 					t.Fatalf("Book did not enforce %s: %v", code, err)
 				}
 			}
-			for r := 1; r <= 3; r++ {
+			for r := 1; r <= 5; r++ {
 				commit("A", r, "revise")
 			}
 			const blocked = "SPEC_REVIEW_OPEN_CASE_EXISTS"
@@ -1396,10 +1431,10 @@ func TestRoundCapHandoffAndColdReplay(t *testing.T) {
 			}
 			defer cold.Close()
 			s, err := cold.View(0)
-			if err != nil || len(s.SpecReviews) != 5 || len(s.Runs) != 5 || s.SpecReviews[last.ID].PreviousID != first.ID || s.SpecReviews[last.ID].Status != "pass" {
+			if err != nil || len(s.SpecReviews) != 7 || len(s.Runs) != 7 || s.SpecReviews[last.ID].PreviousID != first.ID || s.SpecReviews[last.ID].Status != "pass" {
 				t.Fatalf("cold replay: %d reviews, %d runs, err=%v", len(s.SpecReviews), len(s.Runs), err)
 			}
-			if book.HasApprovedRoundCapReset(s, f.project, "A", s.SpecReviews["SR3"], last.At) {
+			if book.HasApprovedRoundCapReset(s, f.project, "A", s.SpecReviews["SR5"], last.At) {
 				t.Fatal("control: reset still active after B R1")
 			}
 			if plan, err := ResolveCaseRoundAt(s, f.project, f.specRel, "B", last.ID, last.At); err != nil || plan.Round != 3 {
@@ -1423,7 +1458,7 @@ func TestReverseOrderCannotSupersedeCappedCase(t *testing.T) {
 					return err
 				}
 				prev := ""
-				for round := 1; round <= 3; round++ {
+				for round := 1; round <= MaxSpecReviewRounds; round++ {
 					sr, err := x.RecordSpecReview(book.SpecReview{Project: f.project, SpecPath: f.specRel, CaseID: "A", Round: round,
 						PreviousID: prev, Status: "revise", Findings: []book.SpecFinding{{ID: "F", Status: "open", ResolutionMarker: "User decision needed"}}})
 					if err != nil {
@@ -1463,7 +1498,7 @@ func TestRunRechecksCapAndResetInTransaction(t *testing.T) {
 					if round > 1 {
 						sr.PreviousID = fmt.Sprintf("SR%d", round-1)
 					}
-					if round == 3 {
+					if round == MaxSpecReviewRounds {
 						sr.Status, sr.Findings = "revise", []book.SpecFinding{{ID: "F", Status: "open"}}
 					}
 					_, err := x.RecordSpecReview(sr)
@@ -1472,15 +1507,16 @@ func TestRunRechecksCapAndResetInTransaction(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			advance(1)
-			advance(2)
+			for round := 1; round < MaxSpecReviewRounds; round++ {
+				advance(round)
+			}
 			if tc.caseID == "B" {
-				advance(3)
+				advance(MaxSpecReviewRounds)
 			}
 			reset := f.decideForA(t, book.RoundCapResetRef, "approved", 0)
 			executor := &stubExecutor{fn: func(context.Context, ExecuteRequest) (ReviewOutput, string, error) {
 				if tc.caseID == "A" {
-					advance(3) // Concurrent R3 winner: no R4, even with approval.
+					advance(MaxSpecReviewRounds) // Concurrent final round: no extension even with approval.
 				} else {
 					f.revokeReviewDecision(t, reset) // After launch but before B R1 commits.
 				}
@@ -1489,7 +1525,7 @@ func TestRunRechecksCapAndResetInTransaction(t *testing.T) {
 			_, err := Run(t.Context(), f.baseConfig(executor), f.reviewRequest(tc.caseID))
 			assertFaultCode(t, err, tc.code)
 			s, err := f.book.View(0)
-			if err != nil || executor.callCount != 1 || len(s.Runs) != 0 || len(s.SpecReviews) != 3 {
+			if err != nil || executor.callCount != 1 || len(s.Runs) != 0 || len(s.SpecReviews) != MaxSpecReviewRounds {
 				t.Fatalf("non-atomic rejection: runs=%d reviews=%d err=%v", len(s.Runs), len(s.SpecReviews), err)
 			}
 		})

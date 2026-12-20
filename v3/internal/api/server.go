@@ -55,6 +55,8 @@ type Snapshot struct {
 	Diagnostics  diagnostics.Report
 	Writable     bool
 	Demo         bool
+
+	MaxSpecReviewRounds int
 }
 
 func Project(s book.State, at, from int64, demoMode, mini bool) Snapshot {
@@ -118,6 +120,8 @@ func Project(s book.State, at, from int64, demoMode, mini bool) Snapshot {
 		}
 	}
 	v := Snapshot{
+		MaxSpecReviewRounds: book.MaxSpecReviewRounds,
+
 		At:           at,
 		Queue:        scheduler.Rank(s, l),
 		Quota:        l.Quota,
@@ -129,8 +133,17 @@ func Project(s book.State, at, from int64, demoMode, mini bool) Snapshot {
 		Hosts:        hosts,
 		Diagnostics:  diagnostics.Window(s, from, at),
 	}
+	// Only decision liveness markers may reach the owner UI, not signal
+	// references, operational signals or revocation reasons.
+	var markers map[string]book.Signal
 	if !mini {
 		for k, sig := range s.Signals {
+			if strings.HasPrefix(k, book.DecisionRevokedSignalPrefix) || strings.HasPrefix(k, book.DecisionConsumedSignalPrefix) {
+				if markers == nil {
+					markers = make(map[string]book.Signal)
+				}
+				markers[k] = book.Signal{ID: k, Kind: sig.Kind, At: sig.At}
+			}
 			if strings.HasPrefix(k, "probe:") && sig.Ref != "" {
 				if v.Probes == nil {
 					v.Probes = map[string]string{}
@@ -198,7 +211,7 @@ func Project(s book.State, at, from int64, demoMode, mini bool) Snapshot {
 	}
 	s.Leases = nil
 	s.Samples = nil
-	s.Signals = nil
+	s.Signals = markers
 	if mini {
 		for k, v := range s.Decisions {
 			v.Reason = htmlsnap.Safe(v.Reason)

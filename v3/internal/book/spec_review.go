@@ -11,7 +11,8 @@ import (
 )
 
 const (
-	MaxSpecReviewRounds = 3
+	MaxSpecReviewRounds = 5
+	legacySpecReviewCap = 3 // Pre-D-152 handoffs already committed to the Book.
 	RoundCapResetRef    = "ROUND_CAP"
 
 	SignalDecisionRevoked        = "decision_revoked"
@@ -310,7 +311,13 @@ func decisionActiveAsOf(s State, d Decision, at int64) bool {
 // HasApprovedRoundCapReset requires separate, affirmative owner decisions for
 // reopening the capped case and for every outstanding product choice.
 func HasApprovedRoundCapReset(s State, project, cappedCaseID string, cappedLatest SpecReview, at int64) bool {
-	if cappedLatest.Round < MaxSpecReviewRounds || cappedLatest.Status == "pass" {
+	return cappedLatest.Round >= MaxSpecReviewRounds && approvedHistoricalReset(s, project, cappedCaseID, cappedLatest, at)
+}
+
+// A recorded successor may have been authorized under the old cap. Never use
+// this lower threshold to authorize a new handoff.
+func approvedHistoricalReset(s State, project, cappedCaseID string, cappedLatest SpecReview, at int64) bool {
+	if cappedLatest.Round < legacySpecReviewCap || cappedLatest.Status == "pass" {
 		return false
 	}
 	required := map[string]bool{RoundCapResetRef: true}
@@ -340,8 +347,8 @@ func HasApprovedRoundCapReset(s State, project, cappedCaseID string, cappedLates
 // IsSupersededCappedCase anchors a successor's authorization to its first
 // committed round, not to the clock at continuation or replay time.
 func IsSupersededCappedCase(s State, project, cappedCaseID string, cappedLatest SpecReview, candidateCaseID string, candidateRound int, now int64) bool {
-	if cappedLatest.Round < MaxSpecReviewRounds || cappedLatest.Status == "pass" {
-		return false
+	if candidateRound == 1 {
+		return HasApprovedRoundCapReset(s, project, cappedCaseID, cappedLatest, now)
 	}
 	cappedNum, valid := parseSeqID("SR", cappedLatest.ID)
 	for _, first := range s.SpecReviews {
@@ -350,11 +357,11 @@ func IsSupersededCappedCase(s State, project, cappedCaseID string, cappedLatest 
 			continue
 		}
 		if n, ok := parseSeqID("SR", first.ID); valid && ok && n > cappedNum &&
-			HasApprovedRoundCapReset(s, project, cappedCaseID, cappedLatest, first.At) {
+			approvedHistoricalReset(s, project, cappedCaseID, cappedLatest, first.At) {
 			return true
 		}
 	}
-	return candidateRound == 1 && HasApprovedRoundCapReset(s, project, cappedCaseID, cappedLatest, now)
+	return false
 }
 
 // Live writes are stricter than replay: old events may predate the round cap,
@@ -368,10 +375,14 @@ func validateSpecReviewWrite(s State, sr SpecReview, txAt int64) bool {
 			return false
 		}
 	}
-	return validateSpecReview(s, sr)
+	return validReviewChain(s, sr, false)
 }
 
 func validateSpecReview(s State, sr SpecReview) bool {
+	return validReviewChain(s, sr, true)
+}
+
+func validReviewChain(s State, sr SpecReview, replay bool) bool {
 	if _, ok := parseSeqID("SR", sr.ID); !ok {
 		return false
 	}
@@ -444,8 +455,13 @@ func validateSpecReview(s State, sr SpecReview) bool {
 
 	// An open case blocks both new cases and continuations without a proven handoff.
 	for caseID, latest := range latestByCase {
-		if caseID != sr.CaseID && latest.Project == sr.Project && latest.SpecPath == sr.SpecPath && latest.Status != "pass" &&
-			!IsSupersededCappedCase(s, sr.Project, caseID, latest, sr.CaseID, sr.Round, sr.At) {
+		if caseID == sr.CaseID || latest.Project != sr.Project || latest.SpecPath != sr.SpecPath || latest.Status == "pass" {
+			continue
+		}
+		if replay && sr.Round == 1 && approvedHistoricalReset(s, sr.Project, caseID, latest, sr.At) {
+			continue
+		}
+		if !IsSupersededCappedCase(s, sr.Project, caseID, latest, sr.CaseID, sr.Round, sr.At) {
 			return false
 		}
 	}
