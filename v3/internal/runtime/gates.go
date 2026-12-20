@@ -125,7 +125,7 @@ func DisjointBaseAdvance(gitDir, tree, oldMain, curMain string, scope []string) 
 	if _, err := gitOrPinned(gitDir, tree, "merge-base", "--is-ancestor", oldMain, curMain); err != nil {
 		return false
 	}
-	raw, err := gitOrPinned(gitDir, tree, "diff", "--raw", "-z", "--no-renames", oldMain, curMain)
+	raw, err := gitOrPinned(gitDir, tree, "diff", "--raw", "-z", "--no-renames", "--ignore-submodules=none", oldMain, curMain)
 	return err == nil && disjointRawDiff(raw, scope)
 }
 
@@ -137,7 +137,7 @@ func DiffDigest(tree, base, sha string) (string, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	args := []string{"diff", "--binary", "--no-ext-diff", "--no-textconv", base, sha}
+	args := []string{"diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none", base, sha}
 	cmd := gitCommand(ctx, tree, args...)
 	digest := sha256.New()
 	cmd.Stdout = digest

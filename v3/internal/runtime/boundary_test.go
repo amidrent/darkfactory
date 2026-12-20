@@ -163,6 +163,32 @@ func TestDisjointBaseAdvance(t *testing.T) {
 	}
 }
 
+func TestIgnoredSubmoduleAdvance(t *testing.T) {
+	module, first := repo(t)
+	second := commitDelta(t, module, "file", "updated\n")
+	dir, _ := repo(t)
+	commitGitlink := func(target string) string {
+		t.Helper()
+		boundaryGit(t, dir, "update-index", "--add", "--cacheinfo", "160000", target, "module")
+		boundaryGit(t, dir, "commit", "-m", "pin module")
+		return boundaryGit(t, dir, "rev-parse", "HEAD")
+	}
+	base := commitGitlink(first)
+	advanced := commitGitlink(second)
+	boundaryGit(t, dir, "config", "diff.ignoreSubmodules", "all")
+
+	if DisjointBaseAdvance("", dir, base, advanced, []string{"unrelated"}) {
+		t.Error("accepted a hidden gitlink advance as disjoint")
+	}
+	before, err := DiffDigest(dir, base, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after, err := DiffDigest(dir, base, advanced); err != nil || after == before {
+		t.Fatalf("gitlink advance did not change digest: %q, %v", after, err)
+	}
+}
+
 func TestCheckHeadRequiresExplicitDisjointEligibility(t *testing.T) {
 	_, j, main, gitDir, base := makeLinkedWorktreeJob(t, "df/worker")
 	j.Scope = []string{"src/b"}
