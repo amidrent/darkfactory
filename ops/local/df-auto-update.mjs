@@ -1,41 +1,34 @@
 #!/usr/bin/env node
-import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { homedir as osHomedir, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { constants } from 'node:fs';
+import { access, mkdir, readFile, realpath, rename, stat, writeFile } from 'node:fs/promises';
+import { homedir as osHomedir } from 'node:os';
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 
 import { compareVersions, defaultCommandExists, defaultPathExists, defaultRunner, managedNpmInstall,
-  minorAlert, NPM_PREFIX, parseSemver, withQueueLock } from '../tool-inventory.mjs';
+  minorAlert, NPM_PREFIX, parseSemver, retiredToolNames, withQueueLock } from '../tool-inventory.mjs';
 import { captureSnapshot, latestVersion, radarAlerts } from '../tool-capability-radar.mjs';
 import { recordSnapshots } from '../tool-radar-store.mjs';
 export { compareVersions, defaultRunner, managedNpmInstall, parseSemver };
 
 const ROLES = new Set(['laptop', 'brain', 'hub', 'worker']);
 const DEFAULT_STATE = '.local/state/darkfactory/auto-update.json';
-const AGENT_PATTERNS = Object.freeze({
+const SCOPE_PATTERNS = Object.entries({
   '@openai/codex': /(?:^|[/\s])codex(?:\.js)?(?:\s|$)|@openai\/codex\//,
-  agy: /(^|[/\s])agy(?:\s|$)/,
-  devin: /(^|[/\s])devin(?:\s|$)/,
+  agy: /(?:^|[/\s])agy(?:\s|$)/,
   pi: /(?:^|[/\s])pi(?:\s|$)|pi-acp/,
+  darkfactory: /(?:^|[/\s])git(?:\s+-C\s+\S+)?\s+(?:commit|merge|rebase|cherry-pick|pull|push|fetch|checkout|switch|reset|worktree)(?:\s|$)|(?:^|[/\s])go\s+(?:build|test|install)(?:\s|$)/,
+  gitmark: /(?:^|[/\s])gitmark\.py(?:\s|$)/,
+  'google-colab-cli': /(?:^|[/\s])colab(?:\s|$)/,
+  uv: /(?:^|[/\s])uv(?:\s|$)/,
+  rclone: /(?:^|[/\s])rclone(?:\s|$)/,
+  'yt-dlp': /(?:^|[/\s])yt-dlp(?:\s|$)/,
 });
-const RUNTIME_PATTERNS = Object.freeze([
-  /run-isolated\.mjs(?:\s|$)/,
-  /factory-run\.mjs(?:\s|$)/,
-  /factory-benchmark\.mjs(?:\s|$)/,
-  /board_pipeline\/daemon\.mjs(?:\s|$)/,
-  /(^|[/\s])(?:hc|herdr-core|herdr-app|vb)(?:\s|$)/,
-  /(?:^|\/)@vercel\/board\/dist\/cli(?:-embedded)?\.mjs(?:\s|$)/,
-  /(?:^|[/\s])@vercel\/board(?:\s|$)/,
-]);
-const STRICT_MANAGED = new Set(['@vercel/board', '@openai/codex', 'herdr-core', 'herdr-app']);
+const STRICT_MANAGED = new Set(['@openai/codex', 'herdr-core', 'herdr-app', 'google-colab-cli', 'uv', 'rclone', 'yt-dlp']);
 const RESTART_DEFERRED_BUSY = 'restart_deferred_busy';
 const UPDATE_AND_RESTART_DEFERRED_BUSY = 'update_and_restart_deferred_busy';
-const SCOPE_PATTERNS = Object.freeze([
-  ...Object.entries(AGENT_PATTERNS),
-  ...RUNTIME_PATTERNS.map(pattern => ['runtime', pattern]),
-]);
+const owesRestart = reason => [RESTART_DEFERRED_BUSY, UPDATE_AND_RESTART_DEFERRED_BUSY].includes(reason);
 
 function busyScope(line) {
   let first = Infinity;
@@ -49,9 +42,6 @@ function busyScope(line) {
   }
   return scope;
 }
-
-const CONTROLLER_DAEMON_PATTERN = /(?:run-isolated|factory-run)\.mjs(?:\s|$)/;
-const DAEMON_FLAG_PATTERN = /(?:^|\s)--daemon(?:\s|$)/;
 
 function defaultHome(deps) {
   return deps.homedir ?? osHomedir();
@@ -89,39 +79,6 @@ export function findBusyProcesses(processText) {
     .filter(line => line && busyScope(line) !== null);
 }
 
-export function isControllerDaemonLine(line) {
-  const text = String(line ?? '');
-  return CONTROLLER_DAEMON_PATTERN.test(text) && DAEMON_FLAG_PATTERN.test(text);
-}
-
-export function controllerDaemonStateDir(line) {
-  if (!isControllerDaemonLine(line)) return null;
-  const match = /(?:^|\s)--state(?:=([^\s]+)|\s+([^\s]+))/.exec(String(line));
-  return match?.[1] ?? match?.[2] ?? null;
-}
-
-export function attemptRecordBusy(record) {
-  if (record === null || record === undefined) return false;
-  return record?.phase !== 'idle';
-}
-
-export async function controllerDaemonBusy(line, deps = {}) {
-  const stateDir = controllerDaemonStateDir(line);
-  if (!stateDir || !isAbsolute(stateDir)) return true;
-  const readAttempt = deps.readAttemptFile ?? deps.readFile ?? readFile;
-  let raw;
-  try {
-    raw = await readAttempt(join(stateDir, 'attempt.json'), 'utf8');
-  } catch (error) {
-    return error?.code !== 'ENOENT';
-  }
-  try {
-    return attemptRecordBusy(JSON.parse(raw));
-  } catch {
-    return true;
-  }
-}
-
 function baseComponent(name) {
   return { name, status: 'skipped_missing', before: null, after: null, durationMs: 0, error: null };
 }
@@ -136,28 +93,43 @@ async function toolVersion(ctx, command) {
   return result.code === 0 ? outputVersion(result.stdout) ?? outputVersion(result.stderr) : null;
 }
 
+function pinned(ctx, result, before) {
+  const { version, reason } = ctx.pins[result.name];
+  return finished(result, 'pinned', before, before, {
+    pinnedVersion: version, ...(reason === undefined ? {} : { pinReason: reason }),
+  });
+}
+
+async function herdrWorkersBusy(ctx) {
+  const run = await ctx.runner('hc', ['ls', '--json'], { timeoutMs: 10_000 });
+  if (run.code !== 0 || run.timedOut) return true;
+  const terminals = JSON.parse(run.stdout)?.terminals;
+  return !Array.isArray(terminals) || terminals.some(t => t?.status === 'working');
+}
+
 async function strictlyBusy(ctx, name) {
   if (ctx.blocked(name)) return true;
-  try { return (await ctx.checkManagedBusy()) !== false || ctx.blocked(name); } catch { return true; }
+  await ctx.scan();
+  if (ctx.blocked(name)) return true;
+  if (name !== 'herdr-core' && name !== 'herdr-app') return false;
+  try {
+    if (await ctx.checkHerdrBusy() === false) return false;
+  } catch { /* Missing or malformed terminal data cannot prove an idle window. */ }
+  ctx.scopes.add('herdr-workers');
+  return true;
 }
 
 async function simpleToolComponent(ctx, name, command, guarded = false) {
   const result = baseComponent(name);
   if (!await ctx.commandExists(command)) return result;
+  if (ctx.pins[name]) return pinned(ctx, result, await toolVersion(ctx, command));
   if (ctx.blocked(name)) return finished(result, 'deferred_busy', null, null);
   const before = await toolVersion(ctx, command);
+  if (await strictlyBusy(ctx, name)) return finished(result, 'deferred_busy', before, before);
   if (guarded && !before) throw new Error(`${command} --version failed before update`);
   const planned = [commandLine(command, ['update'])];
-  if (guarded && await strictlyBusy(ctx, name)) return finished(result, 'deferred_busy', before, before);
   if (ctx.dryRun) return finished(result, 'dry_run', before, before, { planned });
-  if (command === 'devin' && await ctx.commandExists('script')) {
-    await mustRun(ctx, 'script', ['-qefc', 'devin update', '/dev/null'], {
-      timeoutMs: 10 * 60_000,
-      env: { ...ctx.env, TERM: 'dumb', CI: '1', NO_COLOR: '1' },
-    });
-  } else {
-    await mustRun(ctx, command, ['update'], { timeoutMs: 10 * 60_000 });
-  }
+  await mustRun(ctx, command, ['update'], { timeoutMs: 10 * 60_000 });
   const after = await toolVersion(ctx, command);
   if (guarded && !after) return finished(result, 'failed', before, null, { error: `${command} --version failed after update` });
   return finished(result, before && after && before !== after ? 'updated' : 'already_current', before, after);
@@ -167,6 +139,7 @@ async function bbComponent(ctx) {
   const result = baseComponent('bb');
   if (!['laptop', 'hub'].includes(ctx.role)) return finished(result, 'skipped_role', null, null);
   if (!await ctx.commandExists('bb')) return result;
+  if (ctx.pins.bb) return pinned(ctx, result, await toolVersion(ctx, 'bb'));
   if (ctx.blocked('bb')) return finished(result, 'deferred_busy', null, null);
   const before = await toolVersion(ctx, 'bb');
   const args = ['plugin', 'update', '--all', '--yes'];
@@ -178,33 +151,18 @@ async function bbComponent(ctx) {
   return finished(result, before && after && before !== after ? 'updated' : 'already_current', before, after);
 }
 
-// Conformance posts messages and changes grants. Never inherit the operator's
-// Board URL, credentials, working directory or home, even for local checks.
-async function withScratchBoard(vb, check, spawnBoard) {
-  const dir = await mkdtemp(join(tmpdir(), 'df-vb-smoke-'));
-  const env = { PATH: process.env.PATH, HOME: dir };
-  let child, closed, timer;
+async function restartCore(ctx, component) {
+  const unit = 'herdr-core.service';
+  const restart = ['--user', 'restart', unit];
+  if (ctx.dryRun) return { ...component, status: 'dry_run', planned: [commandLine('systemctl', restart)] };
   try {
-    child = spawnBoard(vb, ['serve', '--port', '0', '--dir', dir, '--no-open', '--no-inspect'],
-      { env: { ...env }, cwd: dir, stdio: ['ignore', 'pipe', 'ignore'] });
-    closed = new Promise(resolve => child.once('close', resolve));
-    const url = await new Promise((resolve, reject) => {
-      timer = setTimeout(() => reject(new Error('scratch Board startup timed out')), 20_000);
-      child.once('error', reject);
-      child.once('exit', () => reject(new Error('scratch Board exited before startup')));
-      let banner = '';
-      child.stdout.on('data', chunk => {
-        banner = (banner + chunk).slice(-8192);
-        const match = /serving a local board at (http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/api\/board)/.exec(banner);
-        if (match && Number(match[2]) <= 65535 && match[2] !== '44100') resolve(match[1]);
-      });
-    });
-    await check(url, { env: { ...env }, cwd: dir });
-  } finally {
-    clearTimeout(timer);
-    child?.kill('SIGKILL');
-    await closed;
-    await rm(dir, { recursive: true, force: true });
+    const active = await ctx.runner('systemctl', ['--user', 'is-active', '--quiet', unit], { timeoutMs: 10_000 });
+    if (active.code !== 0) return component;
+    if (await strictlyBusy(ctx, component.name)) return { ...component, restart: 'deferred_busy' };
+    await mustRun(ctx, 'systemctl', restart, { timeoutMs: 30_000 });
+    return { ...component, restart: 'restarted' };
+  } catch (error) {
+    return { ...component, status: 'failed', restart: 'failed', error: error.message };
   }
 }
 
@@ -214,22 +172,32 @@ async function coreComponent(ctx) {
   const row = ctx.inventory?.[name];
   if (!row && !await ctx.commandExists('hc')) return result;
   const before = row?.installed, latest = row?.latest;
-  if (await strictlyBusy(ctx, name)) return finished(result, 'deferred_busy', before, before, { latest });
+  if (ctx.pins[name]) return pinned(ctx, result, before);
+  const reason = ctx.items[name]?.reason;
+  const current = finished(result, 'already_current', before, before, { latest });
+  if (ctx.drainOnly && reason === RESTART_DEFERRED_BUSY && !ctx.blocked(name)) {
+    return restartCore(ctx, current);
+  }
+  if (await strictlyBusy(ctx, name)) return { ...current, status: 'deferred_busy' };
   const from = parseSemver(before), to = parseSemver(latest);
   // hc update --version is a lower bound. Never use it as an exact pin.
-  if (!from || !to) return finished(result, 'review_required', before, before,
-    { latest, reason: 'core_version_unverified' });
-  if (!compareVersions(latest, before)) return finished(result, 'already_current', before, before, { latest });
-  if (to.prerelease || from.core[0] !== to.core[0] || minorAlert(name, before, latest)) {
-    return finished(result, 'review_required', before, before, { latest });
-  }
-  const applied = await simpleToolComponent(ctx, name, 'hc', true);
-  if (applied.status === 'updated' || applied.status === 'already_current') {
-    if (!applied.after?.trim().split(/\s+/).includes(latest)) {
-      return finished(result, 'failed', before, applied.after, { latest, error: 'unexpected_core_version' });
+  if (!from || !to) {
+    current.status = 'review_required';
+    current.reason = 'core_version_unverified';
+  } else if (compareVersions(latest, before)) {
+    if (to.prerelease || from.core[0] !== to.core[0] || minorAlert(name, before, latest)) {
+      current.status = 'review_required';
+    } else {
+      if (ctx.dryRun) return { ...current, status: 'dry_run', planned: ['hc update'] };
+      await mustRun(ctx, 'hc', ['update'], { timeoutMs: 10 * 60_000 });
+      const after = await toolVersion(ctx, 'hc');
+      if (!after?.split(/\s+/).includes(latest)) {
+        return finished(result, 'failed', before, after, { latest, error: 'unexpected_core_version' });
+      }
+      return restartCore(ctx, finished(result, 'updated', before, latest, { latest }));
     }
   }
-  return { ...applied, latest };
+  return owesRestart(reason) ? restartCore(ctx, current) : current;
 }
 
 // Preserve the updater's longer fallback timeout without reading a local
@@ -255,11 +223,14 @@ async function managedPackageComponent(ctx, name, command) {
     if (name === 'herdr-app') return simpleToolComponent(ctx, name, command, true);
     const row = ctx.inventory?.[name];
     if (!row) return result;
+    if (ctx.pins[name]) return pinned(ctx, result, row.installed);
+    if (ctx.blocked(name)) return finished(result, 'deferred_busy', row.installed, row.installed);
     return finished(result, 'review_required', row.installed, row.installed,
       { latest: row.latest, reason: 'unmanaged_installation' });
   }
-  const { file, prefix, global, bin } = layout;
+  const { file, prefix, bin } = layout;
   const before = await readPackageVersion(ctx, file);
+  if (ctx.pins[name]) return pinned(ctx, result, before);
   if (await strictlyBusy(ctx, name)) return finished(result, 'deferred_busy', before, before);
   const latest = await registryVersion(ctx, name);
   const from = parseSemver(before), to = parseSemver(latest);
@@ -269,9 +240,9 @@ async function managedPackageComponent(ctx, name, command) {
   if (from.core[0] !== to.core[0] || (from.core[0] === '0' && from.core[1] !== to.core[1]) || to.prerelease) {
     return finished(result, 'review_required', before, before, { latest });
   }
-  const args = ['install', ...(global ? ['-g'] : ['--save-exact']), `${name}@${latest}`, '--prefix', prefix];
+  const args = ['install', '-g', `${name}@${latest}`, '--prefix', prefix];
   if (ctx.dryRun) return finished(result, 'dry_run', before, before,
-    { latest, planned: [commandLine('npm', args), `${bin} --version`, ...(command === 'vb' ? [`${bin} conformance --url <scratch>`] : [])] });
+    { latest, planned: [commandLine('npm', args), `${bin} --version`] });
   if (await strictlyBusy(ctx, name)) return finished(result, 'deferred_busy', before, before, { latest });
   await mustRun(ctx, 'npm', args, { timeoutMs: 10 * 60_000 });
   const after = await readPackageVersion(ctx, file);
@@ -279,8 +250,6 @@ async function managedPackageComponent(ctx, name, command) {
     if (after !== latest) throw new Error(`${name} install did not produce the pinned version`);
     const version = await mustRun(ctx, bin, ['--version'], { timeoutMs: 20_000 });
     if (!version.stdout.trim().split(/\s+/).includes(latest)) throw new Error(`${command} --version did not report ${latest}`);
-    if (command === 'vb') await withScratchBoard(bin, (url, isolation) => mustRun(ctx, bin, ['conformance', '--url', url],
-      { ...isolation, timeoutMs: 120_000 }), ctx.spawnBoard);
   } catch (error) {
     return finished(result, 'failed', before, after, { latest, error: error.message });
   }
@@ -298,6 +267,7 @@ async function hexComponent(ctx) {
   const result = baseComponent('hex');
   if (ctx.role !== 'laptop') return finished(result, 'skipped_role', null, null);
   if (!await ctx.commandExists('hex')) return result;
+  if (ctx.pins.hex) return pinned(ctx, result, await toolVersion(ctx, 'hex'));
   if (ctx.blocked('hex')) return finished(result, 'deferred_busy', null, null);
   return finished(result, 'checked', null, null, await probeHex(ctx.runner));
 }
@@ -354,12 +324,12 @@ async function npmPackageComponent(ctx, spec) {
     return result;
   }
   const before = await readPackageVersion(ctx, packageFile);
+  if (ctx.pins[spec.name]) return pinned(ctx, result, before);
   if (ctx.blocked(spec.name)) return finished(result, 'deferred_busy', before, before);
-  const restartServices = spec.restartServices ?? (spec.restartService ? [spec.restartService] : []);
-  const restartArgs = ['--user', 'restart', ...restartServices];
-  const restartPlan = commandLine('systemctl', restartArgs);
-  const restartReason = spec.name === 'bb-app' ? ctx.items['bb-app']?.reason : null;
-  const restartOwed = [RESTART_DEFERRED_BUSY, UPDATE_AND_RESTART_DEFERRED_BUSY].includes(restartReason);
+  const restartServices = spec.restartService ? [spec.restartService] : [];
+  const restartPlan = commandLine('systemctl', ['--user', 'restart', ...restartServices]);
+  const restartReason = ctx.items[spec.name]?.reason;
+  const restartOwed = owesRestart(restartReason);
   const canRestart = restartServices.length > 0 && ctx.role === 'hub';
 
   if (ctx.drainOnly && restartReason === RESTART_DEFERRED_BUSY && canRestart) {
@@ -386,6 +356,7 @@ async function npmPackageComponent(ctx, spec) {
     if (canRestart) planned.push(restartPlan);
     return finished(result, 'dry_run', before, before, { planned });
   }
+  if (spec.name === 'pi' && await strictlyBusy(ctx, spec.name)) return finished(result, 'deferred_busy', before, before, { latest });
   if (canRestart && await isActiveHubBusy(ctx)) {
     return finished(result, 'deferred_busy', before, before, {
       latest,
@@ -415,12 +386,13 @@ async function gitRepoComponent(ctx) {
   const result = baseComponent('darkfactory');
   const repo = ctx.repo;
   if (!repo || !await ctx.pathExists(repo)) return result;
-  if (ctx.blocked('darkfactory')) return finished(result, 'deferred_busy', null, null);
+  if (!ctx.pins.darkfactory && ctx.blocked('darkfactory')) return finished(result, 'deferred_busy', null, null);
   const git = args => ctx.runner('git', ['-C', repo, ...args], { timeoutMs: 60_000 });
   const inside = await git(['rev-parse', '--is-inside-work-tree']);
   if (inside.code !== 0 || inside.stdout.trim() !== 'true') return result;
   const beforeRun = await git(['rev-parse', 'HEAD']);
   const before = beforeRun.code === 0 ? beforeRun.stdout.trim() : null;
+  if (ctx.pins.darkfactory) return pinned(ctx, result, before);
   const status = await git(['status', '--porcelain']);
   if (status.code !== 0) throw failure('git', ['-C', repo, 'status', '--porcelain'], status);
   if (status.stdout.trim()) return finished(result, 'skipped_dirty', before, before);
@@ -431,6 +403,7 @@ async function gitRepoComponent(ctx) {
     commandLine('git', ['-C', repo, 'pull', '--ff-only']),
   ];
   if (ctx.dryRun) return finished(result, 'dry_run', before, before, { planned, upstream: upstream.stdout.trim() });
+  if (await strictlyBusy(ctx, 'darkfactory')) return finished(result, 'deferred_busy', before, before);
   await mustRun(ctx, 'git', ['-C', repo, 'fetch', '--prune'], { timeoutMs: 10 * 60_000 });
   await mustRun(ctx, 'git', ['-C', repo, 'pull', '--ff-only'], { timeoutMs: 10 * 60_000 });
   const afterRun = await git(['rev-parse', 'HEAD']);
@@ -451,7 +424,8 @@ async function gitmarkComponent(ctx) {
   const result = baseComponent('gitmark');
   const script = join(ctx.repo, 'ops/memory-index/gitmark.py');
   if (!ctx.repo || !await ctx.pathExists(script) || !await ctx.commandExists('python3')) return result;
-  if (ctx.blocked('gitmark')) return finished(result, 'deferred_busy', null, null);
+  if (ctx.pins.gitmark) return pinned(ctx, result, await indexState(ctx, ctx.repo));
+  if (await strictlyBusy(ctx, 'gitmark')) return finished(result, 'deferred_busy', null, null);
   const roots = [ctx.repo];
   if (ctx.hubDocs && await ctx.pathExists(ctx.hubDocs)) roots.push(ctx.hubDocs);
   const before = await indexState(ctx, ctx.repo);
@@ -467,19 +441,122 @@ async function gitmarkComponent(ctx) {
   return finished(result, before !== after ? 'updated' : 'already_current', before, after);
 }
 
+async function resolveBinaryPath(ctx, command) {
+  if (ctx.resolveBinary) return ctx.resolveBinary(command);
+  for (const dir of (ctx.env.PATH ?? '').split(delimiter)) {
+    if (!dir) continue;
+    const file = join(dir, command);
+    try {
+      await access(file, constants.X_OK);
+      if ((await stat(file)).isFile()) return await realpath(file);
+    } catch { /* Try the next PATH entry. */ }
+  }
+  return null;
+}
+
+async function isUserWritableBinary(ctx, binPath) {
+  if (!binPath) return false;
+  try {
+    for (const path of [binPath, dirname(binPath)]) {
+      if (ctx.isWritable) {
+        if (await ctx.isWritable(path) !== true) return false;
+      } else {
+        await access(path, constants.W_OK);
+      }
+    }
+    return true;
+  } catch { return false; }
+}
+
+async function uvToolVersion(ctx, name) {
+  const list = await mustRun(ctx, 'uv', ['tool', 'list'], { timeoutMs: 15_000 });
+  const pattern = name === 'google-colab-cli' ? /^google-colab-cli\s+v?(\S+)/m : /^yt-dlp\s+v?(\S+)/m;
+  return pattern.exec(list.stdout)?.[1] ?? null;
+}
+
+async function colabIdle(ctx) {
+  try {
+    const usage = await ctx.runner('colab', ['usage'], { timeoutMs: 20_000 });
+    if (usage.code !== 0 || usage.timedOut) return false;
+    // Accept a single complete count, not a warning, a partial line or conflicting counts.
+    const lines = `${usage.stdout ?? ''}\n${usage.stderr ?? ''}`.split(/\r?\n/)
+      .filter(line => /^\s*Active assignments:/i.test(line));
+    return lines.length === 1 && /^\s*Active assignments:\s*0+\s*$/i.test(lines[0]);
+  } catch { return false; }
+}
+
+async function colabComponent(ctx) {
+  const name = 'google-colab-cli';
+  const result = baseComponent(name);
+  if (!await ctx.commandExists('colab')) return result;
+  const before = await ctx.commandExists('uv') ? await uvToolVersion(ctx, name) : null;
+  if (!before) return finished(result, 'skipped_unmanaged', null, null);
+  if (ctx.pins[name]) return pinned(ctx, result, before);
+  if (await strictlyBusy(ctx, name) || ctx.blocked('uv')) return finished(result, 'deferred_busy', before, before);
+  if (!await colabIdle(ctx)) {
+    ctx.scopes.add(name);
+    return finished(result, 'deferred_busy', before, before, { note: 'colab_active_or_unverified' });
+  }
+  const args = ['tool', 'upgrade', name];
+  if (ctx.dryRun) return finished(result, 'dry_run', before, before,
+    { planned: [commandLine('uv', args), 'colab --help'] });
+  // Usage can take 20s. A job may have started while waiting for the count.
+  if (await strictlyBusy(ctx, name) || ctx.blocked('uv')) return finished(result, 'deferred_busy', before, before);
+  let after = null;
+  try {
+    await mustRun(ctx, 'uv', args, { timeoutMs: 10 * 60_000 });
+    after = await uvToolVersion(ctx, name);
+    if (!after) throw new Error('google-colab-cli version unavailable after upgrade');
+    await mustRun(ctx, 'colab', ['--help'], { timeoutMs: 15_000 });
+    return finished(result, before !== after ? 'updated' : 'already_current', before, after);
+  } catch (error) {
+    return finished(result, 'failed', before, after, { error: error.message });
+  }
+}
+
+async function baseCliComponent(ctx, name, args) {
+  const result = baseComponent(name);
+  if (!await ctx.commandExists(name)) return result;
+  const before = await toolVersion(ctx, name);
+  if (ctx.pins[name]) return pinned(ctx, result, before);
+  const path = await resolveBinaryPath(ctx, name);
+  if (!await isUserWritableBinary(ctx, path)) return finished(result, 'skipped_system_managed', before, before);
+  if (await strictlyBusy(ctx, name)) return finished(result, 'deferred_busy', before, before);
+  if (!before) throw new Error(`${name} --version failed before update`);
+  let command = name;
+  if (name === 'yt-dlp' && await ctx.commandExists('uv') &&
+      (path.includes('/uv/tools/yt-dlp/') || await uvToolVersion(ctx, name))) {
+    if (await strictlyBusy(ctx, 'uv') || ctx.blocked(name)) return finished(result, 'deferred_busy', before, before);
+    command = 'uv';
+    args = ['tool', 'upgrade', name];
+  }
+  if (ctx.dryRun) return finished(result, 'dry_run', before, before,
+    { planned: [commandLine(command, args), `${name} --version`] });
+  try {
+    await mustRun(ctx, command, args, { timeoutMs: 10 * 60_000 });
+    const after = await toolVersion(ctx, name);
+    if (!after) throw new Error(`${name} --version failed after update`);
+    return finished(result, before !== after ? 'updated' : 'already_current', before, after);
+  } catch (error) {
+    return finished(result, 'failed', before, null, { error: error.message });
+  }
+}
+
 function componentSpecs(ctx) {
   return [
     ['agy', () => simpleToolComponent(ctx, 'agy', 'agy')],
-    ['devin', () => simpleToolComponent(ctx, 'devin', 'devin')],
     ['bb', () => bbComponent(ctx)],
     ['bb-app', () => npmPackageComponent(ctx, {
       name: 'bb-app', packageName: 'bb-app', roles: ['laptop', 'hub'],
-      smokeCommand: 'bb', restartServices: ['darkfactory-daemon*.service', 'control-room.service', 'bb-hub.service'],
+      smokeCommand: 'bb', restartService: 'bb-hub.service',
     })],
     ['pi', () => npmPackageComponent(ctx, {
       name: 'pi', packageName: ['@mariozechner/pi-coding-agent', '@earendil-works/pi-coding-agent'], roles: ['laptop', 'brain', 'hub', 'worker'],
     })],
-    ['@vercel/board', () => managedPackageComponent(ctx, '@vercel/board', 'vb')],
+    ['uv', () => baseCliComponent(ctx, 'uv', ['self', 'update'])],
+    ['rclone', () => baseCliComponent(ctx, 'rclone', ['selfupdate'])],
+    ['yt-dlp', () => baseCliComponent(ctx, 'yt-dlp', ['-U'])],
+    ['google-colab-cli', () => colabComponent(ctx)],
     ['@openai/codex', () => managedPackageComponent(ctx, '@openai/codex', 'codex')],
     ['herdr-core', () => coreComponent(ctx)],
     ['herdr-app', () => managedPackageComponent(ctx, 'herdr-app', 'herdr-app')],
@@ -495,12 +572,16 @@ export function normalizeOptions(options = {}, deps = {}) {
   if (!ROLES.has(role)) throw new Error(`role must be one of: ${[...ROLES].join(', ')}`);
   const stateFile = expandHome(options.stateFile ?? join(home, DEFAULT_STATE), home);
   const pendingFile = options.pendingFile ?? join(dirname(stateFile), 'auto-update-pending.json');
+  const pinsFile = expandHome(options.pinsFile ?? (deps.env ?? process.env).DF_AUTO_UPDATE_PINS ??
+    join(home, '.config/darkfactory/auto-update-pins.json'), home);
   const repo = expandHome(options.repo ?? join(home, 'projects', 'darkfactory'), home);
   const hubDocs = options.hubDocs ? expandHome(options.hubDocs, home) : null;
-  for (const [name, path] of [['state-file', stateFile], ['pending-file', pendingFile], ['repo', repo], ['hub-docs', hubDocs]]) {
+  for (const [name, path] of [['state-file', stateFile], ['pending-file', pendingFile], ['pins-file', pinsFile],
+    ['repo', repo], ['hub-docs', hubDocs]]) {
     if (path !== null && !isAbsolute(path)) throw new Error(`${name} must be an absolute path`);
   }
   if (resolve(stateFile) === resolve(pendingFile)) throw new Error('state-file and pending-file must be different paths');
+  if ([resolve(stateFile), resolve(pendingFile)].includes(resolve(pinsFile))) throw new Error('pins-file must be a separate path');
   return {
     role,
     dryRun: options.dryRun === true,
@@ -509,6 +590,7 @@ export function normalizeOptions(options = {}, deps = {}) {
     json: options.json === true,
     stateFile,
     pendingFile,
+    pinsFile,
     repo,
     hubDocs,
   };
@@ -528,38 +610,21 @@ async function writeStateAtomic(file, report) {
   await rename(tmp, file);
 }
 
-async function scanBusyProcesses(ctx, deps, strict = false) {
-  let processText = '';
-  let processScanFailed = false;
-  if (deps.processList !== undefined) {
-    try {
-      processText = typeof deps.processList === 'function' ? await deps.processList() : deps.processList;
-    } catch {
-      processScanFailed = true;
+async function scanBusyProcesses(ctx, deps) {
+  try {
+    let text = deps.processList;
+    if (text === undefined) {
+      const ps = await mustRun(ctx, 'ps', ['-eww', '-o', 'args='], { timeoutMs: 10_000 });
+      text = ps.stdout;
+    } else if (typeof text === 'function') {
+      text = await text();
     }
-  } else {
-    try {
-      const processes = await ctx.runner('ps', ['-eww', '-o', 'args='], { timeoutMs: 10_000 });
-      processScanFailed = processes.code !== 0;
-      processText = processes.stdout ?? '';
-    } catch {
-      processScanFailed = true;
-    }
-  }
-  const busyProcesses = [];
-  if (typeof processText !== 'string' || !processText.trim()) processScanFailed = true;
-  for (const line of findBusyProcesses(processText)) {
-    if (!strict && busyScope(line) === 'runtime' && isControllerDaemonLine(line)) {
-      if (await controllerDaemonBusy(line, deps)) busyProcesses.push(line);
-    } else {
-      busyProcesses.push(line);
-    }
-  }
-  if (processScanFailed) busyProcesses.unshift('process_scan_unavailable');
-  return busyProcesses;
+    if (typeof text === 'string' && text.trim()) return new Set(findBusyProcesses(text).map(busyScope));
+  } catch { /* Do not expose ps output or command lines. */ }
+  return new Set(['process_scan_unavailable']);
 }
 
-function pendingFileError(code, message) {
+function inputFileError(code, message) {
   const error = new Error(message);
   error.code = code;
   return error;
@@ -571,36 +636,59 @@ function isPlainObject(value) {
   return prototype === Object.prototype || prototype === null;
 }
 
+async function readPins(file, names) {
+  try {
+    const pins = JSON.parse(await readFile(file, 'utf8'));
+    if (!isPlainObject(pins)) throw new Error('invalid pins');
+    for (const [name, entry] of Object.entries(pins)) {
+      const pin = typeof entry === 'string' ? { version: entry } : entry;
+      if (!names.has(name) || !isPlainObject(pin) || typeof pin.version !== 'string' || !pin.version.trim() ||
+          (pin.reason !== undefined && typeof pin.reason !== 'string') ||
+          Object.keys(pin).some(key => !['version', 'reason'].includes(key))) throw new Error('invalid pin');
+      pins[name] = { ...pin, version: pin.version.trim() };
+    }
+    return pins;
+  } catch (error) {
+    if (error?.code === 'ENOENT') return {};
+    throw inputFileError('pins_file_invalid', 'cannot trust the pins file');
+  }
+}
+
 async function readPending(file, names) {
   let raw;
   try {
     raw = await readFile(file, 'utf8');
   } catch (error) {
     if (error?.code === 'ENOENT') return { items: {} };
-    throw pendingFileError('pending_file_unreadable', `pending file is unreadable: ${error.message}`);
+    throw inputFileError('pending_file_unreadable', `pending file is unreadable: ${error.message}`);
   }
   if (!raw.trim()) return { items: {} };
   let parsed;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    throw pendingFileError('pending_file_invalid', 'pending file is not valid JSON');
+    throw inputFileError('pending_file_invalid', 'pending file is not valid JSON');
   }
   if (!isPlainObject(parsed) || parsed.version !== 1 || !isPlainObject(parsed.items)) {
-    throw pendingFileError('pending_file_invalid', 'pending file has an invalid queue envelope');
+    throw inputFileError('pending_file_invalid', 'pending file has an invalid queue envelope');
   }
   const items = {};
+  let pruned = false;
   for (const [name, entry] of Object.entries(parsed.items)) {
+    if (retiredToolNames.includes(name)) {
+      pruned = true;
+      continue;
+    }
     if (!names.has(name) || !isPlainObject(entry) ||
         typeof entry.reason !== 'string' || typeof entry.queuedAt !== 'string') {
-      throw pendingFileError('pending_file_invalid', 'pending file has an invalid queue item');
+      throw inputFileError('pending_file_invalid', 'pending file has an invalid queue item');
     }
     items[name] = { reason: entry.reason, queuedAt: entry.queuedAt };
   }
-  return { items };
+  return { items, pruned };
 }
 
-function pendingErrorReport(report, error) {
+function inputErrorReport(report, error) {
   report.status = 'partial_failure';
   report.ok = false;
   report.error = error.code ?? 'pending_file_invalid';
@@ -608,16 +696,16 @@ function pendingErrorReport(report, error) {
 }
 
 function reconcilePendingItems(items, components, scopes, startedAt, drainOnly) {
-  const resolved = new Set(['updated', 'already_current', 'skipped_missing', 'skipped_role', 'checked', 'review_required']);
+  const resolved = new Set(['updated', 'already_current', 'skipped_missing', 'skipped_role', 'checked', 'review_required',
+    'pinned', 'skipped_system_managed', 'skipped_unmanaged']);
   for (const component of components) {
     const prior = items[component.name];
-    const deferred = component.status === 'deferred_busy' || component.restart === 'deferred_busy';
-    if (deferred) {
+    const pendingRestart = component.restart === 'deferred_busy' || component.restart === 'failed';
+    if (component.status === 'deferred_busy' || pendingRestart) {
       let reason;
-      if (component.restart === 'deferred_busy' && component.status !== 'deferred_busy') {
+      if (pendingRestart && component.status !== 'deferred_busy') {
         reason = RESTART_DEFERRED_BUSY;
-      } else if (component.name === 'bb-app' &&
-          [RESTART_DEFERRED_BUSY, UPDATE_AND_RESTART_DEFERRED_BUSY].includes(prior?.reason)) {
+      } else if (['bb-app', 'herdr-core'].includes(component.name) && owesRestart(prior?.reason)) {
         reason = drainOnly && prior.reason === RESTART_DEFERRED_BUSY ?
           RESTART_DEFERRED_BUSY : UPDATE_AND_RESTART_DEFERRED_BUSY;
       } else {
@@ -641,8 +729,9 @@ export async function runAutoUpdate(options = {}, deps = {}) {
     home,
     env: deps.env ?? process.env,
     items: {},
-    runner: deps.runner ?? defaultRunner,
-    spawnBoard: deps.spawnBoard ?? spawn,
+    runner: deps.runner ?? ((command, args, opts) => defaultRunner(command, args, { env: deps.env, ...opts })),
+    resolveBinary: deps.resolveBinary,
+    isWritable: deps.isWritable,
     pathExists: deps.pathExists ?? defaultPathExists,
     commandExists: deps.commandExists ?? (command => defaultCommandExists(command, deps.env ?? process.env)),
     nowMs: deps.nowMs ?? (() => Date.now()),
@@ -667,12 +756,13 @@ export async function runAutoUpdate(options = {}, deps = {}) {
   if (ctx.drainOnly) {
     try {
       const early = await readPending(ctx.pendingFile, componentNames);
-      if (Object.keys(early.items).length === 0) {
+      if (!early.pruned && Object.keys(early.items).length === 0) {
+        await readPins(ctx.pinsFile, componentNames);
         report.status = 'noop_empty_queue';
         return report;
       }
     } catch (error) {
-      return pendingErrorReport(report, error);
+      return inputErrorReport(report, error);
     }
   }
 
@@ -680,42 +770,34 @@ export async function runAutoUpdate(options = {}, deps = {}) {
     let pending;
     try {
       pending = await readPending(ctx.pendingFile, componentNames);
+      ctx.pins = await readPins(ctx.pinsFile, componentNames);
     } catch (error) {
-      return pendingErrorReport(report, error);
+      return inputErrorReport(report, error);
     }
     const items = pending.items;
     ctx.items = items;
     if (ctx.drainOnly && Object.keys(items).length === 0) {
+      if (pending.pruned && !ctx.dryRun) await writeStateAtomic(ctx.pendingFile, { version: 1, updatedAt: startedAt, items });
       report.status = 'noop_empty_queue';
       return report;
     }
 
+    // Remember blockers seen at any gate, especially a failed late ps scan.
     const scopes = new Set();
-    const scan = async (strict = false) => {
-      const lines = await scanBusyProcesses(ctx, deps, strict);
-      for (const line of lines) {
-        const globallyRelevant = !strict || !isControllerDaemonLine(line);
-        if (line === 'process_scan_unavailable') {
-          scopes.add(line);
-        } else {
-          const scope = busyScope(line);
-          if (scope !== null && globallyRelevant) scopes.add(scope);
-        }
-      }
-      return lines;
+    ctx.scopes = scopes;
+    ctx.scan = async () => {
+      const active = await scanBusyProcesses(ctx, deps);
+      for (const scope of active) scopes.add(scope);
+      return active;
     };
-    if (deps.checkActiveBusy == null) {
-      ctx.checkManagedBusy = async () =>
-        (await scan(true)).some(line => line === 'process_scan_unavailable' || busyScope(line) === 'runtime');
-      ctx.checkActiveBusy = async () => (await scan()).length > 0;
-    } else {
-      ctx.checkManagedBusy = deps.checkActiveBusy;
-      ctx.checkActiveBusy = deps.checkActiveBusy;
-    }
-    await scan();
     ctx.blocked = name => scopes.has('process_scan_unavailable') ||
-      (scopes.has('runtime') && (STRICT_MANAGED.has(name) || !ctx.force && ['darkfactory', 'gitmark'].includes(name))) ||
       (scopes.has(name) && (!ctx.force || STRICT_MANAGED.has(name)));
+    ctx.checkHerdrBusy = deps.checkHerdrBusy ?? (() => herdrWorkersBusy(ctx));
+    ctx.checkActiveBusy = deps.checkActiveBusy ?? (async () => {
+      const active = await ctx.scan();
+      return scopes.has('process_scan_unavailable') || ['@openai/codex', 'agy', 'pi'].some(name => active.has(name));
+    });
+    await ctx.scan();
 
     const selectedSpecs = ctx.drainOnly ? specs.filter(([name]) => Object.hasOwn(items, name)) : specs;
     // Only read installed help and release metadata. Before/after probes also
@@ -755,7 +837,7 @@ export async function runAutoUpdate(options = {}, deps = {}) {
     try {
       const snapshots = [before];
       const refreshed = components.filter(row => ['updated', 'failed'].includes(row.status) ||
-        (row.status === 'already_current' && ['agy', 'devin', 'pi', 'bb'].includes(row.name)))
+        (row.status === 'already_current' && ['agy', 'pi', 'bb'].includes(row.name)))
         .map(row => row.name === 'bb' ? 'bb-app' : row.name);
       if (!ctx.dryRun && refreshed.length) {
         const known = Object.fromEntries(Object.entries(observedTools).map(([key, row]) => [key, row.latest]));
@@ -812,6 +894,7 @@ export function parseCli(argv) {
       force: { type: 'boolean', default: false },
       'state-file': { type: 'string' },
       'pending-file': { type: 'string' },
+      'pins-file': { type: 'string' },
       repo: { type: 'string' },
       'hub-docs': { type: 'string' },
       json: { type: 'boolean', default: false },
@@ -827,6 +910,7 @@ export function parseCli(argv) {
     force: values.force,
     stateFile: values['state-file'],
     pendingFile: values['pending-file'],
+    pinsFile: values['pins-file'],
     repo: values.repo,
     hubDocs: values['hub-docs'],
     json: values.json,
@@ -853,7 +937,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
   try {
     const options = parseCli(process.argv.slice(2));
     if (options.help) {
-      console.log('usage: df-auto-update.mjs --role laptop|brain|hub|worker [--dry-run] [--drain-only] [--force] [--state-file PATH] [--pending-file PATH] [--repo PATH] [--hub-docs PATH] [--json]');
+      console.log('usage: df-auto-update.mjs --role laptop|brain|hub|worker [--dry-run] [--drain-only] [--force] [--state-file PATH] [--pending-file PATH] [--pins-file PATH] [--repo PATH] [--hub-docs PATH] [--json]');
     } else {
       const report = await runAutoUpdate(options);
       if (options.json) console.log(JSON.stringify(report, null, 2));

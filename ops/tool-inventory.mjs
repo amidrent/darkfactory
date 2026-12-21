@@ -7,21 +7,21 @@ import { kernelLock } from '../board_pipeline/slot.mjs';
 
 const execFileAsync = promisify(execFile);
 export const NPM_PREFIX = '.npm-global';
+// Recognize legacy queue keys without advertising or probing retired tools.
+export const retiredToolNames = Object.freeze(['@vercel/board', 'devin']);
 export const fleetTools = Object.freeze([
-  { name: '@vercel/board', bin: 'vb', packages: ['@vercel/board'] },
   { name: 'herdr-core', bin: 'hc' },
   { name: '@openai/codex', bin: 'codex', packages: ['@openai/codex'] },
   { name: 'herdr-app', bin: 'herdr-app', desktop: true, packages: ['herdr-app'] },
   { name: 'pi', bin: 'pi', packages: ['@mariozechner/pi-coding-agent', '@earendil-works/pi-coding-agent'] },
   { name: 'bb-app', bin: 'bb', packages: ['bb-app'] },
-  { name: 'agy', bin: 'agy' }, { name: 'devin', bin: 'devin' },
+  { name: 'agy', bin: 'agy' },
 ]);
 let hostMusl;
 // Public release metadata used by the upstream installers. The radar
 // reads the version field only and never follows a bundle URL.
 export function releaseManifest(bin, { platform = process.platform, arch = process.arch, musl } = {}) {
   if (bin === 'hc') return 'https://releases.herdr.dev/core/latest.json';
-  if (bin === 'devin') return 'https://static.devin.ai/cli/current/manifest.json';
   if (bin !== 'agy' || !['linux', 'darwin'].includes(platform) || !['arm64', 'x64'].includes(arch)) return null;
   if (platform === 'linux' && musl === undefined) {
     hostMusl ??= !process.report.getReport().header.glibcVersionRuntime;
@@ -137,15 +137,11 @@ export function compareVersions(latest, current) {
 }
 
 export async function managedNpmInstall(home, name, command, exists = defaultPathExists) {
-  const prefixes = [[join(home, NPM_PREFIX), true]];
-  if (name === '@vercel/board') prefixes.unshift([join(home, '.local/share/vercel-board'), false]);
-  for (const [prefix, global] of prefixes) {
-    const modules = join(prefix, global ? 'lib/node_modules' : 'node_modules');
-    const file = join(modules, name, 'package.json');
-    const bin = global ? join(prefix, 'bin', command) : join(modules, '.bin', command);
-    if (await exists(file)) return { prefix, global, file, bin };
-  }
-  return null;
+  if (!fleetTools.some(tool => tool.bin === command && tool.packages?.includes(name))) return null;
+  const prefix = join(home, NPM_PREFIX);
+  const file = join(prefix, 'lib/node_modules', name, 'package.json');
+  if (!await exists(file)) return null;
+  return { prefix, global: true, file, bin: join(prefix, 'bin', command) };
 }
 
 export async function withQueueLock(file, run, { canonical = false } = {}) {

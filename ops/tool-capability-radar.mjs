@@ -3,9 +3,9 @@
 // candidate, open a model session, or put raw help, URLs or diagnostics in state.
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, mkdtemp, open, readFile, readdir, realpath, rm } from 'node:fs/promises';
+import { mkdtemp, open, readFile, realpath, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { releaseManifest, defaultCommandExists, defaultRunner, fleetTools, managedNpmInstall,
@@ -13,8 +13,6 @@ import { releaseManifest, defaultCommandExists, defaultRunner, fleetTools, manag
 import { recordSnapshots, isoTime } from './tool-radar-store.mjs';
 
 const groups = Object.freeze({
-  vb: ['tasks', 'tasks create', 'tasks claim', 'tasks assign', 'tasks needs', 'tasks run', 'tasks block',
-    'tasks complete', 'post', 'label', 'tail', 'schedule', 'schedules', 'schemas', 'read', 'inbox', 'serve'],
   hc: ['run', 'wait', 'keep', 'ls', 'events', 'file', 'file read', 'file write', 'file edit'],
   codex: ['exec', 'exec resume', 'resume', 'features'],
   bb: ['thread'],
@@ -119,7 +117,7 @@ export function parseToolHelp(input, { bin, command = '' } = {}) {
   };
   for (let line of plain(input)) {
     if (line.length > 2048 || /[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(line)) continue;
-    if (/^(?:usage|board \d+\.)/i.test(line)) { section = bin === 'vb' && !command ? 'commands' : ''; continue; }
+    if (/^usage/i.test(line)) { section = ''; continue; }
     if (/^(?:(?:available )?(?:sub)?commands?|terminals|talk to programs|no terminal|more)\s*:?\s*$/i.test(line)) {
       section = 'commands'; continue;
     }
@@ -153,17 +151,13 @@ export function parseToolHelp(input, { bin, command = '' } = {}) {
     }
     if (section !== 'commands' || !/^ {1,4}[a-z]/.test(line)) continue;
     const syntax = line.trim().split(/\s{2,}|\t/, 1)[0];
-    // "sources <key> read" and "sources <key> join" are distinct Board
-    // verbs. Keep the positional slot in the signature, never in the ID.
-    const sourceVerb = bin === 'vb' && /^sources <[\w-]+> ([a-z][\w-]*)(?= |$)/.exec(syntax);
-    const names = sourceVerb ? 'sources ' + sourceVerb[1] :
-      syntax.match(/^(?:[a-z][\w-]* ){0,2}[a-z][\w-]*(?:\|[a-z][\w-]*)*(?=\s*(?:<|\[|\(|-|$))/)?.[0];
+    const names = syntax.match(/^(?:[a-z][\w-]* ){0,2}[a-z][\w-]*(?:\|[a-z][\w-]*)*(?=\s*(?:<|\[|\(|-|$))/)?.[0];
     if (!names) continue;
     const parts = names.split(' '), last = parts.pop();
     for (const verb of last.split('|')) {
       const path = commandPath([...parts, verb].join(' '));
       if (!path) continue;
-      commands.set(path, hash(syntax.slice(sourceVerb ? 'sources'.length : names.length).trim()));
+      commands.set(path, hash(syntax.slice(names.length).trim()));
       for (const [, flag] of syntax.matchAll(/(?:^|[\s[(|])(--[a-z][\w-]*)/g)) addFlag(path, flag);
     }
   }
@@ -171,30 +165,8 @@ export function parseToolHelp(input, { bin, command = '' } = {}) {
   return { commands: ordered(commands), flags: ordered(flags) };
 }
 
-async function docHashes(dir) {
-  const docs = new Map();
-  let total = 0;
-  async function collect(path, prefix, depth) {
-    if (depth > 5) deny();
-    for (const item of await readdir(path, { withFileTypes: true })) {
-      const file = join(path, item.name);
-      if (!name(item.name.replace(/^\d+-/, ''))) continue;
-      if (item.isDirectory()) await collect(file, prefix + item.name + '/', depth + 1);
-      if (item.isFile() && item.name.endsWith('.md')) {
-        const st = await lstat(file);
-        if (!st.isFile() || st.size > 2 ** 20 || (total += st.size) > 12 * 2 ** 20 || docs.size >= 256) deny();
-        docs.set(prefix + item.name, hash(await readFile(file)));
-      }
-    }
-  }
-  if (!(await lstat(dir)).isDirectory()) deny();
-  await collect(dir, '', 0);
-  return { docs: ordered(docs) };
-}
-
-// An env allowlist alone does not isolate these network probes. Board can
-// silently mint a development token from a Vercel login on disk. npm reads
-// user and project configs. Give both a disposable, unconfigured home.
+// npm reads user and project configs. Give public metadata probes a
+// disposable, unconfigured home and working directory.
 export async function publicProbe(path, run) {
   const cwd = await mkdtemp(join(tmpdir(), 'df-radar-'));
   try {
@@ -207,7 +179,7 @@ export async function latestVersion({ bin, packages }, { runner = defaultRunner,
   env = process.env, timeoutMs = 20_000 } = {}) {
   // Private distribution overrides are advisory. Never use environment
   // metadata to choose what the managed npm or Core updater installs.
-  const channel = candidateDir ?? (!pkg && ['agy', 'devin', 'pi'].includes(bin) ? env.DF_RADAR_CANDIDATE_DIR : undefined);
+  const channel = candidateDir ?? (!pkg && ['agy', 'pi'].includes(bin) ? env.DF_RADAR_CANDIDATE_DIR : undefined);
   if (channel !== undefined) {
     let file;
     try {
@@ -277,21 +249,6 @@ export async function captureTool(spec, { runner = defaultRunner, home = homedir
   }
   if (bin === 'hc') await probe('openrpc', async () => parseOpenRpc(await read(['schema'])));
   if (bin === 'codex') await probe('features', async () => parseFeatures(await read(['features', 'list'])));
-  if (bin === 'vb') {
-    if (layout) await probe('docs', () => docHashes(join(dirname(layout.file), 'docs')));
-    // No implicit remote discovery. An explicit, enrolled read-only endpoint
-    // and its optional scoped credential are supplied only to this one probe.
-    await probe('schemas', async () => {
-      const url = new URL(env.DF_RADAR_BOARD_URL ?? env.BOARD_URL);
-      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) deny();
-      const token = env.DF_RADAR_BOARD_TOKEN;
-      if (url.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) deny();
-      if (token && !/^[!-~]+$/.test(token)) deny();
-      return publicProbe(env.PATH, async ({ cwd, env: clean }) => parseBoardSchemas(
-        await read(['schemas', 'list', '--json'], { cwd,
-          env: { ...clean, BOARD_URL: url.href, ...(token && { BOARD_TOKEN: token }) } })));
-    });
-  }
   return { tool, installed, latest, probes: ordered(Object.entries(probes)), unavailable: unavailable.sort() };
 }
 
