@@ -5,12 +5,12 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"df3/internal/book"
-	"errors"
 	"df3/internal/fault"
 	"df3/internal/runtime"
 	"df3/internal/specreview"
 	"df3/internal/strict"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -37,10 +37,10 @@ const (
 	enqueueUrgentDecisionFix   = "record a fresh owner-approved urgent_fast_track decision for this project and plan_id via dfc decide"
 )
 
-func specReviewCommandFix(ticketsPath string) string {
+func specReviewCommandFix(hasTicketsPath bool) string {
 	tickets := ""
-	if ticketsPath != "" {
-		tickets = " --tickets " + ticketsPath
+	if hasTicketsPath {
+		tickets = " --tickets TICKETS"
 	}
 	return "run dfc spec-review --write --book DB --fleet FLEET --project ID --spec SPEC --plan PLAN" + tickets + " --session-id SESSION --json then retry with --spec-review-id SR_ID"
 }
@@ -513,11 +513,7 @@ func prepareEnqueue(cfg EnqueueConfig, req EnqueueRequest) (preparedEnqueue, err
 		return preparedEnqueue{}, err
 	}
 	if !req.FastTrack && reqSpecReviewID == "" {
-		ticketsPath := ""
-		if c, ok := book.CleanRepoRelPath(strings.TrimSpace(plan.TicketsPath)); ok {
-			ticketsPath = c
-		}
-		return preparedEnqueue{}, enqueueFault("SPEC_REVIEW_REQUIRED", "Normal enqueue requires --spec-review-id", specReviewCommandFix(ticketsPath))
+		return preparedEnqueue{}, enqueueFault("SPEC_REVIEW_REQUIRED", "Normal enqueue requires --spec-review-id", specReviewCommandFix(plan.TicketsPath != ""))
 	}
 
 	workerPool := workerEligibleSeats(cfg.Seats, cfg.RoleProviders)
@@ -673,27 +669,22 @@ func inspectEnqueueState(cfg EnqueueConfig, p preparedEnqueue, req EnqueueReques
 	if !ok || proj.ID == "" {
 		return nil, false, enqueueFault("PROJECT_NOT_ENROLLED", "Project is not enrolled in Book", "enroll the project in Book before enqueueing")
 	}
-	if proj.DefaultProfile != "" {
-		if !book.ValidProfile(proj.DefaultProfile) {
-			return nil, false, enqueueFault("PROJECT_POLICY_MISMATCH", "Book project default_profile is invalid", "re-enroll the project with a valid default_profile")
-		}
-		if profilePolicyRank(p.plan.Profile) < profilePolicyRank(proj.DefaultProfile) {
-			return nil, false, enqueueFault("PROFILE_DOWNGRADE", "plan.profile downgrades the Book-enrolled project policy", "keep the enrolled default or choose a stricter profile")
-		}
-		if cfg.DefaultProfile != "" && cfg.DefaultProfile != proj.DefaultProfile {
-			return nil, false, enqueueFault("PROJECT_POLICY_MISMATCH", "Enrolled fleet default_profile disagrees with Book project policy", "align default_profile in the 0600 fleet YAML with Book or re-enroll the project")
-		}
+	if proj.DefaultProfile != "" && !book.ValidProfile(proj.DefaultProfile) {
+		return nil, false, enqueueFault("PROJECT_POLICY_MISMATCH", "Book project default_profile is invalid", "re-enroll the project with a valid default_profile")
+	}
+	bookDefault := book.EffectiveProfile(proj.DefaultProfile)
+	cfgDefault := book.EffectiveProfile(cfg.DefaultProfile)
+	if profilePolicyRank(p.plan.Profile) < profilePolicyRank(bookDefault) {
+		return nil, false, enqueueFault("PROFILE_DOWNGRADE", "plan.profile downgrades the Book-enrolled project policy", "keep the enrolled default or choose a stricter profile")
+	}
+	if cfgDefault != bookDefault {
+		return nil, false, enqueueFault("PROJECT_POLICY_MISMATCH", "Enrolled fleet default_profile disagrees with Book project policy", "align default_profile in the 0600 fleet YAML with Book or re-enroll the project")
 	}
 	if proj.Push != cfg.Publish {
 		return nil, false, enqueueFault("PROJECT_POLICY_MISMATCH", "Enrolled fleet publication policy disagrees with Book project push policy", "align publish in the 0600 fleet YAML with Book or re-enroll the project")
 	}
 	if proj.Push && len(p.plan.Tickets) != 1 {
 		return nil, false, enqueueFault("PUBLISH_SINGLE_REQUIRED", "Publishing plans require exactly one release ticket", enqueuePublishFix)
-	}
-	if p.reqRequestID != "" {
-		if existingReq, ok := state.Requests[p.reqRequestID]; ok && existingReq.ID != "" && existingReq.Profile != "" && existingReq.Profile != p.plan.Profile {
-			return nil, false, enqueueFault("REQUEST_PROFILE_MISMATCH", fmt.Sprintf("Existing Request %s profile %q does not match resolved plan profile %q", existingReq.ID, existingReq.Profile, p.plan.Profile), "choose a Request with the matching profile or omit --request-id")
-		}
 	}
 	urgentConsume := false
 	sigID := enqueueSignalID(p.project, p.plan.PlanID)
@@ -722,6 +713,10 @@ func inspectEnqueueState(cfg EnqueueConfig, p preparedEnqueue, req EnqueueReques
 	if p.reqRequestID != "" {
 		if err := validateRequestBinding(state, p.project, p.reqRequestID); err != nil {
 			return nil, false, err
+		}
+		existingReq := state.Requests[p.reqRequestID]
+		if book.EffectiveProfile(existingReq.Profile) != p.plan.Profile {
+			return nil, false, enqueueFault("REQUEST_PROFILE_MISMATCH", fmt.Sprintf("Existing Request %s profile %q does not match resolved plan profile %q", existingReq.ID, book.EffectiveProfile(existingReq.Profile), p.plan.Profile), "choose a Request with the matching profile or omit --request-id")
 		}
 	}
 	return nil, urgentConsume, nil

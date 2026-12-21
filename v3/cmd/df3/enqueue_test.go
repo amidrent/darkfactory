@@ -45,7 +45,7 @@ func TestEnqueueSimplifyCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = b.Change(0, "enroll", func(x *book.Tx) error {
-		x.Put(book.Project{ID: "demo", Slots: 1})
+		x.Put(book.Project{ID: "demo", Slots: 1, DefaultProfile: book.ProfileQuick})
 		return nil
 	})
 	b.Close()
@@ -53,7 +53,7 @@ func TestEnqueueSimplifyCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	fleet := filepath.Join(dir, "fleet.yaml")
-	policy := fmt.Sprintf("projects:\n  - project: demo\n    repo: %q\n    seats: [{provider: agy, family: google, model: gemini-helium}]\n", dir)
+	policy := fmt.Sprintf("projects:\n  - project: demo\n    repo: %q\n    default_profile: quick\n    seats: [{provider: agy, family: google, model: gemini-helium}]\n", dir)
 	if err := os.WriteFile(fleet, []byte(policy), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -449,11 +449,74 @@ func writeEnqueueCLIEnrollmentPolicy(t *testing.T, dir, bookProfile string, book
 		t.Fatal(err)
 	}
 	fleet := filepath.Join(dir, "fleet.yaml")
-	policy := fmt.Sprintf("projects:\n  - project: demo\n    repo: %q\n    default_profile: %s\n    publish: %t\n    seats: [{provider: agy, family: google, model: gemini-4-neon}]\n", dir, yamlProfile, yamlPublish)
+	profileLine := ""
+	if yamlProfile != "" {
+		profileLine = fmt.Sprintf("    default_profile: %s\n", yamlProfile)
+	}
+	policy := fmt.Sprintf("projects:\n  - project: demo\n    repo: %q\n%s    publish: %t\n    seats: [{provider: agy, family: google, model: gemini-4-neon}]\n", dir, profileLine, yamlPublish)
 	if err := os.WriteFile(fleet, []byte(policy), 0600); err != nil {
 		t.Fatal(err)
 	}
 	return db, fleet
+}
+
+func seedCLIReviewedSpecReview(t *testing.T, dir, db, planRel, specRel, profile string) string {
+	t.Helper()
+	home, err := os.MkdirTemp(".", ".enqueue-policy-home-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
+	home, err = filepath.Abs(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	pkt, err := specreview.ReadPacket(dir, "demo", specRel, planRel, "")
+	if err != nil {
+		t.Fatalf("ReadPacket: %v", err)
+	}
+	storeDir := filepath.Join(home, ".local", "state", "df-live", "spec-reviews")
+	if err := os.MkdirAll(storeDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	caseID := book.SpecReviewCaseID("demo", pkt.SpecPath)
+	reportPayload := []byte(fmt.Sprintf(`{"case_id":%q,"round":1,"status":"pass"}`, caseID))
+	stored, err := specreview.WriteArtifacts(storeDir, false, pkt, caseID, 1, reportPayload)
+	if err != nil {
+		t.Fatalf("WriteArtifacts: %v", err)
+	}
+	b, err := book.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sr book.SpecReview
+	err = b.Change(0, "spec_review", func(x *book.Tx) error {
+		var rErr error
+		sr, rErr = x.RecordSpecReview(book.SpecReview{
+			CaseID:         caseID,
+			Project:        "demo",
+			Round:          1,
+			SpecPath:       pkt.SpecPath,
+			PlanPath:       pkt.PlanPath,
+			Profile:        profile,
+			SpecSHA256:     pkt.SpecSHA256,
+			PlanSHA256:     pkt.PlanSHA256,
+			TicketsSHA256:  pkt.TicketsSHA256,
+			ManifestSHA256: pkt.ManifestSHA256,
+			ReportRelPath:  stored.ReportRelPath,
+			ReportSHA256:   stored.ReportSHA256,
+			Status:         "pass",
+			OpenFindings:   0,
+			Summary:        "blind review",
+		})
+		return rErr
+	})
+	b.Close()
+	if err != nil {
+		t.Fatalf("RecordSpecReview: %v", err)
+	}
+	return sr.ID
 }
 
 func TestEnqueueCLIPolicyCrossCheckValidateAndWrite(t *testing.T) {
@@ -465,24 +528,46 @@ func TestEnqueueCLIPolicyCrossCheckValidateAndWrite(t *testing.T) {
 		yamlPublish bool
 		planProfile string
 		wantCode    string
+		fastTrack   bool
 	}{
-		{"downgrade", book.ProfileFeature, book.ProfileQuick, false, false, book.ProfileQuick, "PROFILE_DOWNGRADE"},
-		{"profile_mismatch", book.ProfileQuick, book.ProfileFeature, false, false, book.ProfileFeature, "PROJECT_POLICY_MISMATCH"},
-		{"push_mismatch", book.ProfileQuick, book.ProfileQuick, false, true, book.ProfileQuick, "PROJECT_POLICY_MISMATCH"},
+		{"downgrade", book.ProfileFeature, book.ProfileQuick, false, false, book.ProfileQuick, "PROFILE_DOWNGRADE", true},
+		{"profile_mismatch", book.ProfileQuick, book.ProfileFeature, false, false, book.ProfileFeature, "PROJECT_POLICY_MISMATCH", true},
+		{"push_mismatch", book.ProfileQuick, book.ProfileQuick, false, true, book.ProfileQuick, "PROJECT_POLICY_MISMATCH", true},
+		{"book_quick_yaml_omitted", book.ProfileQuick, "", false, false, book.ProfileQuick, "PROJECT_POLICY_MISMATCH", true},
+		{"book_omitted_yaml_quick", "", book.ProfileQuick, false, false, book.ProfileFeature, "PROJECT_POLICY_MISMATCH", true},
+		{"book_omitted_yaml_hardened", "", book.ProfileHardened, false, false, book.ProfileHardened, "PROJECT_POLICY_MISMATCH", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			db, fleet := writeEnqueueCLIEnrollmentPolicy(t, dir, tc.bookProfile, tc.bookPush, tc.yamlProfile, tc.yamlPublish)
-			plan := fmt.Sprintf(`{"plan_id":"cli-policy-%s","project":"demo","profile":"%s","outcome":"Small clean fix","tickets":[{"id_ref":"t1","title":"Small fix","dod":"Tests pass","allowed_paths":["a.go"],"priority":2,"stack":"go","field":"brownfield","review_mode":"code_only"}]}`, tc.name, tc.planProfile)
+			var plan string
+			if tc.fastTrack {
+				plan = fmt.Sprintf(`{"plan_id":"cli-policy-%s","project":"demo","profile":"%s","outcome":"Small clean fix","tickets":[{"id_ref":"t1","title":"Small fix","dod":"Tests pass","allowed_paths":["a.go"],"priority":2,"stack":"go","field":"brownfield","review_mode":"code_only"}]}`, tc.name, tc.planProfile)
+			} else {
+				plan = fmt.Sprintf(`{"plan_id":"cli-policy-%s","project":"demo","profile":"%s","outcome":"Small clean fix","spec_path":"spec.md","tickets":[{"id_ref":"t1","title":"Small fix","dod":"Tests pass","allowed_paths":["a.go"],"priority":2,"stack":"go","field":"brownfield","review_mode":"dual"}]}`, tc.name, tc.planProfile)
+				if err := os.WriteFile(filepath.Join(dir, "spec.md"), []byte("# Spec\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := os.WriteFile(filepath.Join(dir, "plan.json"), []byte(plan), 0600); err != nil {
 				t.Fatal(err)
+			}
+			srID := ""
+			if !tc.fastTrack {
+				srID = seedCLIReviewedSpecReview(t, dir, db, "plan.json", "spec.md", tc.planProfile)
 			}
 			before := bookEventCount(t, db)
 			for _, mode := range []string{"--validate", "--write"} {
 				t.Run(mode, func(t *testing.T) {
 					var out, errOut strings.Builder
-					args := []string{mode, "--book", db, "--fleet", fleet, "--project", "demo", "--plan-file", "plan.json", "--fast-track", "--fast-track-reason", "small fix", "--json"}
+					args := []string{mode, "--book", db, "--fleet", fleet, "--project", "demo", "--plan-file", "plan.json"}
+					if tc.fastTrack {
+						args = append(args, "--fast-track", "--fast-track-reason", "small fix")
+					} else {
+						args = append(args, "--spec-review-id", srID)
+					}
+					args = append(args, "--json")
 					err := runEnqueueWithIO(t.Context(), args, &out, strings.NewReader(""), &errOut)
 					assertCLIFaultCode(t, err, tc.wantCode)
 					if after := bookEventCount(t, db); after != before {
@@ -495,48 +580,95 @@ func TestEnqueueCLIPolicyCrossCheckValidateAndWrite(t *testing.T) {
 }
 
 func TestEnqueueCLIRequestProfileMismatchValidateAndWrite(t *testing.T) {
-	dir := t.TempDir()
-	db, fleet := writeEnqueueCLIEnrollment(t, dir, book.ProfileFeature, false)
-	b, err := book.Open(db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = b.Change(0, "intake", func(x *book.Tx) error {
-		x.Put(book.Request{ID: "R1", Project: "demo", Title: "T", Outcome: "O", Raw: "O", Profile: book.ProfileQuick, Priority: 2, Status: "waiting_spec_review", Created: x.At})
-		return nil
-	})
-	b.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	plan := `{"plan_id":"cli-request-profile","project":"demo","profile":"feature","outcome":"Small clean fix","tickets":[{"id_ref":"t1","title":"Small fix","dod":"Tests pass","allowed_paths":["a.go"],"priority":2,"stack":"go","field":"brownfield","review_mode":"code_only"}]}`
-	if err := os.WriteFile(filepath.Join(dir, "plan.json"), []byte(plan), 0600); err != nil {
-		t.Fatal(err)
-	}
-	before := bookEventCount(t, db)
-	for _, mode := range []string{"--validate", "--write"} {
-		t.Run(mode, func(t *testing.T) {
-			var out, errOut strings.Builder
-			args := []string{mode, "--book", db, "--fleet", fleet, "--project", "demo", "--plan-file", "plan.json", "--request-id", "R1", "--fast-track", "--fast-track-reason", "small fix", "--json"}
-			err := runEnqueueWithIO(t.Context(), args, &out, strings.NewReader(""), &errOut)
-			assertCLIFaultCode(t, err, "REQUEST_PROFILE_MISMATCH")
-			if after := bookEventCount(t, db); after != before {
-				t.Fatalf("%s mutated Book: before=%d after=%d", mode, before, after)
-			}
+	t.Run("explicit_quick_request", func(t *testing.T) {
+		dir := t.TempDir()
+		db, fleet := writeEnqueueCLIEnrollment(t, dir, book.ProfileFeature, false)
+		b, err := book.Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = b.Change(0, "intake", func(x *book.Tx) error {
+			x.Put(book.Request{ID: "R1", Project: "demo", Title: "T", Outcome: "O", Raw: "O", Profile: book.ProfileQuick, Priority: 2, Status: "waiting_spec_review", Created: x.At})
+			return nil
 		})
-	}
-	state, err := book.Open(db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	st, err := state.View(0)
-	state.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if r := st.Requests["R1"]; r.Status != "waiting_spec_review" || r.Profile != book.ProfileQuick {
-		t.Fatalf("request mutated on profile mismatch: %+v", r)
-	}
+		b.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan := `{"plan_id":"cli-request-profile","project":"demo","profile":"feature","outcome":"Small clean fix","tickets":[{"id_ref":"t1","title":"Small fix","dod":"Tests pass","allowed_paths":["a.go"],"priority":2,"stack":"go","field":"brownfield","review_mode":"code_only"}]}`
+		if err := os.WriteFile(filepath.Join(dir, "plan.json"), []byte(plan), 0600); err != nil {
+			t.Fatal(err)
+		}
+		before := bookEventCount(t, db)
+		for _, mode := range []string{"--validate", "--write"} {
+			t.Run(mode, func(t *testing.T) {
+				var out, errOut strings.Builder
+				args := []string{mode, "--book", db, "--fleet", fleet, "--project", "demo", "--plan-file", "plan.json", "--request-id", "R1", "--fast-track", "--fast-track-reason", "small fix", "--json"}
+				err := runEnqueueWithIO(t.Context(), args, &out, strings.NewReader(""), &errOut)
+				assertCLIFaultCode(t, err, "REQUEST_PROFILE_MISMATCH")
+				if after := bookEventCount(t, db); after != before {
+					t.Fatalf("%s mutated Book: before=%d after=%d", mode, before, after)
+				}
+			})
+		}
+		state, err := book.Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := state.View(0)
+		state.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r := st.Requests["R1"]; r.Status != "waiting_spec_review" || r.Profile != book.ProfileQuick {
+			t.Fatalf("request mutated on profile mismatch: %+v", r)
+		}
+	})
+
+	t.Run("legacy_empty_request_profile", func(t *testing.T) {
+		dir := t.TempDir()
+		db, fleet := writeEnqueueCLIEnrollment(t, dir, book.ProfileQuick, false)
+		b, err := book.Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = b.Change(0, "intake", func(x *book.Tx) error {
+			x.Put(book.Request{ID: "R1", Project: "demo", Title: "T", Outcome: "O", Raw: "O", Profile: "", Priority: 2, Status: "waiting_spec_review", Created: x.At})
+			return nil
+		})
+		b.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan := `{"plan_id":"cli-legacy-request-profile","project":"demo","profile":"quick","outcome":"Small clean fix","tickets":[{"id_ref":"t1","title":"Small fix","dod":"Tests pass","allowed_paths":["a.go"],"priority":2,"stack":"go","field":"brownfield","review_mode":"code_only"}]}`
+		if err := os.WriteFile(filepath.Join(dir, "plan.json"), []byte(plan), 0600); err != nil {
+			t.Fatal(err)
+		}
+		before := bookEventCount(t, db)
+		for _, mode := range []string{"--validate", "--write"} {
+			t.Run(mode, func(t *testing.T) {
+				var out, errOut strings.Builder
+				args := []string{mode, "--book", db, "--fleet", fleet, "--project", "demo", "--plan-file", "plan.json", "--request-id", "R1", "--fast-track", "--fast-track-reason", "small fix", "--json"}
+				err := runEnqueueWithIO(t.Context(), args, &out, strings.NewReader(""), &errOut)
+				assertCLIFaultCode(t, err, "REQUEST_PROFILE_MISMATCH")
+				if after := bookEventCount(t, db); after != before {
+					t.Fatalf("%s mutated Book: before=%d after=%d", mode, before, after)
+				}
+			})
+		}
+		state, err := book.Open(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := state.View(0)
+		state.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r := st.Requests["R1"]; r.Status != "waiting_spec_review" || r.Profile != "" {
+			t.Fatalf("legacy request mutated on profile mismatch: %+v", r)
+		}
+	})
 }
 
 func TestEnqueueWriteRejectsInvalidPlanBeforeCreatingBook(t *testing.T) {
