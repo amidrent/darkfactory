@@ -4,10 +4,16 @@ import (
 	"df3/internal/book"
 	"df3/internal/fault"
 	"df3/internal/runtime"
+	"df3/internal/scheduler"
+	"df3/internal/strict"
 	"errors"
 	"maps"
+	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
+	"strconv"
+	"syscall"
 	"time"
 )
 
@@ -148,103 +154,252 @@ func (e *Engine) reconcileLocalMerge(x *book.Tx, t book.Task) error {
 	return nil
 }
 
-// A live tab retains its writer fence even after the controller disappears.
-// An interrupted pipeline never infers release authority from a tab's exit code.
-func (e *Engine) Reconcile(spool string) error {
-	return e.B.Change(0, "reconcile", func(x *book.Tx) error {
-		for _, id := range slices.Sorted(maps.Keys(x.Tasks)) {
-			t := x.Tasks[id]
-			if t.Project == e.Project && pendingSimplification(t) && x.Leases[id].Token == "" &&
-				slices.Contains([]string{"running", "reviewing", "checking", "queued"}, t.Status) && !runtime.Live(spool, t.SimplifyApplyRunID) {
-				if err := e.reconcileSimplification(x, t); err != nil {
-					return err
-				}
-			}
-			if t.Project == e.Project && t.Status == "merging" && t.PendingMergeBranch != "" {
-				if err := e.reconcileLocalMerge(x, t); err != nil {
-					return err
-				}
+type takeover struct {
+	lease book.Lease
+	spool string
+	since time.Time
+	last  time.Time
+}
+
+type runObservation struct {
+	run     book.Run
+	sha     string
+	receipt bool
+}
+
+// Live treats a missing or undecodable ticket as not running. Do not turn
+// unreadable metadata, a detached terminal binding or an ambiguous batch PID
+// into proof of absence. A receipt is evidence, never a liveness override.
+func observeRun(spool string, r book.Run) (runObservation, bool) {
+	o := runObservation{run: r}
+	if !filepath.IsLocal(r.ID) || filepath.Base(r.ID) != r.ID || r.ID == "." {
+		return o, false
+	}
+	path := filepath.Join(spool, r.ID)
+	present := map[string]bool{}
+	for _, suffix := range []string{"", ".terminal", ".pending", ".pid", ".claimed", ".result"} {
+		st, err := os.Lstat(path + suffix)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil || !st.Mode().IsRegular() {
+			return o, false
+		}
+		present[suffix] = true
+	}
+	var ticket struct {
+		Job                                        runtime.Job
+		Runner, Space, Nonce, Tools, Socket, Image string
+		Scope                                      []string
+		ExternalIsolation                          bool
+		Idle, Wall                                 time.Duration
+		Terminal                                   *struct {
+			Machine, Dir, Tab, Root, Mode string
+			Argv                          []string
+			Created                       int64
+			ConfinedGit                   bool
+		}
+	}
+	if present[""] {
+		raw, err := os.ReadFile(path)
+		if err != nil || strict.Decode(raw, &ticket) != nil || ticket.Nonce == "" || ticket.Job.ID != r.ID ||
+			ticket.Job.Task != "" && ticket.Job.Task != r.Task || ticket.Job.Role != "" && ticket.Job.Role != r.Role {
+			return o, false
+		}
+	} else if len(present) != 0 {
+		return o, false
+	}
+	if ticket.Terminal == nil && (r.Tab != "" || present[".terminal"] || present[".pending"]) {
+		return o, false
+	}
+	out, err := runtime.Receipt(path)
+	o.sha, o.receipt = out.SHA, err == nil && out.ID == r.ID
+	if runtime.Live(spool, r.ID) {
+		return o, false
+	}
+	if ticket.Terminal == nil && present[".pid"] {
+		data, err := os.ReadFile(path + ".pid")
+		pid, parseErr := strconv.Atoi(string(data))
+		if err != nil || parseErr != nil || pid <= 1 || !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+			return o, false
+		}
+	}
+	// A failed container lookup alone cannot distinguish a dead sandbox
+	// from an unavailable container runtime.
+	return o, ticket.Image == "" || o.receipt || present[".pid"]
+}
+
+func observeLease(spool string, s book.State, t book.Task, l book.Lease) (runs []runObservation, absent, missing bool) {
+	ids := slices.Clone(l.Runs)
+	if l.Run != "" && !slices.Contains(ids, l.Run) {
+		ids = append(ids, l.Run)
+	}
+	if pendingSimplification(t) && t.SimplifyApplyRunID != "" && !slices.Contains(ids, t.SimplifyApplyRunID) {
+		ids = append(ids, t.SimplifyApplyRunID)
+	}
+	if pendingSimplification(t) {
+		// A new grant has an empty run set. Never reset a previous apply
+		// solely because the task was requeued before its tab was closed.
+		for id, r := range s.Runs {
+			if r.Task == t.ID && r.End == 0 && !slices.Contains(ids, id) {
+				ids = append(ids, id)
 			}
 		}
-		for _, id := range slices.Sorted(maps.Keys(x.Leases)) {
-			l := x.Leases[id]
+	}
+	absent = true
+	for _, id := range ids {
+		r := s.Runs[id]
+		if id == "" || r.ID != id || r.Task != t.ID {
+			absent = false
+			continue
+		}
+		o, gone := observeRun(spool, r)
+		absent = absent && gone
+		missing = missing || !o.receipt && (l.Token != "" || r.End == 0)
+		runs = append(runs, o)
+	}
+	return runs, absent, missing
+}
+
+func (e *Engine) gatewaySpool() string {
+	switch g := e.Adapter.(type) {
+	case runtime.Gateway:
+		return g.Dir
+	case *runtime.Gateway:
+		return g.Dir
+	}
+	return ""
+}
+
+// Only the exclusive spool owner may reconcile. Probe outside Change: Herdr
+// can take seconds, during which unrelated attempts must be able to renew.
+func (e *Engine) Reconcile(spool string) error {
+	e.sweep.Lock()
+	defer e.sweep.Unlock()
+	wait, err := e.reconcilePass(spool)
+	if err != nil || wait <= 0 {
+		return err
+	}
+	// Standalone synchronous adapters have no controller pulse to come back
+	// for already-due orphans. Drain once, outside the Book, then re-probe.
+	time.Sleep(wait)
+	_, err = e.reconcilePass(spool)
+	return err
+}
+
+func (e *Engine) reconcilePass(spool string) (time.Duration, error) {
+	s, err := e.B.View(0)
+	if err != nil {
+		return 0, err
+	}
+	_, supervised := e.Adapter.(interface{ TerminalName(runtime.Job) string })
+	if supervised {
+		if expected := e.gatewaySpool(); expected != "" && expected != spool {
+			return 0, book.ErrDenied
+		}
+		if dir, err := filepath.EvalSymlinks(spool); err != nil || dir != spool || !filepath.IsAbs(dir) {
+			return 0, book.ErrDenied
+		}
+	}
+	var wait time.Duration
+	observed := make(map[string]takeover)
+	ready := make(map[string][]runObservation)
+	for id, t := range s.Tasks {
+		l := s.Leases[id]
+		merge := t.Status == "merging" && t.PendingMergeBranch != ""
+		simplify := pendingSimplification(t) && slices.Contains([]string{"running", "reviewing", "checking", "queued"}, t.Status)
+		if t.Project != e.Project || l.Token == "" && !merge && !simplify {
+			continue
+		}
+		if _, active := e.active.Load(l.Token); active || l.Token != "" && (l.ID != id || l.Project != e.Project) {
+			continue
+		}
+		if _, err := e.writerPin(id, false); err != nil {
+			continue // Includes a paused controller using another Book handle.
+		}
+		scheduler.FenceGrant(l)
+		now := e.now()
+		if now == now.Round(0) {
+			continue // discard the old grace window if the clock was lost
+		}
+		o := e.orphaned[id]
+		if o.spool != spool || o.lease.Token != l.Token || !sameBinding(o.lease, l) ||
+			o.since.IsZero() || now.Before(o.last) {
+			o = takeover{lease: l, spool: spool, since: now}
+		}
+		o.last = now
+		observed[id] = o
+		runs, absent, missing := observeLease(spool, s, t, l)
+		if !absent {
+			continue
+		}
+		if missing || l.Token != "" && !merge && (len(runs) == 0 || simplify) {
+			remaining := scheduler.LeaseDuration - now.Sub(o.since)
+			if remaining > 0 {
+				if !supervised && l.Until <= now.UnixMilli() && !slices.ContainsFunc(runs, func(r runObservation) bool { return r.run.Tab != "" }) {
+					wait = max(wait, remaining)
+				}
+				continue
+			}
+		}
+		ready[id] = runs
+	}
+	e.orphaned = observed
+	if len(ready) == 0 {
+		return wait, nil
+	}
+	return wait, e.B.Change(0, "reconcile", func(x *book.Tx) error {
+		for _, id := range slices.Sorted(maps.Keys(ready)) {
+			l, t := x.Leases[id], x.Tasks[id]
 			_, active := e.active.Load(l.Token)
-			if active || l.Token == "" || l.Project != e.Project {
+			if active || l.Token != s.Leases[id].Token || !sameBinding(l, s.Leases[id]) || !reflect.DeepEqual(t, s.Tasks[id]) ||
+				slices.ContainsFunc(ready[id], func(o runObservation) bool { return x.Runs[o.run.ID] != o.run }) {
+				continue // the observation no longer describes this writer
+			}
+			if _, err := e.writerPin(id, false); err != nil {
 				continue
 			}
-			t := x.Tasks[id]
-			if t.Status == "merging" && t.PendingMergeBranch != "" {
-				continue
-			}
-			runIDs := slices.Clone(l.Runs)
-			if l.Run != "" && !slices.Contains(runIDs, l.Run) {
-				runIDs = append(runIDs, l.Run)
-			}
-			type openRun struct {
-				run book.Run
-				out runtime.Result
-				err error
-			}
-			var open []openRun
-			anyLive := false
-			anyMissingReceipt := false
-			for _, rid := range runIDs {
-				r := x.Runs[rid]
-				if r.ID == "" || r.End != 0 {
-					continue
-				}
-				out, err := runtime.Receipt(filepath.Join(spool, r.ID))
-				if (err != nil || pendingSimplification(t)) && runtime.Live(spool, r.ID) {
-					anyLive = true
-				}
-				if err != nil {
-					anyMissingReceipt = true
-				}
-				open = append(open, openRun{run: r, out: out, err: err})
-			}
-			if anyLive {
-				l.Until = x.At + 30000
-				x.Put(l)
-				continue
-			}
-			if (pendingSimplification(t) || len(open) == 0 || anyMissingReceipt) && l.Until > time.Now().UnixMilli() {
-				continue
-			}
-			checksOnly := t.Status == "checking" && len(open) > 0 && t.SHA != ""
-			for _, item := range open {
-				r := item.run
-				checksOnly = checksOnly && r.Role == "check" && r.Task == t.ID
-				r.End = x.At
-				r.Status = "stopped"
-				r.Exit = 1
-				if item.err == nil && item.out.ID == r.ID && runtime.Clean(t.Worktree, item.out.SHA) {
-					r.SHA = item.out.SHA
-					r.Error = "receipt retained"
-					if r.Role == "worker" {
-						t.SHA = item.out.SHA
-						x.Put(t)
-					}
-				}
-				x.Put(r)
-			}
-			l.Token, l.Until = "", 0
-			x.Put(l)
-			if pendingSimplification(t) {
-				if err := e.reconcileSimplification(x, t); err != nil {
-					return err
-				}
-				continue
-			}
-			if checksOnly && latestCompletedWorker(x.State, t).ID != "" && runtime.Clean(t.Worktree, t.SHA) {
-				t.ResumeCheckSHA = t.SHA
-				t.Status = "queued"
-				x.Put(t)
-				continue
-			}
-			if err := x.Ask(t, "red_stop", "Сеанс прерван. Сверить квитанцию перед продолжением?", false); err != nil {
+			if err := e.expire(x, t, l, ready[id]); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+}
+
+func (e *Engine) expire(x *book.Tx, t book.Task, l book.Lease, runs []runObservation) error {
+	checksOnly, open := t.Status == "checking" && t.SHA != "", false
+	for _, o := range runs {
+		r := o.run
+		if r.End != 0 || r.ID != l.Run && !slices.Contains(l.Runs, r.ID) {
+			continue // extra Simplify probes are not authority over another run
+		}
+		open = true
+		checksOnly = checksOnly && r.Role == "check" && r.SHA == t.SHA
+		r.End, r.Status, r.Exit = x.At, "stopped", 1
+		if o.receipt && runtime.Clean(t.Worktree, o.sha) {
+			r.SHA, r.Error = o.sha, "receipt retained"
+			if r.Role == "worker" {
+				t.SHA = o.sha
+				x.Put(t)
+			}
+		}
+		x.Put(r)
+	}
+	if t.Status == "merging" && t.PendingMergeBranch != "" {
+		return e.reconcileLocalMerge(x, t)
+	}
+	if l.Token != "" {
+		l.Token, l.Until = "", 0
+		x.Put(l)
+	}
+	if pendingSimplification(t) {
+		return e.reconcileSimplification(x, t)
+	}
+	if checksOnly && open && latestCompletedWorker(x.State, t).ID != "" && runtime.Clean(t.Worktree, t.SHA) {
+		t.ResumeCheckSHA, t.Status = t.SHA, "queued"
+		x.Put(t)
+		return nil
+	}
+	return x.Ask(t, "red_stop", "Сеанс прерван. Сверить квитанцию перед продолжением?", false)
 }

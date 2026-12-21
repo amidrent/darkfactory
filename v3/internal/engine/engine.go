@@ -61,6 +61,9 @@ type Engine struct {
 	integration sync.Mutex
 	register    sync.Mutex
 	active      sync.Map
+	sweep       sync.Mutex
+	orphaned    map[string]takeover
+	leaseClock  func() time.Time
 
 	onAcceptWrite func() error // fault injection after staging acceptance, before commit
 }
@@ -342,6 +345,7 @@ func (e *Engine) Tick(ctx context.Context) error {
 
 type attempt struct {
 	*Engine
+	lease            leaseGuard
 	l                book.Lease
 	ctx              context.Context
 	t                book.Task
@@ -358,27 +362,57 @@ type attempt struct {
 }
 
 func (a *attempt) change(kind string, finish bool, fn func(*book.Tx) error) error {
-	return a.B.Change(0, kind, func(x *book.Tx) error {
-		if err := scheduler.Renew(x, a.l, finish); err != nil {
+	g := &a.lease
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := a.local(); err != nil {
+		return err
+	}
+	if finish && g.calls != 0 {
+		return book.ErrDenied // do not release a checkout beneath a running call
+	}
+	var next book.Lease
+	err := a.B.Change(0, kind, func(x *book.Tx) error {
+		// This comparison belongs inside the writer transaction, before any
+		// callback (including a rollback or merge). Local time is not authority.
+		if a.l.ID != a.t.ID || a.l.Token != x.Leases[a.t.ID].Token {
+			return g.lose(book.ErrDenied)
+		}
+		v := x.Leases[a.l.ID]
+		if err := a.checkBinding(v); err != nil {
 			return err
+		}
+		if g.cancel == nil && v.Until <= x.At {
+			return g.lose(book.ErrDenied)
+		}
+		if finish {
+			v.Token, v.Until = "", 0
+			x.Put(v)
 		}
 		if err := fn(x); err != nil {
 			return err
 		}
 		if kind == "accepted" && a.onAcceptWrite != nil {
-			return a.onAcceptWrite()
+			if err := a.onAcceptWrite(); err != nil {
+				return err
+			}
 		}
-		return nil
+		next = x.Leases[a.l.ID]
+		if next.Token != v.Token {
+			return g.lose(book.ErrDenied)
+		}
+		return a.local()
 	})
+	if err == nil {
+		g.bound = next
+		if finish {
+			g.lose(context.Canceled)
+		}
+	}
+	return err
 }
 func (a *attempt) fence() error {
-	if a.ctx.Err() != nil {
-		return a.ctx.Err()
-	}
-	if a.stopped() {
-		return fault.New("KILL_SWITCH", "Project or portfolio is paused. Check the stop file before retrying")
-	}
-	return a.change("heartbeat", false, func(*book.Tx) error { return nil })
+	return a.checkLease(false)
 }
 func (a *attempt) stop(kind, text string) error {
 	return a.change("question", true, func(x *book.Tx) error { return x.Ask(x.Tasks[a.t.ID], kind, text, false) })
@@ -416,24 +450,11 @@ func (e *Engine) work(ctx context.Context, l book.Lease) error {
 		return err
 	}
 	t := s.Tasks[l.ID]
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	a := attempt{Engine: e, ctx: ctx, l: l, t: t, request: s.Requests[t.Request], base: e.LastVerified}
-	go func() {
-		timer := time.NewTicker(8 * time.Second)
-		defer timer.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-timer.C:
-				if a.fence() != nil {
-					cancel()
-					return
-				}
-			}
-		}
-	}()
+	if err = a.own(s); err != nil {
+		return err
+	}
+	defer a.keepAlive()()
 	if err = a.execute(s); err != nil {
 		if errors.Is(err, errPendingMerge) {
 			// Only Reconcile may resolve the durable intent. Keep the daemon alive
@@ -502,6 +523,9 @@ func (a *attempt) prepare(s book.State) error {
 			if d.Role != "teamlead" {
 				if !release.SHA.MatchString(d.SHA) {
 					return fault.New("DEPENDENCY_SHA", "An upstream step has no valid commit. Reconcile its proof")
+				}
+				if err = a.fence(); err != nil {
+					return err
 				}
 				if _, err = runtime.Git(tree, "merge", "--no-edit", "-m", "Integrate dependency "+d.ID, d.SHA); err != nil {
 					return err
@@ -767,6 +791,9 @@ func (a *attempt) callWithOpts(ctx context.Context, opts callOpts) (book.Run, ru
 				return r, result, f, err
 			}
 		} else if seat.Provider == "codex" {
+			if err = a.fence(); err != nil {
+				return r, result, f, err
+			}
 			if !a.TrustCodex || runtime.Trust(a.Home, job.Tree) != nil {
 				return r, result, f, fault.New("CODEX_TRUST", "Enable trustcodex for the isolated CLI home and verify config.toml permissions")
 			}
@@ -817,6 +844,9 @@ func (a *attempt) callWithOpts(ctx context.Context, opts callOpts) (book.Run, ru
 			x.Put(r)
 			v := x.Leases[a.l.ID]
 			v.Run = id
+			if a.lease.cancel != nil {
+				v.Until = a.lease.deadline.UnixMilli()
+			}
 			if !slices.Contains(v.Runs, id) {
 				v.Runs = append(v.Runs, id)
 			}
@@ -845,7 +875,7 @@ func (a *attempt) callWithOpts(ctx context.Context, opts callOpts) (book.Run, ru
 		if role == "simplify_apply" {
 			a.t.SimplifyApplyStarted, a.t.SimplifyApplyRunID = true, id
 		}
-		result, err = a.Adapter.Call(ctx, job)
+		result, err = a.invoke(ctx, job)
 		complete := slices.Contains([]string{"DONE", "APPROVE", "REQUEST_CHANGES", "DEADLOCK"}, result.Verdict)
 		ok := err == nil && result.ID == id && result.TokensIn >= 0 && result.TokensOut >= 0 && result.CPU >= 0 && result.MiB >= 0 && result.CostMicro >= 0 && result.CostMicro <= job.MaxCostMicro && release.SHA.MatchString(result.SHA)
 		if !complete || job.ReadOnly {
@@ -996,6 +1026,9 @@ func (a *attempt) plan(steps []runtime.Step) error {
 		return fault.New("TASK_PROFILE", "Task carries an unknown execution profile")
 	}
 	if err := (runtime.Job{Pool: a.pool("worker")}).ValidatePlan(steps); err != nil {
+		return err
+	}
+	if err := a.fence(); err != nil {
 		return err
 	}
 	return a.change("planned", true, func(x *book.Tx) error {
@@ -1219,6 +1252,12 @@ func (a *attempt) execute(s book.State) error {
 	if pendingSimplification(a.t) {
 		// A newly dispatched lease can encounter an interrupted attempt before
 		// prepare checks HEAD. Recover under that fence and yield to the next tick.
+		if spool := a.gatewaySpool(); spool != "" {
+			_, absent, missing := observeLease(spool, s, a.t, a.l)
+			if !absent || missing {
+				return nil // keep the grant fenced for Reconcile's full grace
+			}
+		}
 		return a.change("simplify_recovery", true, func(x *book.Tx) error {
 			if l := x.Leases[a.t.ID]; l.Run != "" || len(l.Runs) != 0 {
 				return book.ErrDenied // Never consume the previous writer's own lease.

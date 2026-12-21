@@ -9,8 +9,49 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
+	"sync"
+	"time"
 )
+
+const LeaseDuration = 30 * time.Second
+
+// A dispatch hands a fresh grant to work only after Change commits. Keep the
+// monotonic origin across that handoff (including a slow commit or a paused
+// launcher). A replayed Book row alone can never recreate this capability.
+// Aborted/unused grants expire without a Book write.
+type grant struct {
+	lease book.Lease
+	at    time.Time
+}
+
+var grants sync.Map // token -> *grant; consumed once, never a renewal cache
+
+func TakeGrant(l book.Lease) (time.Time, error) {
+	value, ok := grants.Load(l.Token)
+	if !ok {
+		return time.Time{}, book.ErrDenied
+	}
+	g := value.(*grant)
+	if l.ID != g.lease.ID || l.Project != g.lease.Project || l.Branch != g.lease.Branch || l.Until != g.lease.Until ||
+		l.Run != "" || len(l.Runs) != 0 || !grants.CompareAndDelete(l.Token, g) {
+		return time.Time{}, book.ErrDenied
+	}
+	now := time.Now()
+	deadline := g.at.Add(min(LeaseDuration, time.UnixMilli(l.Until).Sub(g.at)))
+	if now.UnixMilli() < g.at.UnixMilli() || now.UnixMilli() >= l.Until || !now.Before(deadline) {
+		return time.Time{}, book.ErrDenied
+	}
+	return deadline, nil
+}
+
+// FenceGrant discards an unclaimed handoff on controller takeover.
+func FenceGrant(l book.Lease) {
+	if g, ok := grants.Load(l.Token); ok && g.(*grant).lease.ID == l.ID {
+		grants.CompareAndDelete(l.Token, g)
+	}
+}
 
 type Limits struct {
 	Slots, FreeMiB, SlotMiB int
@@ -227,8 +268,11 @@ func tick(x *book.Tx, l Limits, actual, project string) (book.Lease, error) {
 	var lease book.Lease
 	after := x.State
 	if q.Chosen != "" {
+		if x.At > math.MaxInt64-LeaseDuration.Milliseconds() {
+			return book.Lease{}, book.ErrDenied
+		}
 		task = x.Tasks[q.Chosen]
-		lease = book.Lease{ID: task.ID, Token: rand.Text(), Branch: task.Branch, Project: task.Project, Until: x.At + 30000}
+		lease = book.Lease{ID: task.ID, Token: rand.Text(), Branch: task.Branch, Project: task.Project, Until: x.At + LeaseDuration.Milliseconds()}
 		// Include the pending grant without changing the patch's last fact.
 		after.Leases = make(map[string]book.Lease, len(x.Leases)+1)
 		maps.Copy(after.Leases, x.Leases)
@@ -248,19 +292,25 @@ func tick(x *book.Tx, l Limits, actual, project string) (book.Lease, error) {
 		task.Status = "running"
 		x.Put(task)
 		x.Put(lease)
+		g := &grant{lease: lease, at: time.Now()}
+		grants.Store(lease.Token, g)
+		time.AfterFunc(LeaseDuration, func() { grants.CompareAndDelete(lease.Token, g) })
 	}
 	return lease, nil
 }
+
+// Renew is the non-extending check/release for a synchronous grant. Only
+// the owning controller can extend a deadline, and only in memory.
 func Renew(x *book.Tx, l book.Lease, finish bool) error {
 	v := x.Leases[l.ID]
-	if v.Token == "" || v.Token != l.Token || v.Until <= x.At {
+	if v.Token == "" || v.Token != l.Token || l.ID == "" || v.ID != l.ID || v.Project != l.Project ||
+		v.Branch != l.Branch || v.Until != l.Until || v.Until <= x.At {
 		return book.ErrDenied
 	}
-	v.Until = x.At + 30000
 	if finish {
 		v.Token = ""
 		v.Until = 0
+		x.Put(v)
 	}
-	x.Put(v)
 	return nil
 }

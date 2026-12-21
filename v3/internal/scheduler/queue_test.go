@@ -4,8 +4,12 @@ import (
 	"crypto/sha256"
 	"df3/internal/book"
 	"fmt"
+	"math"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestRankAndFence(t *testing.T) {
@@ -53,6 +57,117 @@ func TestRankAndFence(t *testing.T) {
 	x.At = v.Until
 	if Renew(x, v, true) == nil {
 		t.Fatal("stale")
+	}
+}
+
+func TestGrantLocalHandoff(t *testing.T) {
+	limits := Limits{Slots: 2, FreeMiB: 4, SlotMiB: 1}
+	issue := func(at int64) book.Lease {
+		t.Helper()
+		x := &book.Tx{At: at}
+		x.Put(book.Project{ID: "p", Slots: 2})
+		x.Put(book.Task{ID: "a", Project: "p", Branch: "b", Status: "queued"})
+		l, err := Tick(x, limits, "")
+		if at == math.MaxInt64 {
+			if err != book.ErrDenied || len(x.Leases) != 0 || len(x.Queues) != 0 || x.Tasks["a"].Status != "queued" {
+				t.Fatal("overflow must not grant a lease", err)
+			}
+			return l
+		}
+		if err != nil || l.Token == "" || l.Until-at != 30_000 {
+			t.Fatal("invalid grant", err)
+		}
+		return l
+	}
+	issue(math.MaxInt64)
+	l := issue(time.Now().UnixMilli())
+	bad := l
+	bad.ID = "other"
+	if _, err := TakeGrant(bad); err != book.ErrDenied {
+		t.Fatal("cross-task handoff", err)
+	}
+	var claimed atomic.Int32
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			deadline, err := TakeGrant(l)
+			if err == nil {
+				if deadline == deadline.Round(0) || deadline.UnixMilli() > l.Until || time.Until(deadline) > LeaseDuration {
+					t.Error("handoff lost monotonic time or extended the grant")
+				}
+				claimed.Add(1)
+			} else if err != book.ErrDenied {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if claimed.Load() != 1 {
+		t.Fatalf("got %d owners", claimed.Load())
+	}
+	if _, err := TakeGrant(issue(1)); err != book.ErrDenied {
+		t.Fatal("expired durable grant became live", err)
+	}
+	l = issue(time.Now().UnixMilli())
+	FenceGrant(l)
+	if _, err := TakeGrant(l); err != book.ErrDenied {
+		t.Fatal("took over a previous controller's grant", err)
+	}
+}
+
+func TestRenewDoesNotWriteOrExtend(t *testing.T) {
+	b, err := book.Open(filepath.Join(t.TempDir(), "private", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	l := book.Lease{ID: "a", Project: "p", Branch: "b", Token: "held", Until: 30_001, Run: "r", Runs: []string{"r"}}
+	if err := b.Change(1, "grant", func(x *book.Tx) error { x.Put(l); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	for _, at := range []int64{8001, 16001, 24001} {
+		if err := b.Change(at, "heartbeat", func(x *book.Tx) error { return Renew(x, l, false) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, err := b.View(0)
+	if err != nil || s.Seq != 1 || s.Last != 1 || s.Leases[l.ID].Until != l.Until {
+		t.Fatal("renewal was durable", err)
+	}
+	s.Projects = map[string]book.Project{"p": {Slots: 2}}
+	s.Tasks = map[string]book.Task{"other": {ID: "other", Project: "p", Branch: "b", Status: "queued"}}
+	s.Last = l.Until + 1
+	if rows := Rank(s, Limits{Slots: 2, SlotMiB: 1, FreeMiB: 10}); len(rows) != 1 || rows[0].Blocked != "writer" {
+		t.Fatal("elapsed timestamp unlocked a branch", rows)
+	}
+	for _, finish := range []bool{false, true} {
+		for _, field := range []string{"branch", "project", "deadline", "owner"} {
+			bad := l
+			switch field {
+			case "branch":
+				bad.Branch = "other"
+			case "project":
+				bad.Project = "other"
+			case "deadline":
+				bad.Until++
+			case "owner":
+				bad.Token = ""
+			}
+			if err := b.Change(2, "stale", func(x *book.Tx) error { return Renew(x, bad, finish) }); err != book.ErrDenied {
+				t.Fatal("mismatched grant", field, err)
+			}
+		}
+		if err := b.Change(l.Until, "expired", func(x *book.Tx) error { return Renew(x, l, finish) }); err != book.ErrDenied {
+			t.Fatal("stale grant accepted", err)
+		}
+	}
+	if err := b.Change(l.Until-1, "finish", func(x *book.Tx) error { return Renew(x, l, true) }); err != nil {
+		t.Fatal(err)
+	}
+	s, err = b.View(0)
+	v := s.Leases[l.ID]
+	if err != nil || s.Seq != 2 || v.Token != "" || v.Until != 0 || v.Run != "r" || len(v.Runs) != 1 || v.Runs[0] != "r" {
+		t.Fatal("release lost binding or wrote extra events", err)
 	}
 }
 
