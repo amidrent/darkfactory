@@ -82,6 +82,219 @@
   padding-block: 24px;
 }
 
+/* The shell now carries the unpadded DAG itself, including in forced colors. */
+.brand svg.dag-mark {
+  -webkit-mask-image: none;
+  mask-image: none;
+  background: transparent;
+  fill: currentColor;
+}
+
+@media (max-width: 360px) {
+  .mast .brand {
+    font-size: 1rem;
+    gap: 4px;
+  }
+  .mast .toolbar button {
+    padding-inline: 6px;
+  }
+}
+
+/* Shared picker and segmented radio groups */
+.project-picker,
+.project-search,
+.scrubber {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.project-picker {
+  max-width: 100%;
+}
+.project-picker > button:first-child {
+  justify-content: space-between;
+  text-align: left;
+  flex: 1;
+  border: 1px solid var(--edge);
+}
+.page-head .project-picker > button:first-child {
+  max-width: min(22rem, 100%);
+}
+.project-picker span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-search {
+  position: relative;
+  margin-top: 6px;
+}
+.project-search > svg {
+  position: absolute;
+  left: 12px;
+  color: var(--muted);
+  pointer-events: none;
+}
+.project-search input {
+  padding-inline: 40px 48px;
+}
+.project-search button {
+  position: absolute;
+  right: 1px;
+}
+.project-search button:focus-visible {
+  outline-offset: -4px;
+}
+.project-list {
+  display: grid;
+  gap: 4px;
+  margin: 8px -6px -6px;
+  padding: 6px;
+  max-height: 48dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block: 6px;
+}
+.project-list button {
+  justify-content: start;
+  text-align: left;
+  padding: 12px;
+  background: transparent;
+}
+.project-list span {
+  flex: 1;
+}
+.project-list code {
+  max-width: 45%;
+  color: var(--muted);
+}
+.project-list [aria-selected="true"] {
+  background: var(--tint);
+  color: var(--accent);
+}
+.task-project,
+.task-profile {
+  display: grid;
+  gap: 8px;
+}
+.task-project,
+.choice-set legend {
+  font-size: var(--small);
+  font-weight: 500;
+}
+.choice-set legend {
+  margin-bottom: 8px;
+}
+.choices {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 4px;
+  border-radius: 16px;
+  padding: 4px;
+  background: var(--well);
+}
+.choices label {
+  position: relative;
+  place-items: center;
+  min-height: 44px;
+  padding: 4px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.choices input {
+  position: absolute;
+  inset: 0;
+  height: 100%;
+  opacity: 0;
+  cursor: inherit;
+}
+.choices label:has(:checked) {
+  color: var(--accent);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  font-weight: 600;
+  border-color: currentColor;
+}
+.choices label:has(:focus-visible) {
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
+  z-index: 1;
+}
+.choices label:has(:disabled) {
+  cursor: not-allowed;
+}
+@media (hover: hover) and (pointer: fine) {
+  .choices label:has(:enabled:hover) {
+    color: var(--ink);
+    background: var(--surface);
+  }
+}
+@media (max-width: 480px) {
+  .choices:has(label:nth-child(4)) {
+    grid-auto-flow: row;
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+/* Keep the native slider semantics and the full 44px hit area. */
+.timeline .actions:not(:empty) {
+  margin-top: 12px;
+}
+.scrubber {
+  margin-block: 12px;
+}
+.scrubber input[type="range"] {
+  appearance: none;
+  background: transparent;
+  border: none;
+  touch-action: pan-y pinch-zoom;
+}
+.scrubber input[type="range"]:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+.scrubber input::-webkit-slider-runnable-track {
+  height: 6px;
+  background: var(--edge);
+  border-radius: 6px;
+}
+.scrubber input::-moz-range-track {
+  height: 6px;
+  background: var(--edge);
+  border-radius: 6px;
+}
+.scrubber input::-webkit-slider-thumb {
+  appearance: none;
+  margin-top: -9px;
+  width: 24px;
+  height: 24px;
+  border: 3px solid var(--surface);
+  background: var(--accent);
+  border-radius: 50%;
+  box-shadow: var(--shadow);
+}
+.scrubber input::-moz-range-thumb {
+  box-sizing: border-box;
+  width: 24px;
+  height: 24px;
+  border: 3px solid var(--surface);
+  background: var(--accent);
+  border-radius: 50%;
+  box-shadow: var(--shadow);
+}
+@media (forced-colors: active) {
+  .scrubber input[type="range"],
+  .scrubber input::-webkit-slider-thumb {
+    appearance: auto;
+  }
+  .choices label:has(:focus-visible) {
+    outline-color: Highlight;
+  }
+}
+
 /* Inbox */
 .inbox .question {
   background: var(--focus-card);

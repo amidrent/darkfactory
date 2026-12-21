@@ -1,10 +1,23 @@
-import { useState } from "react";
+import { useId, useRef, useState } from "react";
 import { Info, Plus } from "lucide-react";
-import { list, profiles, type State } from "../model";
+import { label, list, type State } from "../model";
 import type { Submit } from "../owner";
-import { Sheet, useAction } from "./Shared";
+import { ProjectPicker, Segments, Sheet, useAction } from "./Shared";
 
-const available = profiles.filter((p) => p.id !== "research");
+const profiles = { quick: label("quick"), feature: label("feature"), hardened: label("hardened") };
+type Profile = keyof typeof profiles;
+const limit = 4096;
+
+function issue(value: string, missing: string) {
+  if (!value.trim()) return missing;
+  if (value.length > limit) return `Сократите текст до ${limit} символов.`;
+  if (value.includes("\0")) return "Удалите нулевой символ из текста.";
+  return "";
+}
+
+function selected(catalog: HTMLDataListElement) {
+  return Array.from(catalog.options).find((option) => option.selected)?.value;
+}
 
 export function NewTaskSheet({
   state,
@@ -16,65 +29,95 @@ export function NewTaskSheet({
   close: () => void;
 }) {
   const projects = list(state.Projects);
-  const initial = (id: string) =>
-    available.find((p) => p.id === state.Projects?.[id]?.DefaultProfile)?.id ?? "feature";
+  function initial(id: string): Profile {
+    const value = state.Projects?.[id]?.DefaultProfile;
+    return value && Object.hasOwn(profiles, value) ? (value as Profile) : "feature";
+  }
+  const projectList = useRef<HTMLDataListElement>(null);
+  const profileList = useRef<HTMLDataListElement>(null);
+  const id = useId();
   const [project, setProject] = useState(projects[0]?.ID ?? "");
-  const [profile, setProfile] = useState<string>(() => initial(project));
+  const [profile, setProfile] = useState(() => initial(project));
   const [text, setText] = useState("");
   const [outcome, setOutcome] = useState("");
   const { run, busy, error } = useAction();
+  const textIssue = issue(text, "Опишите задачу.");
+  const outcomeIssue = issue(outcome, "Укажите ожидаемый результат.");
+  const reason = !submit
+    ? "Нет связи. Заявку можно будет отправить после подключения."
+    : !projects.length
+      ? "Нет подключённых проектов."
+      : !project || state.Projects?.[project]?.ID !== project
+        ? "Проект больше недоступен. Выберите другой проект."
+        : textIssue || outcomeIssue;
   return (
     <Sheet title="Новая задача" close={close}>
       <form
         className="stack"
+        aria-busy={busy}
         onSubmit={(event) => {
           event.preventDefault();
-          if (!submit || !text.trim() || !outcome.trim()) return;
+          const form = event.currentTarget;
+          if (!submit || busy || reason || form.querySelector("dialog[open]")) return;
+          // Resolve both controls from the rendered option catalogs, not free-form search text.
+          const Project = selected(projectList.current!);
+          const Profile = selected(profileList.current!);
+          if (Project !== project || Profile !== profile) return;
           void run(async () => {
             await submit("request", {
-              Project: project,
+              Project,
               Text: text.trim(),
               Outcome: outcome.trim(),
-              Profile: profile,
+              Profile,
             });
-            close();
+            // The operator may have dismissed this sheet and opened another one.
+            if (form.isConnected) close();
           });
         }}
       >
-        <label>
-          Проект
-          <select
-            name="project"
-            required
-            value={project}
-            onChange={(e) => {
-              setProject(e.target.value);
-              setProfile(initial(e.target.value));
-            }}
-          >
+        <div className="task-project">
+          <datalist ref={projectList}>
             {projects.map((p) => (
-              <option value={p.ID} key={p.ID}>
+              <option key={p.ID} value={p.ID} selected={project === p.ID}>
                 {p.Name || p.ID}
               </option>
             ))}
-          </select>
-        </label>
-        <label>
-          Профиль
-          <select name="profile" value={profile} onChange={(e) => setProfile(e.target.value)}>
-            {available.map((p) => (
-              <option value={p.id} key={p.id}>
-                {p.label}
+          </datalist>
+          <ProjectPicker
+            required
+            disabled={busy}
+            state={state}
+            project={project}
+            select={(next) => {
+              setProject(next);
+              setProfile(initial(next));
+            }}
+          />
+        </div>
+        <div className="task-profile">
+          <datalist ref={profileList}>
+            {Object.entries(profiles).map(([key, name]) => (
+              <option key={key} value={key} selected={profile === key}>
+                {name}
               </option>
             ))}
-          </select>
-        </label>
-        {profile !== "quick" && (
-          <p className="info">
+          </datalist>
+          <Segments
+            name="profile"
+            legend="Профиль"
+            options={profiles}
+            value={profile}
+            change={setProfile}
+            disabled={busy}
+            description={`${id}-effect`}
+          />
+          <p id={`${id}-effect`} className="info" aria-live="polite">
             <Info aria-hidden />
-            Simplify: одна автоматическая попытка упрощения после ревью, если она доступна.
+            {profile === "quick"
+              ? "Для небольшой правки, без автоматического упрощения."
+              : "Simplify: одна автоматическая попытка упрощения после ревью, если она доступна."}
           </p>
-        )}
+        </div>
         <label>
           Описание задачи
           <textarea
@@ -83,7 +126,11 @@ export function NewTaskSheet({
             rows={3}
             placeholder="Что нужно сделать…"
             value={text}
-            maxLength={4096}
+            maxLength={limit}
+            autoComplete="off"
+            disabled={busy}
+            aria-invalid={!!text && !!textIssue}
+            aria-describedby={textIssue ? `${id}-reason` : undefined}
             onChange={(e) => setText(e.target.value)}
           />
         </label>
@@ -95,19 +142,29 @@ export function NewTaskSheet({
             rows={2}
             placeholder="Как проверить результат…"
             value={outcome}
-            maxLength={4096}
+            maxLength={limit}
+            autoComplete="off"
+            disabled={busy}
+            aria-invalid={!!outcome && !!outcomeIssue}
+            aria-describedby={!textIssue && outcomeIssue ? `${id}-reason` : undefined}
             onChange={(e) => setOutcome(e.target.value)}
           />
         </label>
         {error}
-        {!submit && (
-          <p className="amber" role="alert">
-            Нет связи. Заявку можно будет отправить после подключения.
+        {reason && (
+          <p
+            id={`${id}-reason`}
+            className={submit ? "muted" : "amber"}
+            role={submit ? "status" : "alert"}
+          >
+            {reason}
           </p>
         )}
         <button
+          type="submit"
           className="primary"
-          disabled={busy || !submit || !state.Projects?.[project] || !text.trim() || !outcome.trim()}
+          disabled={busy || !!reason}
+          aria-describedby={reason ? `${id}-reason` : undefined}
         >
           <Plus aria-hidden />
           {busy ? "Отправляем…" : "Создать задачу"}
