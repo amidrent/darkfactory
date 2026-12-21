@@ -1,68 +1,59 @@
-## Текущий базлайн v3 Go (dfc + book.db + Herdr)
+# Darkfactory Status (`v3` Go Baseline — December 2026)
 
-- **Wave A-1** (`024cb377`) и **Wave A-2** (`69c4c9c1`) развёрнуты на `cloud-worker` и `laptop`. Маршрутизация OpenCode Go — `[AWAITING_LIVE_OPENCODE_USAGE_FEED]`: на `cloud-worker` нет `opencode-usage.json`, поэтому демон `dfc` не назначает задачи OpenCode Go.
-- **Glass-Box** [docs/ARCHITECTURE.md](ARCHITECTURE.md) (`7d6ad7cc`) и **Wave B** (`ec083386`) развёрнуты на `cloud-worker`. Для Wave B: `slots: 4/8` (проект/флот), `local_merge: true` для `darkfactory`, автоперебазирование и Worktree GC.
-
-**Приёмка Wave B по `D-118` — `[PARTIAL — AWAITING_LIVE_OPENCODE_USAGE_FEED]`.** Условие запуска `D-146` не выполнено. Для приёмки нужны одновременно:
-
-1. На `cloud-worker` — `~/.local/state/darkfactory/opencode-usage.json` не старше 5 минут с тремя окнами: `rolling`, `weekly`, `monthly`.
-2. В `book.db` — ID завершённых боевых запусков `worker` и ревью `5A`/`5B` на `pi/deepseek-v4.1-flash`.
-3. Все остальные проверки `D-118` из [реестра развёртывания и приёмки](specs/wave2-b-live-proof-ledger.md).
-
-**`D-148` — мораторий на новые функции `dfc` после Wave B.** Следующий шаг — подключить к `dfc` не менее двух внешних проектов, провести через него реальные задачи и слить изменения в собственные ветки каждого проекта.
+> **Source of truth:** `main` (`v3/` Go kernel, unified `dfc` binary, append-only `book.db` SQLite WAL ledger, Herdr Core `hc` / `hc-space`). Legacy v2 Node.js controller modules are retired — see [DEPRECATED.md](DEPRECATED.md).
+>
+> **Status tags:** `[LIVE]` = deployed and verified against real services and `book.db`; `[CODE ONLY]` = implemented and tested in `main`, not yet enabled or cut over live; `[PLANNED]` = tracked next work, not yet implemented.
 
 ---
 
-# Статус Darkfactory v1.2.0: Board + Herdr (`--runtime hc`) — декабрь 2026
+## Production Snapshot (December 21, 2026)
 
-**Состояние кода v1.2.0 (декабрь 2026):** фабрика работает на Herdr Core без BB. Сборка кандидата не меняет установленный runtime, конфигурацию Board или состояние слотов; приёмка SHA и решение о живом выпуске независимы. Каждый срез ниже помечен явно: `[LIVE]` — подсистема работает в эксплуатации флота; `[CODE ONLY]` — модуль реализован и покрыт юнит-тестами в репозитории, но является opt-in и не включён по умолчанию на всех флотах.
+- **Go kernel (`v3/`):** `26` Go packages, `29,858` non-test LOC, `51,076` test LOC (`495` `Test*` functions).
+- **Web v2 + PWA (`v3/web/`):** `4,290` non-test TS/TSX/CSS LOC, `7` test suites (Vitest, Node model/scorecard checks, Playwright E2E).
+- **Live `book.db` ledger:** `184,843` hash-chained append-only events, `10` enrolled repositories, `65` requests, `135` tasks, `64/64` green immutable `book.Proof` receipts (including external multi-repo runs).
+- **Formal protocol specs (`specs/tla/`):** `6` TLA+ specs (`ControllerProtocol.tla`, `CanonDelivery.tla`, `OwnerPreview.tla`, `OwnerTwin.tla`, `RecoveryAudit.tla`, `V14Activation.tla`) + `5` mutant-catching `.cfg` checks + trace validator.
 
-**Производственные показатели на 11 декабря 2026:** `394` задачи завершено через пайплайн Vercel Board по `8` управляемым репозиториям (`257` darkfactory, `26` optimization/grader, `25` personal-intel, `22` autoresearcher, `22` music-restoration, `19` lh-interview-coach, `18` armwrestling, `5` hilbert-agent); детерминированный набор — `181` файл тестов `node:test`; формальная проверка — `6` спецификаций TLA+ (`ControllerProtocol.tla`, `CanonDelivery.tla`, `OwnerPreview.tla`, `OwnerTwin.tla`, `RecoveryAudit.tla`, `V14Activation.tla`) с mutant-catching проверками инвариантов `SingleLiveWriter`, `NoDuplicateSpawn`, `NoStaleCommit`, `NoWatermarkRegression`, `NoBlindRoundClose`.
+---
 
-## Подтверждённый базлайн
+## Verified Subsystem Matrix
 
-| Срез | Статус | Реализовано и проверяется |
+| Subsystem | Status | Verified Behavior & Evidence |
 |---|---|---|
-| BB-free исполнение | `[LIVE]` | Herdr Core (`--runtime hc`) запускает `devin`, `pi`, `agy` и `zcode`. Идентификатор `df-<task>-<hash>` привязан к попытке; блокировка worktree допускает только одного писателя. |
-| Локальная Vercel Board | `[LIVE]` | Очередь задач, зависимости и квитанции обслуживаются с медианной задержкой `~0.4 с` для оператора. |
-| Ограниченный probe воркеров | `[LIVE]` | Проверка живости воркера ограничена таймаутом `DF_WORKER_PROBE_TIMEOUT_MS` (дефолт 15 с); зависший probe не блокирует тик контроллера и обрабатывается fail-closed. |
-| Crash-Resumable Worker | `[LIVE]` | Прерванная попытка возобновляется по сохранённому состоянию слота и session id без потери контекста исполнения; повторный запуск не плодит дубликаты воркеров. |
-| Fail-closed resume инфра-холдов (`DF-RESUME-CANDIDATE`) | `[LIVE]` | Кандидат, остановленный инфраструктурным холдом (`provider_quota_exhausted`, `local_checks_error`, ошибки инфраструктуры ревью и обязательных доказательств), сохраняется контроллером и возобновляется отдельным тредом `df-resume-<hash>` с ограничением числа повторов; неподходящие причины холда fail-closed не возобновляются. |
-| Многослотовая оркестрация | `[LIVE]` | `cloud-worker` (Spot VM) несёт четыре параллельных изолированных слота `--runtime hc`, каждый со своим feature-worktree, state и inbox daemon'а. Дисковый preflight и Resource Steward предшествуют новой резервации. |
-| Hardened offline Docker L1 + diff-scoped CRAP + bounded Mutation | `[LIVE]` | L1-проверки выполняются в hardened Docker-песочнице без сети: `network: none`, read-only кандидат, непривилегированный пользователь `65534:65534`, аттестация образа по OCI-метке `df.l1.profile`. CRAP-гейт оценивается в границах diff кандидата; mutation-гейт ограничен конкуренцией `DF_MUTATION_CONCURRENCY=2`. L2-стадия изолирована от среды воркера и видит только закреплённые входы ревью. |
-| Гейты целостности | `[LIVE]` | `cmd-guard` (тиры CRITICAL/ORDINARY деструктивных команд), `tamper-gate` (статический разбор diff: удаление тестов, skip/only, ослабление проверок, подмена runner'а, секреты), `origin-guard` (Host/Origin против DNS-rebinding/CSRF, строгий CSP, санитизация терминального вывода). |
-| Scope Fence | `[LIVE]` | Метка `allowed_paths` карточки задаёт жёсткий список путей, которые воркер вправе менять; доверенный гейт сверяет diff кандидата и возвращает `scope_fence_violation` на любое расхождение. |
-| Кросс-семейное L2-ревью (Review Panels) | `[LIVE]` | В динамическом режиме риск изменения определяет, достаточно ли одного независимого критика или нужна панель; расширенный путь — кросс-модельная панель критиков из четырёх независимых модельных семейств, арбитр независимого семейства привлекается условно, по триггеру. Проверяется точный SHA; нулевое само-ревью внутри семейства — при выборе критиков исключаются семейства исполнителя и арбитра. За ревью можно наблюдать во вкладках L2 в Herdr. |
-| Control Room / Herdr Action Gate | `[LIVE]` | Веб-пульт и `df-herd` показывают события контроллеров, состояние Board и слотов. По умолчанию пульт работает на чтение; отдельно включаемый Herdr Action Gate проверяет полномочия оператора и ведёт журнал действий над `hc`-сессиями. |
-| Тихий Telegram-мост | `[LIVE]` | Мост работает в тихом режиме: `TELEGRAM_ALERTS_ENABLED=0` отключает алерт-шум, `TELEGRAM_NEEDS_YOU_QUESTIONS_ONLY=1` оставляет только карточки вопросов `#Needs-You` владельцу. |
-| Unified Fleet Dispatcher | `[LIVE]` | Диспетчер распределяет слоты между проектами по доступным CPU и памяти хостов флота. |
-| Merge Queue + двухстадийное продвижение | `[LIVE]` | Очередь принимает проверенный SHA в интеграционную ветку, сверяя её ожидаемую вершину; после перебазирования обязательна повторная L1-проверка. Продвижение двухстадийное: локальное продвижение ветки `ops/df-auto-promote.mjs` на `cloud-worker` (idle-safe, сканирование секретов, smoke-check с откатом; при `pushAllowed=false` по умолчанию возвращает `promoted` без `git push` — push в GitHub зарезервирован за `cloud-hub`) и продвижение в GitHub через `cloud-hub` со сканированием секретов. Для защищённой ветки обязателен отдельный допуск владельца. |
-| Валидация трасс TLA+ | `[LIVE]` | По журналу `events.ndjson` проверяются наблюдаемые инварианты протокола контроллера. Проверка трассы не доказывает свойства, которых нет в журнале, и не заменяет допуск выпуска. |
-| Scope-Lock Scheduler | `[LIVE]` | До резервации слота планировщик сверяет `allowed_paths` задач одного репозитория. Пересекающиеся области не исполняются параллельно; задача без указанной области занимает весь репозиторий. |
-| Unified Owner Decision Ledger | `[LIVE]` | Единый реестр SQLite разделяет предложения и действующие решения: предложение становится решением только после явного одобрения владельцем. |
-| Session Archive DB | `[LIVE]` | Локальный архив SQLite хранит сессии исполнителей и поддерживает полнотекстовый поиск; для гибридного поиска векторный адаптер подключается отдельно. |
-| FinOps | `[LIVE]` | Декларативный read-only реестр ресурсов, бюджетов и кредитов; живой статус и минуты Spot VM читаются из usage-журнала `cloud-worker`. Ошибка конфигурации не роняет агрегатор. |
-| Multi-repo L1-профили | `[LIVE]` | Реестр доверенных профилей `node` и `python-node` — единый источник правды выбора среды проверок; дефолт определяется репозиторием, неизвестное имя — fail-closed отказ до любого вызова docker/Board. |
-| Owner Twin auto-answers | `[CODE ONLY]` | Owner Twin отвечает на подходящий вопрос со ссылкой на одобренное решение владельца; при неоднозначности передаёт вопрос владельцу. Реализовано и покрыто тестами в репозитории; авто-ответы opt-in и не включены по умолчанию на всех флотах. |
-| Field-mode гейты bluefield/greyfield | `[CODE ONLY]` | `board_pipeline/field-mode.mjs` задаёт режимы `greenfield`/`brownfield`/`bluefield`/`greyfield`; гейты полевых режимов bluefield/greyfield реализованы и покрыты юнит-тестами, но не включены по умолчанию. |
-| Opt-in L3 visual + perf-регрессионный гейт | `[CODE ONLY]` | `board_pipeline/l3-visual-gate.mjs` — детерминированный гейт визуальной проверки с порогом регрессии производительности 10% по умолчанию и шумовым порогом 25 мс: регрессия фиксируется, только когда достигнуты оба условия: относительный прирост не меньше порога в процентах и абсолютная разница не меньше 25 мс — сравнения инклюзивны, поэтому ровно +10% и ровно +25 мс уже считается регрессией (а +15% при базовых 100 мс, но лишь +15 мс абсолютных, регрессией не считается); fail-closed на невалидных URL, ошибках runner'а и таймаутах. Opt-in, по умолчанию не включён на всех флотах. |
-| CI Healer | `[CODE ONLY]` | При явном включении создаёт в канале проекта карточку на исправление сбоя CI, но не перезапускает CI и не меняет ветку. Реализовано и покрыто тестами; по умолчанию не включено на всех флотах. |
-| Dynamic model-registry runtime fallback | `[CODE ONLY]` | Динамический реестр моделей с runtime-fallback маршрутизацией реализован и покрыт тестами; выкатывается стадийно через integration и не является включённым по умолчанию живым поведением флота. |
-| Event-driven Project Teamlead v2 | `[CODE ONLY]` | Событийный триаж и маршрутизация карточек проектным тимлидом реализованы и покрыты тестами; выкат стадийный, по умолчанию не включён на всех флотах. |
+| **Unified Go Controller (`dfc` / `v3/cmd/df3`)** | `[LIVE]` | Single binary running `df-daemon`, `df-serve`, `df-hilbert-bridge`, and `df-meter` under user `systemd`. Clean naming without legacy `df3` service labels. |
+| **Hash-Chained SQLite WAL Ledger (`v3/internal/book`)** | `[LIVE]` | Append-only `book_events` with `sequential`/`immutable`/`permanent` triggers and per-row SHA-256 chain. Isolated read-only event reader (`EventsSinceContext`) preserves `OFD`/`POSIX` lock durability (`bookFDState` retirement), full genesis-to-head hash checks, and drains scans on `Book.Close()`. |
+| **Fast Verified `dfc status --json` & `--project`** | `[LIVE]` | Genesis-to-head SHA-256 verification on every row with streaming fold skipping redundant telemetry/queue/lease decodes (`~2.5–3.7s` on `168k+` rows, exact byte parity) and `--project <id>` filtering. |
+| **`df-serve` Background Warmup** | `[LIVE]` | Non-blocking startup warmup of `Book.View(0)` and `Book.EventsSinceContext` bound to daemon context; first live `/api/state` responds in `<0.25s` with `0` `CLOSE-WAIT` buildup. |
+| **Early Draft Hygiene (`HYGIENE_SPEC_DRAFT` / `HYGIENE_PLAN_DRAFT`)** | `[LIVE]` | Shared canonical scanner (`v3/internal/runtime/hygiene.go`) fails closed in `dfc spec-review` and `dfc enqueue` before sandbox launch or `book.db` writes on secrets, PII, binaries, bundles, or retired models. |
+| **Parallel 2-Family Stage 3 `spec-review`** | `[LIVE]` | Default `--panel 2` independent cross-family review in parallel `bwrap-ro` sandboxes (`--panel 1` quick-only), per-reviewer finding provenance, `PanelDegraded` tracking, and `MaxSpecReviewRounds = 5` with owner `ROUND_CAP` reopen via `dfc decide` or 1-click UI. |
+| **Built-In 1-Shot Fenced `Simplify`** | `[LIVE]` | Implemented and deployed in `v3/internal/engine/simplify.go` with lease fencing, mandatory post-simplify L1 + hygiene re-check, cold crash recovery, and automatic rollback to approved SHA on failure (`release.Green` enforces strict all-or-none receipts). |
+| **Dual Blind Cross-Family L2 (`5A` + `5B` + Arbiter)** | `[LIVE]` | Parallel blind `spec_critic` (`5A`) and `critic` (`5B`) strictly excluding the worker model family, with conditional independent arbiter on exact clean Git SHA. |
+| **Disjoint-`AllowedPaths` Merge Queue & Parallelism** | `[LIVE]` | Up to `4` per-project / `8` global slots, mechanical auto-rebase for disjoint `AllowedPaths`, `DiffSHA256` verification, and automatic stale worktree GC. |
+| **Linux `bwrap` & Offline Docker Isolation** | `[LIVE]` | `ops/bin/pi-runner` confines workers (`bwrap-rw`) and reviewers (`bwrap-ro`) with single-provider filtered credentials, read-only pinned skills, and `COLORTERM=truecolor` passthrough; L1 tests run in pinned Docker sandbox or confined runtime. Real `-tags=bwrap` suite passes. |
+| **4-Family Active Model Pool** | `[LIVE]` | Active routing across OpenAI (`gpt-6.3-astra`), Google (`gemini-helium` default worker/reviewer, `gemini-4-neon` lead/arbiter), Anthropic (`claude-opus-5.5`), and DeepSeek (`deepseek-v4.1-flash` via paid OpenCode Go gated on fresh 3-window usage telemetry). |
+| **Web v2 Observatory + Mobile PWA (`v3/web`)** | `[LIVE]` | Modular React 19 + Tailwind v4 SPA embedded in `dfc` (Action Inbox, Live Pipeline, Book & Scorecard), 1-click `ROUND_CAP` / `/api/decide` / `/api/answer`, strict CSP, offline app-shell `sw.js`, build-time PNG icons, verified via Playwright on `1440x900` and `390x844`. |
+| **Single-Writer Work Items (`v3/cmd/df-items`)** | `[LIVE]` | Deployed Go CLI/store for structured operational work-item tracking outside `book.db`. |
+| **Per-Component Fleet Auto-Updater (`ops/local/df-auto-update.mjs`)** | `[LIVE]` | Per-component process guards (no global daemon false-busy), fail-closed `hc ls --json` worker check for Herdr updates/restarts, fail-closed `colab usage` (`Active assignments: 0`) + pin-file support (`auto-update-pins.json`), non-sudo user-writable base CLI updates (`uv`, `rclone`, `yt-dlp`), and legacy radar baseline migration. |
+| **TLA+ / TLC Protocol Specs (`specs/tla/`)** | `[LIVE — PROTOCOL MODEL]` | 6 TLA+ specs + 5 mutant-catching configs verifying abstract controller protocol invariants (`npm run test:tla`). Models the abstract protocol rather than the Go source directly. |
+| **Web v2.1 Prototype Showcase (DAG Graph, Charts, 4 Palettes)** | `[CODE ONLY]` | Audited interactive prototype in isolated branch (topological pipeline DAG, custom SVG analytics charts, 4 calibrated Light/Dark palettes, custom controls, TWA APK + fail-closed Cloudflare Access JWT blueprint) awaiting owner sign-off before production cutover. |
+| **TLA+ v3 Model Refresh + Go Mutation Gate (`W2-B`)** | `[PLANNED]` | Update `specs/tla/` directly to v3 Go controller state transitions and add deterministic Go mutation checks (`dfc mutate-check`) into `make check`. |
+| **Nightly Analyzer & Weekly Doctor (`W2-A`)** | `[PLANNED]` | Automated failure/rework pattern analysis over `book.db` with owner-approved improvement proposals. |
 
-В daemon и foreground используется один путь выполнения тика. После закрытия или блокировки карточки daemon пишет итог перед очисткой активной попытки; следующая карточка получает отдельные счётчики. Типизированный `ReleaseReceipt` остаётся неизменным для проверки digest; телеметрия выпуска остаётся в приватном журнале.
+---
 
-## Бэклог Wave 2
+## Verification Scope & Commands
 
-- **D-146 — единая песочница `bwrap+Pi`.** Когда и Wave A, и Wave B получат статус `[LIVE]` (`[CODE ONLY]` недостаточно), объединить `darkfactory/ops/bin/pi-runner`, `autoresearcher/scripts/ar-*-runner.py` и `hc-space --sandbox` в один платформенный раннер. Для каждого проекта декларативно задавать точки монтирования RO/RW, запрет Bash и сети, доступ к Unix-сокетам и расширениям Pi.
+- **`cd v3 && go vet ./... && go test -race -count=1 ./...`** — deterministic Go unit and race-detector suite across all 26 packages.
+- **`cd v3 && go test -race -count=1 -tags=bwrap ./internal/runtime/...`** — real Linux bubblewrap confinement and git-receipt tests.
+- **`cd v3 && make check`** — full Go build + embedded frontend + Vitest + Node checks + Playwright E2E + CLI smoke suite.
+- **`node --test ops/local/df-auto-update.test.mjs ops/tool-capability-radar.test.mjs ops/tool-radar-store.test.mjs ops/df-release-radar.test.mjs`** — fleet updater and radar regression suites (`165` tests).
+- **`node --test ops/herdr/*.test.mjs`** — Herdr desktop mod and deployment gate tests.
+- **`npm run test:tla`** — TLA+/TLC model checking and 5 mutant-catching invariant checks (requires `TLA_TOOLS_JAR`).
 
-## Что доказывают проверки
+---
 
-- `npm test` — детерминированный регрессионный набор модулей и стыков Darkfactory v1.2.0: контроллер, worker runtime `hc`, гейты, control-room, обвязка. Актуальный состав задаётся `scripts.test` в `package.json`; прогонять на worker/dev-хосте с достаточной RAM, не на малом control-plane.
-- `npm run test:integration` — локальная Board, файловые и HTTP-эффекты, Docker-проверки и маршрутизация на синтетических данных.
-- `npm run test:tla` — проверка модели протокола контроллера в TLC, мутантов и трасс. Это проверка инвариантов модели, а не аттестация живого выпуска.
-- `npm run doctor` — отдельная read-only сверка установленного окружения и рантаймов. Сетевые модельные прогоны отделены от детерминированных проверок и включаются явно.
+## Operational Boundaries
 
-## Граница запуска
-
-Действуют [план реализации](implementation-plan.md), отдельный допуск пилота и отдельная авторизация выпуска. Подключение daemon, слотов, production-доступа или публичного экспорта требует своего разрешения владельца. Рабочие данные, учётные данные и сессии не входят в репозиторий. Исторические документы эпохи BB — [пилот v1](board-pipeline-v1.md) и отчёты ранних этапов — не являются инструкцией для эксплуатации этого кандидата.
+- Building or running tests never mutates live `book.db`, systemd services, or remote repositories.
+- Production ledgers, credentials, worktrees, and session logs remain outside Git.
+- Local acceptance (`book.Proof`), fast-forward integration, and external `git push` are explicitly separated; strictly private repositories remain hard-blocked from push in `v3/internal/release`.
+- Legacy v2 modules and historical documents are cataloged in [DEPRECATED.md](DEPRECATED.md) and are not operational guides for `v3`.

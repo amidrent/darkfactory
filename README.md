@@ -1,115 +1,140 @@
 # Darkfactory
 
-**Darkfactory** — автономная фабрика разработки на **Board + Herdr (`--runtime hc`)**, без зависимости от BB. Board хранит очередь задач, зависимости и квитанции; `hc` (Herdr Core) исполняет изолированных воркеров (`devin`, `pi`, `agy`, `zcode`) в отдельных git-worktree; точный Git SHA и детерминированные гейты — L1-проверки в hardened Docker, Tamper Gate, Scope Fence и слепое кросс-семейное L2-ревью с условным арбитром независимого семейства — подтверждают результат до приёмки. Подтверждённый статус и граница проверенного — в [docs/STATUS.md](docs/STATUS.md).
+**Darkfactory** is an autonomous software engineering factory built around a single-binary Go controller (**`dfc`**), a cryptographically hash-chained SQLite WAL fact ledger (**`book.db`**), and isolated interactive agent workers managed via **Herdr Core (`hc` / `hc-space`)** inside dedicated `git worktree` sandboxes.
 
-## Производственные показатели (11 декабря 2026, `v1.2.0`)
+Every non-trivial change moves through a deterministic **6-stage SDLC** backed by exact Git SHA attestation, hard `AllowedPaths` scope fencing, offline L1 sandboxes (`bwrap` / Docker), parallel 2-family blind specification review, dual blind cross-family L2 code review, a fenced 1-shot `Simplify` pass, and an immutable `book.Proof` receipt before integration.
 
-- **394 задачи завершено** через пайплайн Vercel Board по `8` управляемым репозиториям: `257` darkfactory, `26` optimization/grader, `25` personal-intel, `22` autoresearcher, `22` music-restoration, `19` lh-interview-coach, `18` armwrestling, `5` hilbert-agent.
-- **181 файл автоматических тестов** (`node:test`) в детерминированном регрессионном наборе.
-- **6 формальных спецификаций TLA+** — `ControllerProtocol.tla`, `CanonDelivery.tla`, `OwnerPreview.tla`, `OwnerTwin.tla`, `RecoveryAudit.tla`, `V14Activation.tla` — с mutant-catching проверками модели, подтверждающими инварианты `SingleLiveWriter`, `NoDuplicateSpawn`, `NoStaleCommit`, `NoWatermarkRegression`, `NoBlindRoundClose` (прогон отдельно через `npm run test:tla`, не на каждом SHA).
-- Локальная Vercel Board обслуживает оператора с медианной задержкой `~0.4 с`.
+See [docs/STATUS.md](docs/STATUS.md) for current subsystem maturity and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the package-level blueprint.
 
-## Архитектура и конвейер приёмки
+---
 
-![Darkfactory — путь карточки и приёмка точного Git SHA](docs/architecture-pipeline.png)
-
-![Darkfactory — протокол контроллера: WAL и формальная модель TLA+](docs/architecture-protocol-tla.png)
-
-<details>
-<summary>Текстовая схема пайплайна (Mermaid)</summary>
+## Architecture (`v3` Go Kernel)
 
 ```mermaid
 flowchart TD
-    Spec["Spec + Digest Pin (--spec-digest, --policy-digest, allowed_paths)"] --> Board["Board Queue (зависимости, lease + epoch)"]
-    Board --> Worker["Изолированный git-worktree (Herdr Core --runtime hc, cooldown + resume через WAL)"]
-    Worker -->|"Точный чистый Git SHA"| Gates["Хост-гейты + L1 Hardened Docker (Scope Fence, Tamper Gate, rootless L1)"]
-    Gates -->|"has_ui"| L3["L3 visual-квитанция (has_ui)"]
-    Gates -->|"без UI"| Policy{"resolveFieldPolicy (политика из base_sha)"}
-    L3 --> Policy
-    Policy -->|"greenfield fast-track (потолок CHECKED)"| Seal["1) seal (сверка контракта и SHA)"]
-    Policy -->|"brownfield + docs/typo/deps (≤10 файлов, ≤400 строк, только раунд 1)"| Seal
-    Policy -->|"brownfield"| L2["Слепое кросс-семейное L2-ревью (динамическая панель по риску) + условный арбитр независимого семейства"]
-    L2 -->|"PASS"| Seal
-    Seal --> MQ["2) Merge Queue (если finish=verified и есть очередь интеграции: CAS + rebase + повторный L1)"]
-    MQ --> Done["3) board.complete (квитанция verified; выпуск deployed — отдельно по допуску владельца)"]
-    Gates -->|"scope / L1 / tamper fail"| Rework["Rework: feedback в ту же сессию (WAL)"]
-    L3 -->|"L3 fail"| Rework
-    L2 -->|"P0/P1 замечания"| Rework
-    MQ -->|"smoke / конфликт"| Rework
-    Rework -->|"в пределах лимита"| Worker
-    Rework -->|"L2 ≥ 4 раундов / 3× L1-сигнатура / harm=10"| Hold["hold → владельцу"]
+    Intake["Stage 1-2: Grill, Spec, and Atomic plan.json (AllowedPaths + Draft Hygiene)"] --> SpecRev["Stage 3: Parallel 2-Family Blind spec-review (bwrap-ro, cap 5 rounds)"]
+    SpecRev -->|"PASS + ManifestSHA256"| Enqueue["dfc enqueue -> book.db (SQLite WAL, SHA-256 chain)"]
+    SpecRev -->|"User decision needed"| Owner["Owner Desk (df-serve Web v2 + PWA / dfc decide)"]
+    Owner --> SpecRev
+    Enqueue --> Sched["Portfolio Scheduler + Disjoint-Scope Slot Allocator"]
+    Sched --> Worker["Stage 4: Isolated git worktree Worker (Herdr hc-space + bwrap-rw)"]
+    Worker -->|"Clean Git SHA"| L1["Trusted L1 Verification (Docker / bwrap) + Scope Fence + Tamper/Hygiene Gates"]
+    L1 -->|"Pass"| L2["Stage 5: Parallel Blind Cross-Family Review (5A spec_critic + 5B critic + Arbiter)"]
+    L1 -->|"Fail"| Rework["Bounded Rework Loop"]
+    L2 -->|"REQUEST_CHANGES"| Rework
+    Rework --> Worker
+    L2 -->|"APPROVE"| Simplify["Built-In 1-Shot Fenced Simplify (Re-verify L1 + Hygiene, Auto-Rollback on Fail)"]
+    Simplify --> Proof["Immutable book.Proof Receipt + Disjoint-AllowedPaths Merge Queue (Auto-Rebase)"]
+    Proof --> Live["Stage 6: Owner Acceptance + Live Post-Deploy Verification"]
+    Book[("book.db — Append-Only SHA-256 Event Ledger")] <--> Enqueue
+    Book <--> Sched
+    Book <--> Proof
+    Book --> Serve["df-serve (HTTP/SSE API + Embedded React 19 PWA)"]
 ```
 
-</details>
+### Core Components
 
-Три облачных узла (деплой, вне кода):
+- **Unified Go Controller (`v3/cmd/df3` -> `dfc`):** Single statically compiled binary serving the portfolio daemon (`dfc run --portfolio`), Stage 3 review runner (`dfc spec-review`), DAG enqueuer (`dfc enqueue`), authenticated web/SSE observatory (`dfc serve`), local webhook bridge (`dfc bridge`), host resource meter (`dfc meter`), fast verified status (`dfc status --project <id> --json`), hygiene scanner (`dfc hygiene-check`), and worktree-side submission/verdict commands.
+- **Append-Only Hash-Chained Ledger (`v3/internal/book` -> `book.db`):** SQLite WAL database protected by `sequential`, `immutable`, and `permanent` triggers plus per-row SHA-256 chaining (`seq`, `ts`, `entity_type`, `entity_id`, `event_kind`, `payload_json`, `sha256_prev`, `sha256`). Every read projection replays through a single deterministic Go reducer; live event polling runs on an isolated read-only SQLite connection (`OFD`/`POSIX` lock-safe via `bookFDState` retirement) with full genesis-to-head hash verification and background startup warmup.
+- **Herdr Interactive Execution & Linux Sandboxing (`v3/internal/runtime`, `ops/bin/pi-runner`):** Workers run in visible, inspectable **Herdr Core** terminal spaces inside isolated per-task `git worktree` checkouts confined with Linux `bwrap` (`bwrap-rw` for workers with single-provider filtered credentials and read-only pinned skills; `bwrap-ro` for blind reviewers).
+- **Web v2 Observatory + Mobile PWA (`v3/web`):** Embedded React 19 + Vite + TypeScript + Tailwind v4 SPA (`//go:embed`) with three operator screens (Action Inbox with 1-click `ROUND_CAP` / `/api/decide` / `/api/answer`, Live Pipeline, Book & Scorecard), strict CSP (`default-src 'none'`, zero `unsafe-inline`), self-hosted `@fontsource/onest` typography, and an app-shell-only Service Worker (`sw.js`, zero caching of `/api/*`).
+- **Single-Writer Work-Item Tracker (`v3/cmd/df-items`):** Dedicated Go CLI/store for lightweight operational tracking alongside `book.db`.
 
-| Узел | Роль |
+---
+
+## 6-Stage SDLC & Engineering Guarantees
+
+| Stage / Gate | What Is Enforced |
 |---|---|
-| `cloud-brain` | Board (очередь, метки, квитанции) и Control Room — read-only агрегатор событий, телеметрии и FinOps |
-| `cloud-hub` | CTO/Lead-контур и телеметрия: intake, спеки, вопросы владельцу, проектная память |
-| `cloud-worker` | Spot VM с параллельными изолированными слотами `--runtime hc` и Docker-песочницами проверок |
+| **Draft Hygiene Gate (`HYGIENE_SPEC_DRAFT` / `HYGIENE_PLAN_DRAFT`)** | Fail-closed pre-flight scan of spec, plan, and ticket drafts in both `dfc spec-review` and `dfc enqueue` before any sandbox launches or ledger write occurs (blocks secrets, PII, binaries, bundles, and retired model references). |
+| **Parallel 2-Family Stage 3 `spec-review`** | Launches two independent non-author model families in parallel `bwrap-ro` sandboxes by default (`--panel 2`; `--panel 1` restricted to `quick` profile), pins immutable `ManifestSHA256`, preserves per-reviewer provenance, and enforces `MaxSpecReviewRounds = 5` with explicit owner `ROUND_CAP` reopen via `dfc decide`. |
+| **Scope Fence & Tamper / Hygiene Gates** | Verifies every committed file against the ticket's `allowed_paths` allowlist, rejects dirty trees, base-branch drift, binary artifacts, secrets/PII, and retired model strings on the exact submitted Git SHA. |
+| **Isolated L1 Verification (`bwrap` / Docker)** | Executes the project's trusted `l1_cmd` in a pinned offline Docker sandbox or confined runtime with structured pass/fail check receipts bound to the candidate SHA. |
+| **Dual Blind Cross-Family L2 Review (`5A` + `5B`)** | Parallel independent `5A` (`spec_critic`: spec/plan/DoD compliance) and `5B` (`critic`: code, security, tests, standards) reviewers strictly excluding the worker's model family (`5A.Family != worker.Family`, `5B.Family != worker.Family`), with a conditional independent arbiter. |
+| **Built-In 1-Shot Fenced `Simplify`** | Post-approval simplification pass (`v3/internal/engine/simplify.go`) gated by lease fencing; re-runs L1 and hygiene checks on the simplified SHA and automatically rolls back to the approved SHA on any regression or crash during recovery. |
+| **Disjoint-`AllowedPaths` Merge Queue & `book.Proof`** | Enables parallel multi-branch execution on non-overlapping paths with mechanical auto-rebase, `DiffSHA256` verification, and immutable `book.Proof` attestation separating local acceptance from authorized external publication. |
 
-Конвейер одной задачи: готовая карточка Board с закреплёнными digest'ами и `allowed_paths` → изолированный слот и feature-worktree → воркер сдаёт точный чистый SHA → хост-гейты (Scope Fence, Tamper Gate) и L1 на чистом снимке в hardened Docker → при `has_ui` визуальная L3-квитанция → развилка приёмки по `resolveFieldPolicy` и политике из `base_sha` (`greenfield` fast-track с потолком `CHECKED`, `brownfield` auto-approve `docs/typo/deps` при ≤10 файлах / ≤400 строках в 1-м раунде, либо полный `brownfield` через независимое слепое кросс-семейное L2-ревью того же SHA с условным арбитром независимого семейства) → `seal` → Merge Queue (если `finish=verified` и есть очередь интеграции) → `board.complete`. При замечаниях срабатывает ограниченная петля доработки в ту же сессию через WAL (при исчерпании лимитов — 4 раунда L2, 3× одинаковая L1-сигнатура или `harm=10` — карточка уходит в `hold` владельцу); для `finish=deployed` и защищённых веток — отдельно допущенный выпуск.
+---
 
-## Ключевые инженерные гарантии (`v1.2.0`)
+## Verified Repository Metrics & Honest Boundaries
 
-Каждый срез помечен явно: `[LIVE]` — работает в эксплуатации флота; `[CODE ONLY / IN ROLLOUT]` — реализовано и покрыто тестами в репозитории, но стадийно выкатывается через integration и не включено по умолчанию на всех флотах.
+All numbers below are measured directly against `main` (`v3` Go codebase, December 2026):
 
-| Контур | Статус | Что проверяется и гарантируется |
-|---|---|---|
-| **Hardened Docker L1** | `[LIVE]` | Проверки в изолированном `rootless` Docker-контейнере: `--network=none`, `--read-only` кандидат, `--cap-drop=ALL`, непривилегированный `USER 65534:65534`, `--security-opt=no-new-privileges`, OCI-аттестация `df.l1.profile`; fail-closed профили `node`, `python-node`, `tla-node` |
-| **CRAP complexity + mutation-гейты** | `[LIVE]` | CRAP-гейт оценивает сложность в границах diff кандидата; mutation-гейт прогоняет мутантов с ограниченной конкуренцией (`DF_MUTATION_CONCURRENCY=2`) — ослабленная проверка не проходит приёмку |
-| **Scope Fence & Tamper Gate** | `[LIVE]` | Сверка diff по `allowed_paths` (`strict` в `brownfield` с `scope_fence_violation`, `warn` в `greenfield`) и статический разбор против удаления тестов, `skip`/`only`, ослабления проверок, подмены runner'а и секретов (в `greenfield` Tamper работает в режиме `secrets_only`: полные проверки целостности тестов действуют в `brownfield`); дополнительно `cmd-guard` и `origin-guard` |
-| **Слепое кросс-семейное L2-ревью (динамические панели) + Arbiter** | `[LIVE]` | Проверка точного Git SHA изолированно от среды воркера; динамическая политика по уровню риска: изменение с низким риском проверяет один независимый критик, а расширенный путь — кросс-модельная панель критиков из четырёх независимых модельных семейств; арбитр независимого семейства привлекается условно, по триггеру. Нулевое само-ревью внутри семейства — семейства исполнителя и арбитра исключаются из состава критиков; L2 пропускается для `greenfield` (потолок `CHECKED`) и при auto-approve `docs/typo/deps` |
-| **`DF-RESUME-CANDIDATE`** | `[LIVE]` | Кандидат, остановленный инфраструктурным холдом (квота провайдера, сбой инфраструктуры ревью), сохраняет проверенный `candidate_sha` и возобновляется отдельным тредом без сброса воркера на epoch 1; неподходящие причины холда fail-closed не возобновляются |
-| **`df-auto-promote.mjs`** | `[LIVE]` | Idle-safe fast-forward продвижение `integration → main` со сканированием секретов в diff, smoke-проверкой с откатом и fail-closed allowlist'ом GitHub-push (по умолчанию `pushAllowed=false`; push в защищённую ветку — только по допуску владельца) |
-| **Portable `herdr-core` runtime** | `[LIVE]` | Параллельные слоты Herdr Core (`devin`, `pi`, `agy`, `zcode`), число слотов вычисляет `calculateSlotCapacity` по RAM/CPU/load5; `Scope-Lock Scheduler`, привязка `df-<task>-<hash>`, один писатель на worktree, возобновление прерванной попытки по session id через WAL |
-| **Ограниченный Rework Loop & Merge Queue** | `[LIVE]` | Замечания гейтов передаются как feedback в ту же сессию через WAL; потолок 4 L2-раунда и 3× одинаковая L1-сигнатура → `hold` (как и `harm=10`); Merge Queue сверяет ожидаемую вершину ветки и требует повторный L1 после rebase |
-| **Формальные инварианты протокола (`TLA+/TLC`)** | `[LIVE]` | 6 спецификаций в [`specs/tla/`](specs/tla/), mutant-catching проверки инвариантов `SingleLiveWriter`, `NoDuplicateSpawn`, `NoStaleCommit`, `NoWatermarkRegression`, `NoBlindRoundClose` и валидация трасс `events.ndjson` (`npm run test:tla`) — проверка инвариантов модели, а не аттестация живого выпуска |
-| **Opt-in L3 visual + perf-гейт** | `[CODE ONLY / IN ROLLOUT]` | Детерминированный гейт визуальной проверки с порогом регрессии производительности; реализован и покрыт тестами, выкатывается стадийно через integration, по умолчанию не включён на всех флотах |
-| **Dynamic model-registry runtime fallback** | `[CODE ONLY / IN ROLLOUT]` | Динамический реестр моделей с runtime-fallback маршрутизацией; стадийно в integration, не является включённым по умолчанию живым поведением флота |
-| **Event-driven Project Teamlead v2** | `[CODE ONLY / IN ROLLOUT]` | Событийный триаж и маршрутизация карточек проектным тимлидом; реализовано и покрыто тестами, выкатывается стадийно, по умолчанию не включено на всех флотах |
+- **Go Kernel (`v3/`):** **26** Go packages, **29,858 LOC** non-test Go source, **51,076 LOC** Go tests (**495** `Test*` functions), including `-race` concurrency tests, cross-process SQLite OFD/POSIX lock durability tests, and real Linux `bwrap` sandbox tests (`-tags=bwrap`).
+- **Web Observatory & PWA (`v3/web/`):** **4,290 LOC** non-test TypeScript/TSX/CSS across a modular React 19 SPA with **7** automated test suites (Vitest component/API tests, Node model/scorecard checks, and Playwright visual/E2E checks in `v3/web/e2e/visual.spec.tsx`).
+- **Formal Protocol Specifications (`specs/tla/`):** **6** TLA+ specifications (`ControllerProtocol.tla`, `CanonDelivery.tla`, `OwnerPreview.tla`, `OwnerTwin.tla`, `RecoveryAudit.tla`, `V14Activation.tla`), **5** mutant-catching model configurations (`Mutant1_SingleLiveWriter.cfg`, `Mutant2_NoDuplicateSpawn.cfg`, `Mutant3_NoStaleCommit.cfg`, `Mutant4_NoWatermarkRegression.cfg`, `Mutant5_NoBlindRoundClose.cfg`), and a trace validator (`specs/tla/trace-validate.mjs`).
+- **Production Ledger (`book.db`):** **184,843** hash-chained append-only events recorded across **10** enrolled repositories, **65** requests, **135** tasks, and **64/64** green immutable `book.Proof` receipts (spanning both Darkfactory itself and external repositories).
 
-## Быстрый старт и проверка
+### Verification Boundary (What Is and Is Not Proven)
+
+- **`TLA+` / `TLC` verifies the abstract controller protocol**, not a mechanized proof of the Go implementation. The 6 `.tla` models and 5 mutant configs check protocol-level safety invariants (`SingleLiveWriter`, `NoDuplicateSpawn`, `NoStaleCommit`, `NoWatermarkRegression`, `NoBlindRoundClose`) and trace properties via `npm run test:tla`; updating the TLA+ model directly to the latest v3 Go state machine is tracked separately.
+- **The Go kernel and Web SPA are verified empirically** by deterministic unit, `-race`, cross-process SQLite durability, real `bwrap` isolation (`-tags=bwrap`), hygiene, and Playwright E2E tests (`cd v3 && make check`), plus live post-deploy verification against real services.
+- **No live side effects from building or testing:** running tests uses isolated temporary directories and synthetic books; it never modifies an installed production `book.db`, restarts live services, or invokes external paid LLM APIs.
+
+---
+
+## Quick Start & Verification
+
+Prerequisites: **Go 1.24+**, **Node.js 22+**, **Linux `bwrap`** (for `-tags=bwrap` sandbox tests), and **Java + `tla2tools.jar`** (optional, for `npm run test:tla`).
 
 ```bash
-npm ci --ignore-scripts
-npm test            # детерминированный регрессионный набор Darkfactory v1.2.0;
-                    # запускать на worker/dev-хосте с достаточной RAM,
-                    # не на малом control-plane
-npm run test:tla    # инварианты протокола контроллера (нужен TLC и TLA_TOOLS_JAR)
-npm run doctor      # read-only диагностика хоста: рантаймы, обвязка, доступность
+# 1. Build unified Go binary (includes embedded Web v2 + build-time PWA icons)
+cd v3
+make build
+
+# 2. Run Go vet and full race-detector test suite
+go vet ./...
+go test -race -count=1 ./...
+
+# 3. Run real Linux bubblewrap confinement tests
+go test -race -count=1 -tags=bwrap ./internal/runtime/...
+
+# 4. Run full repository check (Go + Web unit/checks + Playwright E2E + smoke)
+make check
+
+# 5. Launch local interactive demo Observatory (synthetic in-memory data)
+make demo
 ```
 
-Постановка задачи на Board и запуск фабрики:
+Additional repository checks from the root directory:
 
 ```bash
-node ops/factory-enqueue.mjs \
-  --board-url URL --channel CH --title T \
-  --repo-id R --profile P --finish verified \
-  --spec-digest HEX64 --policy-digest HEX64 \
-  --label allowed_paths=path/one,path/two
+# Fleet updater, capability radar, and release radar test suites
+node --test ops/local/df-auto-update.test.mjs ops/tool-capability-radar.test.mjs \
+  ops/tool-radar-store.test.mjs ops/df-release-radar.test.mjs
 
-node ops/factory-run.mjs \
-  --provider P --model M --policy FILE --state DIR \
-  --runtime hc --daemon
+# Herdr desktop mods & deployment gate tests
+node --test ops/herdr/*.test.mjs
+
+# TLA+ model checker & 5 mutant-catching invariant checks (requires TLA_TOOLS_JAR)
+npm run test:tla
 ```
 
-`factory-enqueue` фиксирует входы: `--spec-digest` связывает карточку с проверенной спекой, а метка `allowed_paths` задаёт Scope Fence (в `brownfield` — строгий список путей, которые воркер вправе менять; в `greenfield` — режим `warn`). `factory-run` — единственный допустимый вход исполнения; `--runtime hc` поднимает portable-воркеров Herdr Core в изолированных слотах.
+---
 
-Нужны Node 22.18+ и rootless Docker с образами L1-профилей. Тестовый стенд создаёт временные данные: он не меняет установленную Board, не подключает рабочий маршрут и не запускает сетевые модельные прогоны. `doctor` — отдельная read-only сверка установленной среды, не команда установки.
+## Repository Map
 
-## Карта репозитория
-
-| Путь | Что это |
+| Path | Description |
 |---|---|
-| [`board_pipeline/`](board_pipeline/) | Принятый контроллер (`run-isolated.mjs`, `daemon.mjs`), worker runtime `hc`, сдача по SHA, гейты приёмки (L1, CRAP, mutation, Tamper Gate, Scope Fence), кросс-семейное L2-ревью, `Merge Queue`, `Scope-Lock Scheduler`, телеметрия |
-| [`ops/control-room/`](ops/control-room/) | Control Room: read-only агрегатор (HTTP/SSE + веб-пульт), терминальный пульт `df-herd`, `Herdr Action Gate`, FinOps, net-health, origin-guard |
-| [`ops/local/`](ops/local/) | Исходники операторской обвязки, systemd-шаблоны, cmd-guard-хук, инструкции по явному подключению |
-| [`ops/l1-profiles/`](ops/l1-profiles/) | Доверенные Docker-образы L1-профилей проверок (`python-node`, `tla-node`; `node` — профиль по умолчанию) |
-| [`docs/`](docs/) | [Стандарт intake лида](docs/lead-intake.md), [план реализации](docs/implementation-plan.md), [статус и границы](docs/STATUS.md) |
-| [`.agents/skills/`](.agents/skills/) | Проектные skills: feature-blueprint, owner-decisions, model-prompting-guides |
-| [`specs/tla/`](specs/tla/) | 6 TLA+-спецификаций протокола и контуров владельца, mutant-catching проверки инвариантов и валидатор трасс |
+| [`v3/cmd/df3/`](v3/cmd/df3/) | Unified `dfc` CLI entrypoint: `run --portfolio`, `spec-review`, `enqueue`, `decide`, `serve`, `bridge`, `meter`, `status`, `scorecard`, `hygiene-check`, `snapshot`, and worker commands (`context`, `plan`, `submit`, `verdict`). |
+| [`v3/cmd/df-items/`](v3/cmd/df-items/) | Single-writer Go CLI for structured operational work-item tracking. |
+| [`v3/internal/book/`](v3/internal/book/) | Append-only SQLite WAL `Book`, SHA-256 event chain, deterministic state reducer, `MaxSpecReviewRounds = 5`, and isolated OFD/POSIX-safe event reader. |
+| [`v3/internal/specreview/`](v3/internal/specreview/) | Stage 3 parallel 2-family blind specification reviewer, session-log ingestion, immutable manifest hashing, and `bwrap-ro` execution. |
+| [`v3/internal/engine/`](v3/internal/engine/) | Portfolio controller, DAG admission (`enqueue.go`), quota tracking, dual `5A+5B` review orchestration, fenced 1-shot `Simplify`, crash reconciliation, and Disjoint-`AllowedPaths` Merge Queue. |
+| [`v3/internal/runtime/`](v3/internal/runtime/) | Git confinement, Scope Fence, hygiene/draft scanner (`hygiene.go`, `gates.go`), signed run receipts, provider seat routing, and Herdr/`bwrap` runners. |
+| [`v3/internal/release/`](v3/internal/release/) | Immutable `book.Proof` validator (`Green`, `Verified`), private-repo publish locks, and fast-forward integration/release gates. |
+| [`v3/internal/api/`](v3/internal/api/) & [`v3/web/`](v3/web/) | Authenticated HTTP/SSE Observatory API and embedded React 19 + Tailwind v4 Web v2 PWA. |
+| [`ops/bin/pi-runner`](ops/bin/pi-runner) | Linux `bwrap-rw` / `bwrap-ro` sandbox wrapper with single-provider credential filtering and read-only pinned skill mounts. |
+| [`ops/herdr/`](ops/herdr/) | Herdr desktop app mods (`factory-map`, `df-status`, `df-menu`, `spaces`) and deployment gate tests. |
+| [`ops/local/df-auto-update.mjs`](ops/local/df-auto-update.mjs) | Per-component fleet auto-updater with `hc ls --json` worker guards, fail-closed `colab usage` checks, pin-file support, and tool capability radar. |
+| [`specs/tla/`](specs/tla/) | 6 TLA+ specifications, 5 mutant-catching invariant configs, and trace validator. |
+| [`docs/`](docs/) | [Architecture](docs/ARCHITECTURE.md), [Status](docs/STATUS.md), [Autonomous v3 Spec](docs/DARKFACTORY_V3_AUTONOMOUS_SPEC.md), [Lead Intake](docs/lead-intake.md), [Team Lead Contract](docs/TEAM_LEAD_ROLE_CONTRACT.md), and [Deprecated Modules](docs/DEPRECATED.md). |
+| [`.agents/skills/`](.agents/skills/) | Repository skills for feature blueprints, owner decisions, and model prompting. |
 
-Сборка репозитория не меняет живой режим: слоты, daemon, модельные проверки и право выпуска включаются отдельно по допуску владельца. Рабочие данные Board, токены, сессии исполнителей, профили браузера и build-артефакты остаются вне Git; в репозитории есть только [пример маршрутов](ops/local/routes.example.json).
+---
+
+## Security & Trust Boundaries
+
+- **Credentials and runtime state stay outside Git:** production `book.db` ledgers, OAuth/API tokens, provider auth stores, worker sessions, worktrees, and build artifacts live strictly outside the repository under `0700`/`0600` directories.
+- **Explicit publication boundaries:** local SHA acceptance (`book.Proof`), fast-forward integration, and external `git push` are separated. Strictly private repositories are hard-blocked from publication inside `v3/internal/release`.
+- **Untrusted input isolation:** issue text, card payloads, and worker outputs are treated strictly as data (`DATA_ONLY`) and never grant owner decision or publication authority.
