@@ -1,11 +1,9 @@
-# Render no paths here; install beside df-evolution-deliver.service.
+# RETIRED — M1-57 (Darkfactory 0.3.5 §3.7.3–4): legacy weekly evolution
+# delivery timer. Permanently retired. This template has no [Timer] trigger,
+# no schedule, no [Install] section and refuses manual starts, so reinstalling
+# it cannot schedule or activate df-evolution-deliver.service.
 [Unit]
-Description=Deliver actionable weekly evolution proposals to the owner on Sunday
-
-[Timer]
-Unit=df-evolution-deliver.service
-OnCalendar=Sun *-*-* 07:00:00 UTC
-Persistent=true
-
-[Install]
-WantedBy=timers.target
+Description=RETIRED: Darkfactory weekly evolution delivery timer (do not install)
+RefuseManualStart=true
+# Always false: /dev/null exists, so "!/dev/null" can never hold.
+ConditionPathExists=!/dev/null

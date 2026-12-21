@@ -1,24 +1,18 @@
-# Render @NODE@, @REPO@, @ARCHIVE@, @BOARD_ARGS@ and @EXTRA_ARGS@ before use.
-# Owner sessions use live dynamic owner-session discovery from session-archive.db.
-# @EXTRA_ARGS@ is normally empty and is reserved for reviewed explicit overrides.
-# Render @BOARD_ARGS@ as either:
-#   --board-tasks "/absolute/path/board-snapshot.json"
-# or as a live Board feed:
-#   --board-url "http://127.0.0.1:44100" --channel "darkfactory"
+# RETIRED — M1-57 (Darkfactory 0.3.5 §3.7.3–4): legacy nightly df-dream job.
+# Permanently retired. Do not install, enable, or start it. The M2 Nightly
+# Analyzer replaces analysis, not authority. This file is retained only as a
+# non-installable audit tombstone: it has no [Install] section, refuses manual
+# starts, and is always blocked by a false condition plus an inert /bin/false
+# command. Historical behavior (removed): dynamic owner-session discovery with
+# live (--board-url) or snapshot (--board-tasks) Board input passed via
+# @BOARD_ARGS@ and wrote morning.pending/morning.json. None of that may run.
 [Unit]
-Description=Build the private Darkfactory morning dream report
+Description=RETIRED: Build the private Darkfactory morning dream report (do not install)
+RefuseManualStart=true
+# Always false: /dev/null exists, so "!/dev/null" can never hold.
+ConditionPathExists=!/dev/null
 
 [Service]
 Type=oneshot
-WorkingDirectory=@REPO@
-StateDirectory=darkfactory-dream
-StateDirectoryMode=0700
-UMask=0077
-NoNewPrivileges=true
-Nice=15
-IOSchedulingClass=idle
-ExecStartPre=/usr/bin/truncate -s 0 %S/darkfactory-dream/morning.pending
-ExecStart=@NODE@ @REPO@/ops/df-dream.mjs --archive "@ARCHIVE@" --state-dir %S/darkfactory-dream @BOARD_ARGS@ @EXTRA_ARGS@
-ExecStartPost=/usr/bin/mv -fT %S/darkfactory-dream/morning.pending %S/darkfactory-dream/morning.json
-StandardOutput=append:%S/darkfactory-dream/morning.pending
-StandardError=journal
+# Inert refusal only; no Node runtime, repository script, archive or Board path.
+ExecStart=/bin/false retired-df-dream --board-url --board-tasks @BOARD_ARGS@ @EXTRA_ARGS@

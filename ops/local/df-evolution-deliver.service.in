@@ -1,26 +1,14 @@
-# Render all placeholders before installing as a user service. Pin the local
-# Board snapshot, or clear it and pin @BOARD_URL@ + @BOARD_CHANNEL@ for the
-# live feed. Leave @OWNER_SESSION@ unrendered for dynamic owner discovery.
-# Set @ALLOW_RELEASE_LOOKUP@ to 1 only to authorize release metadata queries.
-# @CANON_REPORT@ may name a df-canon-check parity report for drift findings.
-# The live hc terminal must have herdr.space=@CTO_SPACE@ and herdr.tab=CTO.
+# RETIRED — M1-57 (Darkfactory 0.3.5 §3.7.3–4): legacy weekly evolution
+# delivery service. Permanently retired with its external delivery authority
+# removed; never redirect it to Telegram or any other channel. Do not install,
+# enable, or start it. No [Install] section, manual starts are refused, the
+# condition is always false, and the only command is an inert /bin/false.
 [Unit]
-Description=Deliver actionable weekly evolution proposals for owner review
+Description=RETIRED: Deliver actionable weekly evolution proposals (do not install)
+RefuseManualStart=true
+# Always false: /dev/null exists, so "!/dev/null" can never hold.
+ConditionPathExists=!/dev/null
 
 [Service]
 Type=oneshot
-WorkingDirectory=@REPO@
-Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
-Environment="DF_NODE=@NODE@"
-Environment="DF_ARCHIVE_DB=@ARCHIVE@" "DF_BOARD_TASKS=@BOARD_TASKS@"
-Environment="DF_BOARD_URL=@BOARD_URL@" "DF_BOARD_CHANNEL=@BOARD_CHANNEL@"
-Environment="DF_OWNER_SESSION=@OWNER_SESSION@" "DF_TELEMETRY=@TELEMETRY@"
-Environment="DF_ALLOW_RELEASE_LOOKUP=@ALLOW_RELEASE_LOOKUP@" "DF_CANON_REPORT=@CANON_REPORT@"
-Environment="DF_CTO_SPACE=@CTO_SPACE@"
-UMask=0077
-NoNewPrivileges=true
-Nice=15
-IOSchedulingClass=idle
-ExecStart=/bin/bash "@REPO@/ops/local/df-evolution-deliver.sh" --send
-StandardOutput=null
-StandardError=journal
+ExecStart=/bin/false retired-df-evolution-deliver

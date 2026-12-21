@@ -1,11 +1,9 @@
-# Render no paths here; install beside df-dream.service.
+# RETIRED — M1-57 (Darkfactory 0.3.5 §3.7.3–4): legacy nightly df-dream timer.
+# Permanently retired. This template has no [Timer] trigger, no schedule, no
+# [Install] section and refuses manual starts, so reinstalling it cannot
+# schedule or activate df-dream.service. Keep it archived, never enabled.
 [Unit]
-Description=Run the private Darkfactory dream report nightly
-
-[Timer]
-Unit=df-dream.service
-OnCalendar=*-*-* 02:00:00 UTC
-Persistent=true
-
-[Install]
-WantedBy=timers.target
+Description=RETIRED: Darkfactory nightly dream timer (do not install)
+RefuseManualStart=true
+# Always false: /dev/null exists, so "!/dev/null" can never hold.
+ConditionPathExists=!/dev/null
