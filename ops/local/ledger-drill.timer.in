@@ -1,0 +1,14 @@
+# Render no paths here; install beside ledger-drill.service.
+# Daily drill with jitter keeps the receipt consumed by df-sec-watch.service
+# inside its 26-hour freshness window; a stopped timer turns the watch red.
+[Unit]
+Description=Run the authorized Darkfactory ledger restore drill daily
+
+[Timer]
+Unit=ledger-drill.service
+OnCalendar=*-*-* 03:30:00 UTC
+RandomizedDelaySec=600
+Persistent=true
+
+[Install]
+WantedBy=timers.target

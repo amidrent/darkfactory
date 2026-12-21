@@ -1,0 +1,20 @@
+# Render absolute @NODE@, @REPO@ and @BASELINE@ paths before installation.
+# Authorized restore drill for enrolled decision-ledger backups. It writes only
+# private artifacts and a fresh HMAC-authenticated receipt for the read-only
+# df-sec-watch.service; never auto-baseline or auto-learn observed hashes.
+# Add an operator drop-in with ReadWritePaths=<enrolled backupDir> (private
+# target on a different filesystem); PrivateTmp supplies the isolated restore.
+[Unit]
+Description=Run the authorized private decision-ledger restore drill
+
+[Service]
+Type=oneshot
+ExecStart="@NODE@" "@REPO@/ops/local/ledger-backup.mjs" --baseline "@BASELINE@" --json
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ReadOnlyPaths=/
+UMask=0077
+StandardOutput=journal
+StandardError=journal

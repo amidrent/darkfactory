@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { chmod, copyFile, mkdir, mkdtemp, open, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, open, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -10,6 +10,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { appendLedgerRecord } from '../board_pipeline/decision-ledger.mjs';
 import { canonicalAddress, compareSecurityState, isExposedAddress, isLoopbackAddress,
   isTailscaleAddress, parseProcNet, runSecurityWatch, validateBaseline } from './df-sec-watch.mjs';
+import { LEDGER_RECEIPT_FILE, LEDGER_RECEIPT_KEY_FILE, LEDGER_RECEIPT_MAX_AGE_MS,
+  runLedgerDrill } from './local/ledger-backup.mjs';
 
 const cli = fileURLToPath(new URL('./df-sec-watch.mjs', import.meta.url));
 const sha256 = value => createHash('sha256').update(value).digest('hex');
@@ -158,7 +160,28 @@ test('user timer invokes only the read-only watch and has no installation side e
   assert.match(unit, /^NoNewPrivileges=true$/m);
   assert.match(unit, /^ProtectSystem=strict$/m);
   assert.deepEqual(unit.match(/^Exec.*$/gm), ['ExecStart="@NODE@" "@REPO@/ops/df-sec-watch.mjs" --baseline "@BASELINE@" --dry-run --json']);
+  const comments = unit.split('\n').filter(line => line.startsWith('#')).map(line => line.replace(/^#\s?/, '')).join(' ');
+  assert.match(comments, /known_hosts drift out of band/i);
+  assert.match(comments, /approved hash pins/i);
+  assert.match(comments, /never auto-baseline/i);
+  assert.equal(unit.includes('df-sec-baseline.v1'), true);
   assert.match(timer, /^Unit=df-sec-watch.service$/m);
+  assert.match(timer, /^OnCalendar=hourly$/m);
+  assert.match(timer, /^Persistent=false$/m);
+  assert.match(timer, /^WantedBy=timers.target$/m);
+});
+
+test('authorized ledger drill is separated from the read-only watch by its own timer unit', async () => {
+  const service = await readFile(new URL('./local/ledger-drill.service.in', import.meta.url), 'utf8');
+  const timer = await readFile(new URL('./local/ledger-drill.timer.in', import.meta.url), 'utf8');
+  assert.deepEqual(service.match(/^Exec.*$/gm), ['ExecStart="@NODE@" "@REPO@/ops/local/ledger-backup.mjs" --baseline "@BASELINE@" --json']);
+  assert.match(service, /^NoNewPrivileges=true$/m);
+  assert.match(service, /^ProtectSystem=strict$/m);
+  assert.match(service, /^PrivateTmp=true$/m);
+  assert.doesNotMatch(service, /@REPO@\/ops\/df-sec-watch\.mjs/);
+  assert.match(timer, /^Unit=ledger-drill.service$/m);
+  assert.match(timer, /^OnCalendar=/m);
+  assert.match(timer, /^Persistent=true$/m);
   assert.match(timer, /^WantedBy=timers.target$/m);
 });
 
@@ -166,6 +189,7 @@ test('empty minimal baseline is a valid deterministic no-drift watch', async () 
   const procNet = { tcp4: '', tcp6: '', udp4: '', udp6: '' };
   const report = await runSecurityWatch({ baseline: emptyBaseline(), collectOptions: { procNet } });
   assert.equal(report.ok, true);
+  assert.equal('boardBackup' in report, false);
   assert.deepEqual(report.checked, { publicListeners: 0, sshFiles: 0, secrets: 0, gitCanon: 0, sqlite: 0 });
   assert.deepEqual(await runSecurityWatch({ baseline: emptyBaseline(), collectOptions: { procNet } }), report);
 });
@@ -372,7 +396,7 @@ test('CLI emits deterministic JSON, both dry-run and normal drift exit two, and 
   } finally { await full.close(); }
 });
 
-test('enrolled ledger: restore target bytes including committed WAL, reject corrupt and stale copies', async t => {
+test('enrolled ledger: read-only watch requires a fresh authenticated matching drill receipt', async t => {
   const root = await fixture(t);
   const live = join(root, 'live'), target = await mkdtemp('/dev/shm/df-backup-');
   t.after(() => rm(target, { recursive: true, force: true }));
@@ -385,55 +409,204 @@ test('enrolled ledger: restore target bytes including committed WAL, reject corr
     writer.prepare('INSERT INTO ledger_records VALUES (?)').run(line); return row.sha256;
   });
   const baseline = { ...emptyBaseline(), sqlite: [{ path, backupDir: target, kind: 'decision-ledger' }] };
-  const run = (opts = {}, dryRun = false) => runSecurityWatch({ baseline, dryRun, collectOptions: { procNet: {}, ...opts } });
-  const empty = await run();
-  assert.equal(empty.observed.sqlite[0].restore.rowCount, 0);
-  assert.equal(empty.observed.sqlite[0].restore.tipHash, null);
-  const tip1 = append(1);
+  let clock = Date.now();
+  const now = () => clock;
+  const run = (opts = {}, dryRun = false) => runSecurityWatch({ baseline, dryRun, collectOptions: { procNet: {}, now, ...opts } });
+  const drill = (opts = {}) => runLedgerDrill({ baseline, now, ...opts });
+
+  const missing = await run();
+  assert.equal(missing.ok, false);
+  assert.equal(missing.observed.sqlite[0].restoreError, 'ledger_restore_receipt_missing');
+  assert.deepEqual(missing.alerts.map(row => [row.type, row.path]), [['sqlite_restore_failed', path]]);
+  const missingDry = await run({}, true);
+  assert.equal(missingDry.ok, false);
+  assert.equal(missingDry.observed.sqlite[0].restoreError, 'ledger_restore_receipt_missing');
+  assert.deepEqual(await readdir(target), []);
+
+  const emptyDrill = await drill();
+  assert.deepEqual(emptyDrill.map(row => [row.ok, row.rowCount, row.tipHash]), [[true, 0, null]]);
+  const receiptPath = join(target, LEDGER_RECEIPT_FILE), keyPath = join(target, LEDGER_RECEIPT_KEY_FILE);
+  const emptyReceipt = JSON.parse(await readFile(receiptPath, 'utf8'));
+  assert.equal(emptyReceipt.schema, 'df-ledger-restore.v1');
+  assert.equal(emptyReceipt.kind, 'decision-ledger');
+  assert.equal(emptyReceipt.integrity, 'ok');
+  assert.equal(emptyReceipt.auth.alg, 'hmac-sha256');
+  assert.match(emptyReceipt.auth.mac, /^[0-9a-f]{64}$/);
+  assert.equal((await stat(receiptPath)).mode & 0o777, 0o600);
+  assert.equal((await stat(keyPath)).mode & 0o777, 0o600);
+
   const first = await run();
-  const receipt = first.observed.sqlite[0].restore;
   assert.equal(first.ok, true);
+  assert.equal('boardBackup' in first, false);
+  const firstReceipt = first.observed.sqlite[0].restore;
+  assert.equal(firstReceipt.rowCount, 0);
+  assert.equal(firstReceipt.tipHash, null);
+  assert.ok(firstReceipt.artifact.startsWith(target + '/'));
+  assert.equal(firstReceipt.sha256, sha256(await readFile(firstReceipt.artifact)));
+  assert.ok(!JSON.stringify(first).includes('private fixture'));
+  const firstDry = await run({}, true);
+  assert.equal(firstDry.ok, true);
+  assert.equal(firstDry.dryRun, true);
+  assert.deepEqual(firstDry.observed.sqlite[0].restore, firstReceipt);
+  const afterFirstDrill = await readdir(target);
+  assert.deepEqual((await run({}, true)).observed.sqlite[0].restore, firstReceipt);
+  assert.deepEqual(await readdir(target), afterFirstDrill);
+  assert.deepEqual(await run(), first);
+
+  const tip1 = append(1);
+  const staleAnchor = await run();
+  assert.equal(staleAnchor.ok, false);
+  assert.equal(staleAnchor.observed.sqlite[0].restoreError, 'ledger_restore_stale');
+  const firstLiveDrill = await drill();
+  assert.equal(firstLiveDrill[0].ok, true);
+  const second = await run();
+  assert.equal(second.ok, true);
+  const receipt = second.observed.sqlite[0].restore;
   assert.equal(receipt.tipHash, tip1);
   assert.equal(receipt.rowCount, 1);
-  assert.ok(receipt.artifact.startsWith(target + '/'));
   assert.equal(receipt.sha256, sha256(await readFile(receipt.artifact)));
-  assert.equal(first.boardBackup.status, 'external_unverified');
-  assert.ok(!JSON.stringify(first).includes('private fixture'));
-  const tip2 = append(2);
-  const latest = await run();
-  assert.equal(latest.observed.sqlite[0].restore.tipHash, tip2);
-  const before = await readdir(target);
-  const divergent = await run({ copyToTarget: async (from, to) => {
+
+  const artifactBytes = await readFile(receipt.artifact);
+  const corrupt = Buffer.from(artifactBytes);
+  corrupt[corrupt.length - 1] ^= 0xff;
+  await writeFile(receipt.artifact, corrupt, { mode: 0o600 });
+  const tamperedArtifact = await run();
+  assert.equal(tamperedArtifact.ok, false);
+  assert.equal(tamperedArtifact.observed.sqlite[0].restoreError, 'ledger_restore_mismatch');
+  await writeFile(receipt.artifact, artifactBytes, { mode: 0o600 });
+  assert.equal((await run()).ok, true);
+
+  const goodReceiptText = await readFile(receiptPath, 'utf8');
+  const forged = JSON.parse(goodReceiptText);
+  forged.rowCount = 2;
+  await writeFile(receiptPath, `${JSON.stringify(forged)}\n`, { mode: 0o600 });
+  const unauthenticated = await run();
+  assert.equal(unauthenticated.ok, false);
+  assert.equal(unauthenticated.observed.sqlite[0].restoreError, 'ledger_restore_receipt_unauthenticated');
+  await writeFile(receiptPath, goodReceiptText, { mode: 0o600 });
+  await chmod(keyPath, 0o644);
+  const exposedKey = await run();
+  assert.equal(exposedKey.ok, false);
+  assert.equal(exposedKey.observed.sqlite[0].restoreError, 'ledger_restore_receipt_unauthenticated');
+  await chmod(keyPath, 0o600);
+  await rm(keyPath);
+  const missingKey = await run();
+  assert.equal(missingKey.ok, false);
+  assert.equal(missingKey.observed.sqlite[0].restoreError, 'ledger_restore_receipt_unauthenticated');
+  assert.equal((await drill())[0].ok, true);
+  assert.equal((await run()).ok, true);
+
+  const future = await runSecurityWatch({ baseline, collectOptions: { procNet: {}, now: () => clock - 1000 } });
+  assert.equal(future.ok, false);
+  assert.equal(future.observed.sqlite[0].restoreError, 'ledger_restore_receipt_invalid');
+  const stale = await runSecurityWatch({ baseline, dryRun: true,
+    collectOptions: { procNet: {}, now: () => clock + LEDGER_RECEIPT_MAX_AGE_MS + 1 } });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.observed.sqlite[0].restoreError, 'ledger_restore_receipt_stale');
+
+  const receiptBeforeDivergent = await readFile(receiptPath);
+  const divergent = await drill({ copyToTarget: async (from, to) => {
     await copyFile(from, to);
     const db = new DatabaseSync(to);
-    try { appendLedgerRecord({ n: 99 }, line => db.prepare('UPDATE ledger_records SET line=? WHERE rowid=2').run(line)); }
+    try { appendLedgerRecord({ n: 99 }, line => db.prepare('UPDATE ledger_records SET line=? WHERE rowid=1').run(line)); }
     finally { db.close(); }
   } });
-  assert.equal(divergent.observed.sqlite[0].restoreError, 'ledger_restore_mismatch');
-  const advanced = await run({ copyToTarget: async (from, to) => { await copyFile(from, to); append(3); } });
-  assert.equal(advanced.ok, false);
-  assert.equal(advanced.observed.sqlite[0].restoreError, 'ledger_restore_stale');
-  for (const copyToTarget of [(_, to) => copyFile(receipt.artifact, to), (_, to) => writeFile(to, 'corrupt')]) {
-    const bad = await run({ copyToTarget });
-    assert.equal(bad.ok, false);
-    assert.equal(bad.alerts[0].type, 'sqlite_restore_failed');
-    assert.equal(bad.observed.sqlite[0].restore, undefined);
-  }
-  const dry = await run({}, true);
-  assert.equal(dry.ok, false);
-  assert.deepEqual(await readdir(target), before);
-  baseline.sqlite[0].backupDir = join(root, 'unmounted');
-  assert.equal((await run()).ok, false);
+  assert.equal(divergent[0].ok, false);
+  assert.equal(divergent[0].code, 'ledger_restore_mismatch');
+  assert.deepEqual(await readFile(receiptPath), receiptBeforeDivergent);
+  const advanced = await drill({ copyToTarget: async (from, to) => { await copyFile(from, to); append(2); } });
+  assert.equal(advanced[0].ok, false);
+  assert.equal(advanced[0].code, 'ledger_restore_stale');
+  const behind = await run();
+  assert.equal(behind.ok, false);
+  assert.equal(behind.observed.sqlite[0].restoreError, 'ledger_restore_stale');
+  const corruptCopy = await drill({ copyToTarget: (_, to) => writeFile(to, 'corrupt') });
+  assert.equal(corruptCopy[0].ok, false);
+  assert.equal((await drill())[0].ok, true);
+  assert.equal((await run()).ok, true);
+
   baseline.sqlite[0].backupDir = join(root, 'same-disk');
   await mkdir(baseline.sqlite[0].backupDir, { mode: 0o700 });
+  const sameDiskDrill = await drill();
+  assert.equal(sameDiskDrill[0].ok, false);
+  assert.equal(sameDiskDrill[0].code, 'ledger_backup_paths_invalid');
   assert.equal((await run()).ok, false);
-  assert.equal(writer.prepare('SELECT COUNT(*) AS n FROM ledger_records').get().n, 3);
-  writer.exec('CREATE TABLE tokens(secret TEXT)');
+  baseline.sqlite[0].backupDir = join(root, 'unmounted');
+  assert.equal((await run()).ok, false);
   baseline.sqlite[0].backupDir = target;
-  const mixedStore = await run();
+  assert.equal((await run()).ok, true);
+
+  writer.exec('CREATE TABLE tokens(secret TEXT)');
+  const mixedDrill = await drill();
+  assert.equal(mixedDrill[0].ok, false);
+  assert.equal(mixedDrill[0].code, 'ledger_backup_schema_invalid');
+  const mixedStore = await run({}, true);
   assert.equal(mixedStore.ok, false);
   assert.equal(mixedStore.observed.sqlite[0].restoreError, 'ledger_backup_schema_invalid');
+  assert.ok(!JSON.stringify(mixedStore).includes('tokens'));
+  assert.equal(writer.prepare('SELECT COUNT(*) AS n FROM ledger_records').get().n, 2);
+});
+
+test('clean dry-run oneshot consumes a valid drill receipt and altered private pins stay red', async t => {
+  const root = await fixture(t);
+  const live = join(root, 'live'), target = await mkdtemp('/dev/shm/df-backup-');
+  t.after(() => rm(target, { recursive: true, force: true }));
+  await mkdir(live, { mode: 0o700 });
+  const dbPath = join(live, 'decisions.db');
+  const writer = new DatabaseSync(dbPath);
+  t.after(() => writer.close());
+  writer.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE ledger_records(line TEXT NOT NULL)');
+  appendLedgerRecord({ n: 1 }, (line, row) => {
+    writer.prepare('INSERT INTO ledger_records VALUES (?)').run(line); return row.sha256;
+  });
+  const sshDir = join(root, '.ssh');
+  const knownHosts = join(sshDir, 'known_hosts');
+  const pinnedHosts = 'worker-a ssh-ed25519 PINNED\n';
+  await mkdir(sshDir);
+  await writeFile(knownHosts, pinnedHosts, { mode: 0o600 });
+  const baseline = { ...emptyBaseline(),
+    ssh: { directories: [{ path: sshDir }], files: [{ path: knownHosts, sha256: sha256(pinnedHosts), mode: '0600' }] },
+    sqlite: [{ path: dbPath, backupDir: target, kind: 'decision-ledger' }] };
+  const baselinePath = join(root, 'sec-baseline.json');
+  await writeFile(baselinePath, JSON.stringify(baseline));
+  const procRoot = join(root, 'proc'), netDir = join(procRoot, 'net');
+  await mkdir(netDir, { recursive: true });
+  for (const name of ['tcp', 'tcp6', 'udp', 'udp6']) await writeFile(join(netDir, name), '');
+  const watchArgs = [cli, '--baseline', baselinePath, '--proc-root', procRoot, '--dry-run', '--json'];
+  const missing = spawnSync(process.execPath, watchArgs, { encoding: 'utf8' });
+  assert.equal(missing.status, 2, missing.stderr);
+  assert.equal(JSON.parse(missing.stdout).observed.sqlite[0].restoreError, 'ledger_restore_receipt_missing');
+
+  const drillCli = fileURLToPath(new URL('./local/ledger-backup.mjs', import.meta.url));
+  const drilled = spawnSync(process.execPath, [drillCli, '--baseline', baselinePath, '--json'], { encoding: 'utf8' });
+  assert.equal(drilled.status, 0, drilled.stdout + drilled.stderr);
+  const drillResult = JSON.parse(drilled.stdout);
+  assert.equal(drillResult.ok, true);
+  assert.equal(drillResult.entries[0].rowCount, 1);
+
+  const before = await readdir(target), baselineBefore = await readFile(baselinePath);
+  const clean = spawnSync(process.execPath, watchArgs, { encoding: 'utf8' });
+  assert.equal(clean.status, 0, clean.stdout + clean.stderr);
+  const report = JSON.parse(clean.stdout);
+  assert.equal(report.ok, true);
+  assert.equal(report.dryRun, true);
+  assert.deepEqual(report.alerts, []);
+  assert.equal('boardBackup' in report, false);
   assert.deepEqual(await readdir(target), before);
+  assert.deepEqual(await readFile(baselinePath), baselineBefore);
+
+  await writeFile(knownHosts, 'worker-a ssh-ed25519 CHANGED\n', { mode: 0o600 });
+  const drift = spawnSync(process.execPath, watchArgs, { encoding: 'utf8' });
+  assert.equal(drift.status, 2, drift.stdout + drift.stderr);
+  const driftReport = JSON.parse(drift.stdout);
+  assert.equal(driftReport.ok, false);
+  assert.deepEqual(driftReport.alerts.map(row => row.type), ['ssh_key_hash_drift']);
+  assert.deepEqual(await readFile(baselinePath), baselineBefore);
+
+  const bad = join(root, 'bad.json');
+  await writeFile(bad, '{"schema":"wrong"}');
+  const invalid = spawnSync(process.execPath, [cli, '--baseline', bad, '--proc-root', procRoot, '--dry-run', '--json'], { encoding: 'utf8' });
+  assert.equal(invalid.status, 1);
 });
 
 test('heartbeat alone, stale, future, and failed rounds never count as a fresh successful pass', async t => {

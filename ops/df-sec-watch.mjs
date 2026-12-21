@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Security drift watch (read-only unless a local ledger backup is enrolled). Baseline schema:
+// Security drift watch (read-only in every mode, including --dry-run). Baseline schema:
 // {
 //   "schema":"df-sec-baseline.v1",
 //   "network":{"publicListeners":[{"protocol":"tcp4","address":"0.0.0.0","port":22}]},
@@ -16,7 +16,11 @@
 // for their immediate executables. Supply all agent groups. This checks Unix mode bits,
 // not ACLs. The listener inventory includes loopback; missing visibility is not a pass.
 // Secret bytes are streamed only into the digest primitive. They are never
-// parsed, stored in the report, or printed. Dry-run suppresses backup writes, not failures.
+// parsed, stored in the report, or printed. An enrolled decision-ledger backup
+// requires a fresh HMAC-authenticated receipt from the separate authorized
+// ops/local/ledger-backup.mjs drill; this watcher never writes backups and
+// never auto-learns or updates baseline pins. Reviewed private host-key re-pins
+// are applied atomically by the operator after out-of-band verification.
 import { roundStatus } from './local/round-freshness.mjs';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -432,8 +436,19 @@ async function collectGitCanon(baseline, { gitExec = defaultGitExec } = {}) {
   return rows.sort((a, b) => compare(a.name, b.name));
 }
 
+const restoreErrorCodes = new Set([
+  'ledger_backup_paths_invalid', 'ledger_backup_schema_invalid', 'ledger_receipt_key_invalid',
+  'ledger_restore_mismatch', 'ledger_restore_stale', 'ledger_restore_receipt_missing',
+  'ledger_restore_receipt_invalid', 'ledger_restore_receipt_stale', 'ledger_restore_receipt_unauthenticated',
+]);
+function restoreErrorCode(error) {
+  const code = typeof error?.code === 'string' ? error.code : error?.message;
+  return restoreErrorCodes.has(code) ? code : 'ledger_drill_io_or_integrity_failure';
+}
+
 async function collectSqlite(baseline, options) {
-  const { database, dryRun } = options;
+  const { database } = options;
+  const now = options.now ?? Date.now;
   if (!baseline.sqlite.length) return [];
   const Database = database ?? (await import('node:sqlite')).DatabaseSync;
   const rows = [];
@@ -445,14 +460,21 @@ async function collectSqlite(baseline, options) {
       const values = result.map(row => String(row.integrity_check ?? row.integrityCheck ?? Object.values(row)[0]));
       const row = { path: entry.path, integrity: values.join(';'), rows: result.length };
       if (entry.backupDir && row.integrity === 'ok') {
-        if (dryRun) row.restoreError = 'dry_run_not_verified';
-        else try {
-          const { drillLedger } = await import('./local/ledger-backup.mjs');
-          row.restore = await drillLedger(entry, db, options);
+        try {
+          const { verifyLedgerReceipt, ledgerAnchor } = await import('./local/ledger-backup.mjs');
+          // Refuse mixed stores even when an older receipt still matches the journal anchor.
+          const unexpected = db.prepare(`SELECT 1 FROM sqlite_schema WHERE type IN ('table','view')
+            AND name NOT IN ('ledger_records','decisions','decision_proposals') LIMIT 1`).get();
+          if (unexpected) throw new Error('ledger_backup_schema_invalid');
+          const expected = ledgerAnchor(db);
+          const receipt = await verifyLedgerReceipt(entry.backupDir, { now });
+          if (receipt.rowCount !== expected.rowCount || receipt.tipHash !== expected.tipHash) {
+            throw new Error('ledger_restore_stale');
+          }
+          row.restore = receipt;
         } catch (error) {
           // Never expose driver diagnostics, SQL values, credentials or journal lines.
-          row.restoreError = ['ledger_backup_paths_invalid', 'ledger_backup_schema_invalid', 'ledger_restore_mismatch', 'ledger_restore_stale'].includes(error.message)
-            ? error.message : 'ledger_drill_io_or_integrity_failure';
+          row.restoreError = restoreErrorCode(error);
         }
       }
       rows.push(row);
@@ -757,7 +779,6 @@ export async function runSecurityWatch({ baseline, dryRun = false, collectOption
     schema: 'df-sec-watch-report.v1',
     dryRun: dryRun === true,
     ...(checked.host && { host: checked.host, observedAt: new Date((collectOptions.now ?? Date.now)()).toISOString() }),
-    boardBackup: { contract: 'external_native_board', status: 'external_unverified' },
     ok: alerts.length === 0,
     checked: {
       publicListeners: observed.publicListeners.length,

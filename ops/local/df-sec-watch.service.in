@@ -1,4 +1,13 @@
 # Render absolute @NODE@, @REPO@ and @BASELINE@ paths before installation.
+# Read-only watch: it never writes backups or baselines and never auto-learns
+# observed hashes. Enrolled decision-ledger backups are verified against a fresh
+# HMAC-authenticated receipt from the separate authorized ledger-drill.service;
+# missing, stale, unauthenticated or mismatched receipts stay red (exit 2).
+# Reviewed private host-key re-pin procedure: verify known_hosts drift out of
+# band against authorized host fingerprints, check owner/mode/links, inspect
+# alert types (not sensitive content), review the exact delta, then atomically
+# update only approved hash pins in the private df-sec-baseline.v1. Unexpected
+# drift remains nonzero; never auto-baseline.
 [Unit]
 Description=Check enrolled host security baselines without remediation
 
