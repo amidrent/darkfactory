@@ -116,24 +116,65 @@ func TestGrantLocalHandoff(t *testing.T) {
 }
 
 func TestTaskHoldBlocksWriter(t *testing.T) {
-	l := Limits{Slots: 2, SlotMiB: 1, FreeMiB: 10}
+	const bookDir = "book-a"
+	l := Limits{Slots: 2, SlotMiB: 1, FreeMiB: 10, BookDir: bookDir}
 	x := &book.Tx{At: 100}
 	x.Put(book.Project{ID: "p", Slots: 2})
 	x.Put(book.Task{ID: "a", Project: "p", Branch: "b", Status: "queued"})
-	HoldTask("p", "a")
+	HoldTask(bookDir, "p", "a")
+	t.Cleanup(func() { ReleaseTask(bookDir, "p", "a") })
 	if rows := Rank(x.State, l); len(rows) != 1 || rows[0].Blocked != "writer" {
 		t.Fatal("held task pin did not block writer", rows)
 	}
 	if lease, err := Tick(x, l, ""); err != nil || lease.Token != "" || x.Tasks["a"].Status != "queued" {
 		t.Fatal("held task pin minted a lease", lease, err)
 	}
-	ReleaseTask("p", "a")
+	ReleaseTask(bookDir, "p", "a")
 	if rows := Rank(x.State, l); len(rows) != 1 || rows[0].Blocked != "" {
 		t.Fatal("released task pin stayed blocked", rows)
 	}
 	x.At = 101
 	if lease, err := Tick(x, l, ""); err != nil || lease.ID != "a" || lease.Token == "" || x.Tasks["a"].Status != "running" {
 		t.Fatal("released task pin was not dispatched", lease, err)
+	}
+}
+
+func TestTaskHoldScopedByBook(t *testing.T) {
+	const (
+		bookA = "/books/a/data"
+		bookB = "/books/b/data"
+	)
+	lA := Limits{Slots: 2, SlotMiB: 1, FreeMiB: 10, BookDir: bookA}
+	lB := Limits{Slots: 2, SlotMiB: 1, FreeMiB: 10, BookDir: bookB}
+	seed := func() *book.Tx {
+		x := &book.Tx{At: 100}
+		x.Put(book.Project{ID: "p", Slots: 2})
+		x.Put(book.Task{ID: "a", Project: "p", Branch: "b", Status: "queued"})
+		return x
+	}
+	HoldTask(bookA, "p", "a")
+	t.Cleanup(func() { ReleaseTask(bookA, "p", "a") })
+	if rows := Rank(seed().State, lA); len(rows) != 1 || rows[0].Blocked != "writer" {
+		t.Fatal("Book A hold did not block its own writer", rows)
+	}
+	xB := seed()
+	if rows := Rank(xB.State, lB); len(rows) != 1 || rows[0].Blocked != "" {
+		t.Fatal("Book A hold leaked into independent Book B", rows)
+	}
+	if lease, err := Tick(xB, lB, ""); err != nil || lease.ID != "a" || lease.Token == "" {
+		t.Fatal("independent Book B was fenced by Book A hold", lease, err)
+	}
+	if lease, err := Tick(seed(), lA, ""); err != nil || lease.Token != "" {
+		t.Fatal("Book A dispatched its held task", lease, err)
+	}
+	// A second handle to the same Book identity shares the hold, while a
+	// callback-free projection (no live Book key) is never blocked by it.
+	if rows := Rank(seed().State, Limits{Slots: 2, SlotMiB: 1, FreeMiB: 10}); len(rows) != 1 || rows[0].Blocked != "" {
+		t.Fatal("Book identity-free projection consulted runtime holds", rows)
+	}
+	ReleaseTask(bookA, "p", "a")
+	if lease, err := Tick(seed(), lA, ""); err != nil || lease.ID != "a" || lease.Token == "" {
+		t.Fatal("released Book A remained fenced", lease, err)
 	}
 }
 

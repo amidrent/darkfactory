@@ -50,10 +50,9 @@ func sameBinding(a, b book.Lease) bool {
 // A Linux OFD read lock on the private directory needs no sidecar, conflicts
 // with neither SQLite nor flock, and disappears on process death. GETLK asks
 // whether a *write* would conflict with another description's read pin.
-func (e *Engine) writerPin(id string, claim bool) (*os.File, error) {
-	dir, err := e.B.PinnedDir()
-	if err != nil {
-		return nil, err
+func (e *Engine) writerPin(dir, id string, claim bool) (*os.File, error) {
+	if dir == "" {
+		return nil, book.ErrDenied
 	}
 	f, err := os.OpenFile(dir, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
 	if err != nil {
@@ -92,11 +91,18 @@ func (a *attempt) own(s book.State) error {
 	if err != nil {
 		return err
 	}
-	g.pin, err = a.writerPin(l.ID, true)
+	dir := a.holdBook
+	if dir == "" {
+		if dir, err = a.B.PinnedDir(); err != nil {
+			return err
+		}
+	}
+	g.pin, err = a.writerPin(dir, l.ID, true)
 	if err != nil {
 		return err
 	}
-	scheduler.HoldTask(l.Project, l.ID)
+	scheduler.HoldTask(dir, l.Project, l.ID)
+	a.holdBook, a.held = dir, true
 	// Run and Portfolio mark the grant active before launching the goroutine.
 	// Synchronous callers can also claim a just-committed dispatch directly.
 	if _, loaded := a.active.LoadOrStore(l.Token, g); loaded && !a.active.CompareAndSwap(l.Token, true, g) {
@@ -133,16 +139,14 @@ func (g *leaseGuard) lose(err error) error {
 // closePinLocked closes the writer pin once and releases its task hold.
 // Caller holds lease.mu (or owns the guard before the renewer starts).
 func (a *attempt) closePinLocked() {
-	if a.lease.pin == nil {
-		return
+	if a.lease.pin != nil {
+		a.lease.pin.Close()
+		a.lease.pin = nil
 	}
-	a.lease.pin.Close()
-	a.lease.pin = nil
-	project := a.l.Project
-	if project == "" {
-		project = a.Project
+	if a.held {
+		scheduler.ReleaseTask(a.holdBook, a.l.Project, a.l.ID)
+		a.held = false
 	}
-	scheduler.ReleaseTask(project, a.l.ID)
 }
 
 func (a *attempt) closePin() {
@@ -226,7 +230,9 @@ func (a *attempt) checkLeaseLocked(renew bool) error {
 			v.Project != a.l.Project || v.Branch != a.l.Branch || v.Until != a.l.Until || v.Until <= s.Last {
 			return book.ErrDenied
 		}
-		if _, err := a.writerPin(v.ID, false); err != nil {
+		if dir, err := a.B.PinnedDir(); err != nil {
+			return err
+		} else if _, err := a.writerPin(dir, v.ID, false); err != nil {
 			return err
 		}
 		now := a.now()

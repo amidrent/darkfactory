@@ -291,12 +291,22 @@ func (e *Engine) intake() error {
 		return nil
 	})
 }
+
+// limits copies the configured policy and binds it to this Book's canonical
+// directory, so in-process task holds cannot cross independent Books.
+func (e *Engine) limits() scheduler.Limits {
+	l := e.Limits
+	if dir, err := e.B.PinnedDir(); err == nil {
+		l.BookDir = dir
+	}
+	return l
+}
 func (e *Engine) dispatch(free int, launch func(book.Lease)) error {
 	err := e.intake()
 	if err != nil {
 		return err
 	}
-	limits := e.Limits
+	limits := e.limits()
 	limits.FreeMiB = free
 	limits.Killed = e.stopped()
 	limits.Quota = e.quota()
@@ -359,6 +369,8 @@ type attempt struct {
 	reviewDiff       string
 	excluded         []string
 	headlessRotated  bool
+	holdBook         string
+	held             bool
 }
 
 func (a *attempt) change(kind string, finish bool, fn func(*book.Tx) error) error {
@@ -452,17 +464,20 @@ func (e *Engine) work(ctx context.Context, l book.Lease) error {
 	if project == "" {
 		project = e.Project
 	}
-	// Keep dispatch from minting another grant for this task until work and
-	// its writer pin have fully unwound. Reconcile and the scheduler see the
-	// same in-process guard.
-	scheduler.HoldTask(project, l.ID)
-	defer scheduler.ReleaseTask(project, l.ID)
+	// Keep the scheduler from minting another grant for this task until work
+	// has fully unwound. Reconcile independently observes the writer pin.
+	bookDir, err := e.B.PinnedDir()
+	if err != nil {
+		return err
+	}
+	scheduler.HoldTask(bookDir, project, l.ID)
+	defer scheduler.ReleaseTask(bookDir, project, l.ID)
 	s, err := e.B.View(0)
 	if err != nil {
 		return err
 	}
 	t := s.Tasks[l.ID]
-	a := attempt{Engine: e, ctx: ctx, l: l, t: t, request: s.Requests[t.Request], base: e.LastVerified}
+	a := attempt{Engine: e, ctx: ctx, l: l, t: t, request: s.Requests[t.Request], base: e.LastVerified, holdBook: bookDir}
 	if err = a.own(s); err != nil {
 		return err
 	}

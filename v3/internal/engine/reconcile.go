@@ -314,7 +314,9 @@ func (e *Engine) reconcilePass(spool string) (time.Duration, error) {
 		if _, active := e.active.Load(l.Token); active || l.Token != "" && (l.ID != id || l.Project != e.Project) {
 			continue
 		}
-		if _, err := e.writerPin(id, false); err != nil {
+		if dir, err := e.B.PinnedDir(); err != nil {
+			continue
+		} else if _, err := e.writerPin(dir, id, false); err != nil {
 			continue // Includes a paused controller using another Book handle.
 		}
 		scheduler.FenceGrant(l)
@@ -356,7 +358,11 @@ func (e *Engine) reconcilePass(spool string) (time.Duration, error) {
 				slices.ContainsFunc(ready[id], func(o runObservation) bool { return x.Runs[o.run.ID] != o.run }) {
 				continue // the observation no longer describes this writer
 			}
-			if _, err := e.writerPin(id, false); err != nil {
+			dir, dirErr := e.B.PinnedDir()
+			if dirErr != nil {
+				continue
+			}
+			if _, err := e.writerPin(dir, id, false); err != nil {
 				continue
 			}
 			if err := e.expire(x, t, l, ready[id]); err != nil {

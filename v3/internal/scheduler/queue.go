@@ -31,9 +31,11 @@ var grants sync.Map // token -> *grant; consumed once, never a renewal cache
 
 // In-process attempt holds prevent the scheduler from minting a fresh lease
 // for a task whose writer pin or work goroutine has not finished unwinding.
-// Both Engine and Portfolio share this process-wide projection.
+// The canonical Book directory scopes each hold, so independent Books running
+// the same (Project, ID) never fence each other while multiple handles to one
+// Book share the same identity.
 type taskHold struct {
-	Project, ID string
+	Book, Project, ID string
 }
 
 var taskHolds struct {
@@ -41,24 +43,24 @@ var taskHolds struct {
 	m map[taskHold]int
 }
 
-func HoldTask(project, id string) {
-	if project == "" || id == "" {
+func HoldTask(book, project, id string) {
+	if book == "" || project == "" || id == "" {
 		return
 	}
 	taskHolds.Lock()
 	if taskHolds.m == nil {
 		taskHolds.m = make(map[taskHold]int)
 	}
-	taskHolds.m[taskHold{project, id}]++
+	taskHolds.m[taskHold{book, project, id}]++
 	taskHolds.Unlock()
 }
 
-func ReleaseTask(project, id string) {
-	if project == "" || id == "" {
+func ReleaseTask(book, project, id string) {
+	if book == "" || project == "" || id == "" {
 		return
 	}
 	taskHolds.Lock()
-	k := taskHold{project, id}
+	k := taskHold{book, project, id}
 	if taskHolds.m[k] <= 1 {
 		delete(taskHolds.m, k)
 	} else {
@@ -67,14 +69,39 @@ func ReleaseTask(project, id string) {
 	taskHolds.Unlock()
 }
 
-func taskBusy(project, id string) bool {
+// TaskHeld reports an exact in-process writer hold for one Book identity.
+func TaskHeld(book, project, id string) bool {
+	if book == "" || project == "" || id == "" {
+		return false
+	}
+	taskHolds.Lock()
+	held := taskHolds.m[taskHold{book, project, id}] > 0
+	taskHolds.Unlock()
+	return held
+}
+
+func taskBusy(l Limits, project, id string) bool {
 	if project == "" || id == "" {
 		return false
 	}
 	taskHolds.Lock()
-	busy := taskHolds.m[taskHold{project, id}] > 0
-	taskHolds.Unlock()
-	return busy
+	defer taskHolds.Unlock()
+	if l.BookDir != "" {
+		return taskHolds.m[taskHold{l.BookDir, project, id}] > 0
+	}
+	// Portfolio assembles Limits from the fleet manifest without a Book key.
+	// An unknown Book on a live dispatcher (readiness callbacks present) fails
+	// closed against any matching in-process hold; observational projections
+	// carry no callbacks and never consult runtime holds.
+	if l.ProjectReady == nil && l.Stage3Ready == nil && l.QuotaReady == nil {
+		return false
+	}
+	for k, n := range taskHolds.m {
+		if n > 0 && k.Project == project && k.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 func TakeGrant(l book.Lease) (time.Time, error) {
@@ -111,6 +138,7 @@ type Limits struct {
 	Slots, FreeMiB, SlotMiB int
 	Killed                  bool
 	Quota                   map[string]int
+	BookDir                 string                           `json:"-" yaml:"-"`
 	ProjectReady            func(string) bool                `json:"-" yaml:"-"`
 	QuotaReady              func(book.Task) bool             `json:"-" yaml:"-"`
 	Stage3Ready             func(book.State, book.Task) bool `json:"-" yaml:"-"`
@@ -197,7 +225,7 @@ func Rank(s book.State, l Limits) []book.Candidate {
 			r.Blocked = "ram"
 		case n >= l.Slots || used[t.Project] >= s.Projects[t.Project].Slots:
 			r.Blocked = "slots"
-		case t.Branch == "" || locked[[2]string{t.Project, t.Branch}] || s.Leases[id].Token != "" || taskBusy(t.Project, t.ID):
+		case t.Branch == "" || locked[[2]string{t.Project, t.Branch}] || s.Leases[id].Token != "" || taskBusy(l, t.Project, t.ID):
 			r.Blocked = "writer"
 		case l.QuotaReady != nil && !l.QuotaReady(t):
 			r.Blocked = "quota"

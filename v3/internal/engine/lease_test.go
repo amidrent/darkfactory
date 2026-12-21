@@ -54,7 +54,7 @@ func leaseAttempt(t *testing.T, b *book.Book, tree, sha string) *attempt {
 	var l book.Lease
 	if err := b.Change(0, "dispatch", func(x *book.Tx) error {
 		var err error
-		l, err = scheduler.Tick(x, e.Limits, "T01")
+		l, err = scheduler.Tick(x, e.limits(), "T01")
 		return err
 	}); err != nil {
 		t.Fatal(err)
@@ -294,7 +294,7 @@ func TestLeaseFinishClosesPinBeforeRedispatch(t *testing.T) {
 			var l1 book.Lease
 			if err := b.Change(0, "dispatch", func(x *book.Tx) error {
 				var err error
-				l1, err = scheduler.TickProject(x, e.Limits, e.Project)
+				l1, err = scheduler.TickProject(x, e.limits(), e.Project)
 				return err
 			}); err != nil || l1.Token == "" {
 				t.Fatal("initial dispatch", l1, err)
@@ -326,7 +326,7 @@ func TestLeaseFinishClosesPinBeforeRedispatch(t *testing.T) {
 			var l2 book.Lease
 			if err := b.Change(0, "dispatch", func(x *book.Tx) error {
 				var err error
-				l2, err = scheduler.TickProject(x, e.Limits, e.Project)
+				l2, err = scheduler.TickProject(x, e.limits(), e.Project)
 				return err
 			}); err != nil {
 				t.Fatal("redispatch", err)
@@ -340,6 +340,7 @@ func TestLeaseFinishClosesPinBeforeRedispatch(t *testing.T) {
 				t.Fatalf("redispatch self-contended on the prior writer pin: %v", err)
 			}
 			stop2 := a2.keepAlive()
+			defer stop2()
 			if err := a2.change("done", true, func(x *book.Tx) error {
 				task := x.Tasks["T01"]
 				task.Status = "done"
@@ -369,7 +370,7 @@ func TestLeaseDispatchSkipsHeldWriterPin(t *testing.T) {
 	var l1 book.Lease
 	if err := b.Change(0, "dispatch", func(x *book.Tx) error {
 		var err error
-		l1, err = scheduler.TickProject(x, e.Limits, e.Project)
+		l1, err = scheduler.TickProject(x, e.limits(), e.Project)
 		return err
 	}); err != nil || l1.Token == "" {
 		t.Fatal("initial dispatch", l1, err)
@@ -380,6 +381,10 @@ func TestLeaseDispatchSkipsHeldWriterPin(t *testing.T) {
 		t.Fatal("own first attempt", err)
 	}
 	stop1 := a1.keepAlive()
+	defer stop1()
+	if !scheduler.TaskHeld(e.limits().BookDir, e.Project, "T01") {
+		t.Fatal("own did not register the task hold under its Book")
+	}
 	// Simulate another transaction making T01 runnable while a1 still holds
 	// its in-process writer pin.
 	leaseChange(t, b, func(x *book.Tx) {
@@ -393,7 +398,7 @@ func TestLeaseDispatchSkipsHeldWriterPin(t *testing.T) {
 	var skipped book.Lease
 	if err := b.Change(0, "dispatch", func(x *book.Tx) error {
 		var err error
-		skipped, err = scheduler.TickProject(x, e.Limits, e.Project)
+		skipped, err = scheduler.TickProject(x, e.limits(), e.Project)
 		return err
 	}); err != nil {
 		t.Fatal("dispatch while held", err)
@@ -402,10 +407,13 @@ func TestLeaseDispatchSkipsHeldWriterPin(t *testing.T) {
 		t.Fatalf("minted a lease while the prior writer pin was held: %+v", skipped)
 	}
 	stop1()
+	if scheduler.TaskHeld(e.limits().BookDir, e.Project, "T01") {
+		t.Fatal("task hold survived writer pin release")
+	}
 	var l2 book.Lease
 	if err := b.Change(0, "dispatch", func(x *book.Tx) error {
 		var err error
-		l2, err = scheduler.TickProject(x, e.Limits, e.Project)
+		l2, err = scheduler.TickProject(x, e.limits(), e.Project)
 		return err
 	}); err != nil || l2.ID != "T01" || l2.Token == "" {
 		t.Fatal("dispatch after pin release", l2, err)
@@ -416,6 +424,7 @@ func TestLeaseDispatchSkipsHeldWriterPin(t *testing.T) {
 		t.Fatal("own after pin release", err)
 	}
 	stop2 := a2.keepAlive()
+	defer stop2()
 	if err := a2.change("done", true, func(x *book.Tx) error {
 		task := x.Tasks["T01"]
 		task.Status = "done"
@@ -427,6 +436,88 @@ func TestLeaseDispatchSkipsHeldWriterPin(t *testing.T) {
 	stop2()
 	if sf := dispatchState(t, b); sf.Leases["T01"].Token != "" || sf.Tasks["T01"].Status != "done" {
 		t.Fatalf("stranded lease or unfinished task: lease=%+v task=%+v", sf.Leases["T01"], sf.Tasks["T01"])
+	}
+}
+
+func TestTaskHoldsScopedByBookIdentity(t *testing.T) {
+	dirA, dirB := t.TempDir(), t.TempDir()
+	bA := leaseBook(t, dirA)
+	bB := leaseBook(t, dirB)
+	pathA := filepath.Join(dirA, "data", "book.db")
+	bA2, err := book.OpenExisting(pathA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { bA2.Close() })
+	policy := Policy{Project: "demo", Machine: "lab", Seats: []runtime.Seat{agentB, agentA},
+		Limits: scheduler.Limits{Slots: 2, SlotMiB: 1, FreeMiB: 8, Quota: map[string]int{key(agentB): 90, key(agentA): 80}}}
+	eA := &Engine{B: bA, Policy: policy}
+	eB := &Engine{B: bB, Policy: policy}
+	eA2 := &Engine{B: bA2, Policy: policy}
+	seed := func(b *book.Book) {
+		leaseChange(t, b, func(x *book.Tx) {
+			x.Put(book.Project{ID: "demo", Slots: 2})
+			x.Put(book.Task{ID: "T01", Role: "worker", Branch: "branch", Project: "demo", Status: "queued", SHA: strings.Repeat("a", 40)})
+		})
+	}
+	seed(bA)
+	seed(bB)
+	keyA, keyB, keyA2 := eA.limits().BookDir, eB.limits().BookDir, eA2.limits().BookDir
+	if keyA == "" || keyB == "" || keyA != keyA2 || keyA == keyB {
+		t.Fatalf("book identity not canonical: A=%q A2=%q B=%q", keyA, keyA2, keyB)
+	}
+	scheduler.HoldTask(keyA, "demo", "T01")
+	t.Cleanup(func() { scheduler.ReleaseTask(keyA, "demo", "T01") })
+	// Book A is fenced through either handle; independent Book B is not.
+	if rows := scheduler.Rank(dispatchState(t, bA), eA.limits()); len(rows) != 1 || rows[0].Blocked != "writer" {
+		t.Fatalf("Book A hold did not block its own writer: %+v", rows)
+	}
+	if rows := scheduler.Rank(dispatchState(t, bA2), eA2.limits()); len(rows) != 1 || rows[0].Blocked != "writer" {
+		t.Fatalf("Book A hold not shared by a second handle: %+v", rows)
+	}
+	if rows := scheduler.Rank(dispatchState(t, bB), eB.limits()); len(rows) != 1 || rows[0].Blocked != "" {
+		t.Fatalf("Book A hold blocked independent Book B: %+v", rows)
+	}
+	// Book B dispatches demo/T01 while both handles of Book A stay fenced.
+	if err := bB.Change(0, "dispatch", func(x *book.Tx) error {
+		l, err := scheduler.TickProject(x, eB.limits(), "demo")
+		if err != nil || l.ID != "T01" || l.Token == "" {
+			return fmt.Errorf("Book B dispatch failed: %+v %w", l, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		b *book.Book
+		e *Engine
+	}{"A": {bA, eA}, "A2": {bA2, eA2}} {
+		if err := tc.b.Change(0, "dispatch", func(x *book.Tx) error {
+			l, err := scheduler.TickProject(x, tc.e.limits(), "demo")
+			if err != nil || l.ID != "" || l.Token != "" {
+				return fmt.Errorf("%s dispatched held task: %+v %w", name, l, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Releasing Book A's hold makes both handles dispatchable again.
+	scheduler.ReleaseTask(keyA, "demo", "T01")
+	if rows := scheduler.Rank(dispatchState(t, bA), eA.limits()); len(rows) != 1 || rows[0].Blocked != "" {
+		t.Fatalf("Book A stayed blocked after release: %+v", rows)
+	}
+	if rows := scheduler.Rank(dispatchState(t, bA2), eA2.limits()); len(rows) != 1 || rows[0].Blocked != "" {
+		t.Fatalf("Book A second handle stayed blocked after release: %+v", rows)
+	}
+	if err := bA2.Change(0, "dispatch", func(x *book.Tx) error {
+		l, err := scheduler.TickProject(x, eA2.limits(), "demo")
+		if err != nil || l.ID != "T01" || l.Token == "" || l.Project != "demo" {
+			return fmt.Errorf("released Book A did not dispatch: %+v %w", l, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 
