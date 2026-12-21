@@ -587,7 +587,16 @@ func (c usageCapture) lockClaims(create bool) (*sessionClaims, error) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	if err != nil || claims.read(c, fresh) != nil {
+	if err != nil {
+		claims.Close()
+		return nil, usage.ErrUntrusted
+	}
+	if claims.read(c, fresh) != nil {
+		if fresh {
+			if info, statErr := claims.Stat(); statErr == nil && info.Mode().IsRegular() && info.Size() == 0 {
+				claims.discardFresh()
+			}
+		}
 		claims.Close()
 		return nil, usage.ErrUntrusted
 	}

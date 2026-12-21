@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -493,6 +494,46 @@ func TestUsageFailedReservationCleansFreshClaim(t *testing.T) {
 				t.Fatalf("subsequent valid reservation could not seal: %v", err)
 			}
 		})
+	}
+}
+
+func TestUsageFreshClaimInvalidAfterLockIsRemoved(t *testing.T) {
+	e := usageTestHost(t, func(p *usagePacket, signer *usage.Signer) []byte {
+		if p.Op == "open" {
+			p.Scope.Session = "umask-session"
+			return nil
+		}
+		return usageJSONL(p, signer)
+	})
+	job := testPiTicket(t).Job
+	home := t.TempDir()
+	open := func(id string) (*usageCapture, error) {
+		j := job
+		j.ID = id
+		tk := usageTicketAt(t, j, Interactive{Machine: "external", ExternalSandbox: true}, 0)
+		return startUsage(t.Context(), tk, home)
+	}
+	claim := filepath.Join(e.dir, "session-"+usageHash([2]string{"pi", "umask-session"}))
+	// Process-wide umask: no t.Parallel here. 0277 yields 0400 on O_CREAT,
+	// so privateBytes rejects the fresh claim after LOCK_EX succeeds.
+	old := syscall.Umask(0o277)
+	defer syscall.Umask(old)
+	if c, err := open("blocked"); c != nil || !errors.Is(err, usage.ErrUntrusted) {
+		syscall.Umask(old)
+		t.Fatalf("untrusted fresh claim accepted: %v, %v", c, err)
+	}
+	if _, err := os.Stat(claim); !os.IsNotExist(err) {
+		syscall.Umask(old)
+		t.Fatalf("fresh claim survived post-lock validation failure: %v", err)
+	}
+	syscall.Umask(old)
+	valid, err := open("after")
+	usageMust(t, err)
+	if valid == nil {
+		t.Fatal("subsequent reservation missing after invalid claim cleanup")
+	}
+	if _, err := valid.seal(binding{"tvalid", 1}); err != nil {
+		t.Fatalf("subsequent reservation could not seal: %v", err)
 	}
 }
 
