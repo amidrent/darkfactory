@@ -4,9 +4,9 @@
 // receipt written here; it never writes backups or auto-learns baseline pins.
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { constants, createReadStream } from 'node:fs';
-import { chmod, copyFile, link, lstat, mkdtemp, open, readFile, realpath, rename, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { chmod, copyFile, link, lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync, backup } from 'node:sqlite';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
@@ -14,7 +14,8 @@ import { decodeLedgerLine } from '../../board_pipeline/decision-ledger.mjs';
 import { inside } from '../../board_pipeline/fs-safe.mjs';
 
 export const LEDGER_RECEIPT_FILE = 'restore-receipt.json';
-export const LEDGER_RECEIPT_KEY_FILE = 'receipt.key';
+export const LEDGER_RECEIPT_KEY_FILE = 'ledger-drill.key';
+export const DEFAULT_RECEIPT_KEY_PATH = join(homedir(), '.config', 'darkfactory', LEDGER_RECEIPT_KEY_FILE);
 // Daily timer plus jitter and one missed hour: a stopped drill turns red, not green.
 export const LEDGER_RECEIPT_MAX_AGE_MS = 26 * 60 * 60 * 1000;
 const RECEIPT_SCHEMA = 'df-ledger-restore.v1';
@@ -55,8 +56,9 @@ const exclusiveCopy = (from, to) => copyFile(from, to, constants.COPYFILE_EXCL);
 
 function receiptPayload(receipt) {
   return JSON.stringify({
-    schema: receipt.schema, kind: receipt.kind, verifiedAt: receipt.verifiedAt, integrity: receipt.integrity,
-    rowCount: receipt.rowCount, tipHash: receipt.tipHash, artifact: receipt.artifact, sha256: receipt.sha256,
+    schema: receipt.schema, kind: receipt.kind, sourcePath: receipt.sourcePath, verifiedAt: receipt.verifiedAt,
+    integrity: receipt.integrity, rowCount: receipt.rowCount, tipHash: receipt.tipHash, artifact: receipt.artifact,
+    sha256: receipt.sha256,
   });
 }
 const receiptMac = (receipt, key) => createHmac('sha256', key).update(receiptPayload(receipt)).digest('hex');
@@ -78,26 +80,48 @@ async function readPrivateFile(path, maxBytes, errorCode) {
   } finally { await handle.close(); }
 }
 
-async function readReceiptKey(backupDir, errorCode) {
+async function readReceiptKey(keyPath, errorCode, { allowMissing = false } = {}) {
   let handle;
   try {
-    handle = await open(join(backupDir, LEDGER_RECEIPT_KEY_FILE), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch {
+    handle = await open(keyPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    if (allowMissing && error.code === 'ENOENT') return null;
     fail(errorCode);
   }
   try {
     const stat = await handle.stat();
-    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o777) !== 0o600 || stat.size < 16 || stat.size > 64) {
+    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o777) !== 0o600 || stat.size !== 32) {
       fail(errorCode);
     }
     return await handle.readFile();
   } finally { await handle.close(); }
 }
 
-async function writeReceiptKey(backupDir) {
-  const path = join(backupDir, LEDGER_RECEIPT_KEY_FILE);
-  const temporary = join(backupDir, `.${LEDGER_RECEIPT_KEY_FILE}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
+function resolveReceiptKeyPath(backupDir, receiptKeyPath) {
+  const requested = receiptKeyPath ?? process.env.DF_LEDGER_RECEIPT_KEY ?? DEFAULT_RECEIPT_KEY_PATH;
+  if (typeof requested !== 'string' || !requested.startsWith('/') || requested.split('/').includes('..') ||
+      /[\x00-\x1f]/.test(requested)) fail('ledger_receipt_key_invalid');
+  const keyPath = resolve(requested);
+  if (inside(backupDir, keyPath)) fail('ledger_receipt_key_invalid');
+  return keyPath;
+}
+
+async function ensureReceiptKey(backupDir, receiptKeyPath) {
+  const keyPath = resolveReceiptKeyPath(backupDir, receiptKeyPath);
+  const existing = await readReceiptKey(keyPath, 'ledger_receipt_key_invalid', { allowMissing: true });
+  if (existing) return existing;
+  const directory = dirname(keyPath);
+  try {
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    const dirStat = await lstat(directory);
+    if (!dirStat.isDirectory() || dirStat.uid !== process.getuid() || await realpath(directory) !== directory ||
+        inside(backupDir, join(directory, basename(keyPath)))) fail('ledger_receipt_key_invalid');
+  } catch (error) {
+    if (error instanceof DrillError) throw error;
+    fail('ledger_receipt_key_invalid');
+  }
   const key = randomBytes(32);
+  const temporary = join(directory, `.${basename(keyPath)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
   let handle;
   try {
     handle = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
@@ -106,11 +130,12 @@ async function writeReceiptKey(backupDir) {
     await handle.close();
     handle = undefined;
     try {
-      await link(temporary, path);
-      await sync(backupDir);
+      await link(temporary, keyPath);
+      await sync(directory);
     } catch (error) {
-      if (error.code === 'EEXIST') return readReceiptKey(backupDir, 'ledger_receipt_key_invalid');
-      fail('ledger_receipt_key_invalid');
+      if (error.code !== 'EEXIST') fail('ledger_receipt_key_invalid');
+      const raced = await readReceiptKey(keyPath, 'ledger_receipt_key_invalid');
+      if (raced) return raced;
     }
     return key;
   } catch (error) {
@@ -122,11 +147,32 @@ async function writeReceiptKey(backupDir) {
   }
 }
 
-async function writeSignedReceipt(backupDir, receipt) {
+export async function validateLedgerPaths(sourcePath, backupDir) {
+  if (typeof sourcePath !== 'string' || !sourcePath.startsWith('/') || sourcePath.split('/').includes('..') ||
+      typeof backupDir !== 'string' || !backupDir.startsWith('/') || backupDir.split('/').includes('..')) {
+    fail('ledger_backup_paths_invalid');
+  }
+  let target, source, canonicalSource, canonicalTarget;
+  try {
+    target = await lstat(backupDir);
+    source = await lstat(sourcePath);
+    canonicalSource = await realpath(sourcePath);
+    canonicalTarget = await realpath(backupDir);
+  } catch { fail('ledger_backup_paths_invalid'); }
+  if (canonicalSource !== sourcePath || canonicalTarget !== backupDir || !source.isFile() ||
+      !target.isDirectory() || target.uid !== process.getuid() || (target.mode & 0o077) ||
+      source.dev === target.dev ||
+      inside(dirname(sourcePath), backupDir) || inside(backupDir, dirname(sourcePath))) {
+    fail('ledger_backup_paths_invalid');
+  }
+  return { sourcePath, backupDir };
+}
+
+async function writeSignedReceipt(backupDir, receipt, { receiptKeyPath } = {}) {
   const target = await lstat(backupDir);
   if (!target.isDirectory() || target.uid !== process.getuid() || (target.mode & 0o077) ||
       await realpath(backupDir) !== backupDir) fail('ledger_backup_paths_invalid');
-  const key = await writeReceiptKey(backupDir);
+  const key = await ensureReceiptKey(backupDir, receiptKeyPath);
   const signed = { ...receipt, auth: { alg: 'hmac-sha256', mac: receiptMac(receipt, key) } };
   const temporary = join(backupDir, `.${LEDGER_RECEIPT_FILE}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
   let handle;
@@ -167,14 +213,13 @@ async function verifyArtifact(backupDir, artifact, expectedSha) {
   } finally { await handle.close(); }
 }
 
-export async function verifyLedgerReceipt(backupDir, { now = Date.now, maxAgeMs = LEDGER_RECEIPT_MAX_AGE_MS } = {}) {
+export async function verifyLedgerReceipt(backupDir, { now = Date.now, maxAgeMs = LEDGER_RECEIPT_MAX_AGE_MS, sourcePath, receiptKeyPath } = {}) {
   if (typeof backupDir !== 'string' || !backupDir.startsWith('/') || !Number.isSafeInteger(maxAgeMs) || maxAgeMs <= 0) {
     fail('ledger_backup_paths_invalid');
   }
-  let target;
-  try { target = await lstat(backupDir); } catch { fail('ledger_backup_paths_invalid'); }
-  if (!target.isDirectory() || target.uid !== process.getuid() || (target.mode & 0o077) ||
-      await realpath(backupDir) !== backupDir) fail('ledger_backup_paths_invalid');
+  await validateLedgerPaths(sourcePath, backupDir);
+  const canonicalSourcePath = sourcePath;
+  const keyPath = resolveReceiptKeyPath(backupDir, receiptKeyPath);
   let text;
   try {
     ({ text } = await readPrivateFile(join(backupDir, LEDGER_RECEIPT_FILE), 16384, 'ledger_restore_receipt_invalid'));
@@ -184,14 +229,16 @@ export async function verifyLedgerReceipt(backupDir, { now = Date.now, maxAgeMs 
   }
   let raw;
   try { raw = JSON.parse(text); } catch { fail('ledger_restore_receipt_invalid'); }
-  const { schema, kind, integrity, rowCount, tipHash, sha256, artifact, verifiedAt, auth } = raw ?? {};
+  const { schema, kind, sourcePath: receiptSourcePath, integrity, rowCount, tipHash, sha256, artifact, verifiedAt, auth } = raw ?? {};
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || schema !== RECEIPT_SCHEMA || kind !== 'decision-ledger' ||
+      typeof receiptSourcePath !== 'string' || !receiptSourcePath.startsWith('/') ||
       integrity !== 'ok' || !Number.isSafeInteger(rowCount) || rowCount < 0 || typeof sha256 !== 'string' || !hex64.test(sha256) ||
       (rowCount === 0 ? tipHash !== null : typeof tipHash !== 'string' || !hex64.test(tipHash)) ||
       typeof artifact !== 'string' || !artifact.startsWith('/') || typeof verifiedAt !== 'string' ||
       !Number.isFinite(Date.parse(verifiedAt)) || !auth || auth.alg !== 'hmac-sha256' ||
       typeof auth.mac !== 'string' || !hex64.test(auth.mac)) fail('ledger_restore_receipt_invalid');
-  const key = await readReceiptKey(backupDir, 'ledger_restore_receipt_unauthenticated');
+  if (receiptSourcePath !== canonicalSourcePath) fail('ledger_restore_receipt_invalid');
+  const key = await readReceiptKey(keyPath, 'ledger_restore_receipt_unauthenticated');
   const actual = Buffer.from(receiptMac(raw, key), 'hex');
   const expected = Buffer.from(auth.mac, 'hex');
   if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) fail('ledger_restore_receipt_unauthenticated');
@@ -201,21 +248,13 @@ export async function verifyLedgerReceipt(backupDir, { now = Date.now, maxAgeMs 
   if (!Number.isFinite(age) || age < 0) fail('ledger_restore_receipt_invalid');
   if (age > maxAgeMs) fail('ledger_restore_receipt_stale');
   await verifyArtifact(backupDir, artifact, sha256);
-  return { schema, kind, verifiedAt, integrity, rowCount, tipHash, artifact, sha256 };
+  return { schema, kind, sourcePath: receiptSourcePath, verifiedAt, integrity, rowCount, tipHash, artifact, sha256 };
 }
 
 export async function drillLedger(entry, db, { copyToTarget = exclusiveCopy, now = Date.now } = {}) {
+  if (!entry || typeof entry !== 'object' || entry.kind !== 'decision-ledger') fail('ledger_backup_paths_invalid');
   const { path, backupDir } = entry;
-  let target, source;
-  try {
-    target = await lstat(backupDir);
-    source = await lstat(path);
-  } catch { fail('ledger_backup_paths_invalid'); }
-  if (entry.kind !== 'decision-ledger' || await realpath(path) !== path || !source.isFile() || source.dev === target.dev ||
-      await realpath(backupDir) !== backupDir || !target.isDirectory() || target.uid !== process.getuid() ||
-      (target.mode & 0o077) || inside(dirname(path), backupDir) || inside(backupDir, dirname(path))) {
-    fail('ledger_backup_paths_invalid');
-  }
+  await validateLedgerPaths(path, backupDir);
   const stage = await mkdtemp(join(tmpdir(), 'df-snapshot-'));
   let destination;
   try {
@@ -255,7 +294,7 @@ export async function drillLedger(entry, db, { copyToTarget = exclusiveCopy, now
       } finally { check.close(); }
       if (sha256 !== await digest(snapshot) || !matches(ledgerAnchor(db), expected)) fail('ledger_restore_stale');
     } finally { await rm(verification, { recursive: true, force: true }); }
-    return { schema: RECEIPT_SCHEMA, kind: entry.kind, verifiedAt: new Date(now()).toISOString(),
+    return { schema: RECEIPT_SCHEMA, kind: entry.kind, sourcePath: path, verifiedAt: new Date(now()).toISOString(),
       integrity: 'ok', ...expected, artifact, sha256 };
   } catch (error) {
     if (destination) await rm(destination, { recursive: true, force: true });
@@ -263,29 +302,29 @@ export async function drillLedger(entry, db, { copyToTarget = exclusiveCopy, now
   } finally { await rm(stage, { recursive: true, force: true }); }
 }
 
-export async function runLedgerDrill({ baseline, now = Date.now, copyToTarget } = {}) {
-  if (!baseline || typeof baseline !== 'object' || Array.isArray(baseline) ||
-      baseline.schema !== 'df-sec-baseline.v1' || !Array.isArray(baseline.sqlite)) {
-    fail('ledger_backup_baseline_invalid');
-  }
-  const entries = [];
-  for (const entry of baseline.sqlite) {
-    if (entry && typeof entry === 'object' && !Array.isArray(entry) &&
-        entry.backupDir === undefined && entry.kind === undefined) continue;
-    entries.push(entry);
-  }
+export async function runLedgerDrill({ baseline, now = Date.now, copyToTarget, receiptKeyPath } = {}) {
+  // Lazy import avoids a top-level cycle with the read-only watcher consuming this module.
+  const { validateBaseline } = await import('../df-sec-watch.mjs');
+  let checked;
+  try { checked = validateBaseline(baseline); } catch { fail('ledger_backup_baseline_invalid'); }
+  const entries = checked.sqlite.filter(entry => entry.backupDir !== undefined || entry.kind !== undefined);
   const results = [];
   for (const entry of entries) {
     let db;
     try {
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry) || entry.kind !== 'decision-ledger' ||
-          typeof entry.path !== 'string' || !entry.path.startsWith('/') ||
-          typeof entry.backupDir !== 'string' || !entry.backupDir.startsWith('/')) {
-        fail('ledger_backup_paths_invalid');
-      }
+      if (entry.kind !== 'decision-ledger') fail('ledger_backup_paths_invalid');
+      resolveReceiptKeyPath(entry.backupDir, receiptKeyPath);
       db = new DatabaseSync(entry.path, { readOnly: true });
       const receipt = await drillLedger(entry, db, { now, ...(copyToTarget && { copyToTarget }) });
-      const signed = await writeSignedReceipt(entry.backupDir, receipt);
+      let signed;
+      try { signed = await writeSignedReceipt(entry.backupDir, receipt, { receiptKeyPath }); }
+      catch (error) {
+        const artifactDir = dirname(receipt.artifact);
+        if (inside(entry.backupDir, artifactDir) && basename(artifactDir).startsWith('snapshot-')) {
+          await rm(artifactDir, { recursive: true, force: true });
+        }
+        throw error;
+      }
       results.push({ path: entry.path, ok: true, verifiedAt: signed.verifiedAt, rowCount: signed.rowCount,
         tipHash: signed.tipHash, sha256: signed.sha256 });
     } catch (error) {
@@ -299,19 +338,19 @@ export async function runLedgerDrill({ baseline, now = Date.now, copyToTarget } 
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  let json = false;
+  let json = process.argv.slice(2).includes('--json');
   try {
     const { values: v } = parseArgs({ allowPositionals: false, options: {
-      baseline: { type: 'string' }, json: { type: 'boolean' }, help: { type: 'boolean' },
+      baseline: { type: 'string' }, 'receipt-key': { type: 'string' }, json: { type: 'boolean' }, help: { type: 'boolean' },
     } });
     json = v.json === true;
-    if (v.help) console.log('ledger-backup --baseline sec-baseline.json [--json]');
+    if (v.help) console.log('ledger-backup --baseline sec-baseline.json [--receipt-key path] [--json]');
     else {
       if (!v.baseline) fail('ledger_backup_baseline_invalid');
       let baseline;
       try { baseline = JSON.parse(await readFile(v.baseline, 'utf8')); }
       catch { fail('ledger_backup_baseline_invalid'); }
-      const entries = await runLedgerDrill({ baseline });
+      const entries = await runLedgerDrill({ baseline, receiptKeyPath: v['receipt-key'] });
       const ok = entries.every(row => row.ok);
       const output = json ? JSON.stringify({ schema: 'df-ledger-drill-result.v1', ok, entries }) + '\n'
         : [`ledger-backup: ${ok ? 'ok' : 'failed'} (${entries.filter(row => row.ok).length}/${entries.length})`,

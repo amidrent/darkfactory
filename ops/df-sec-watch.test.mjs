@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { chmod, copyFile, mkdir, mkdtemp, open, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +15,11 @@ import { LEDGER_RECEIPT_FILE, LEDGER_RECEIPT_KEY_FILE, LEDGER_RECEIPT_MAX_AGE_MS
 
 const cli = fileURLToPath(new URL('./df-sec-watch.mjs', import.meta.url));
 const sha256 = value => createHash('sha256').update(value).digest('hex');
+const receiptPayload = r => JSON.stringify({ schema: r.schema, kind: r.kind, sourcePath: r.sourcePath,
+  verifiedAt: r.verifiedAt, integrity: r.integrity, rowCount: r.rowCount, tipHash: r.tipHash,
+  artifact: r.artifact, sha256: r.sha256 });
+const signReceipt = async (receipt, keyPath) => ({ ...receipt,
+  auth: { alg: 'hmac-sha256', mac: createHmac('sha256', await readFile(keyPath)).update(receiptPayload(receipt)).digest('hex') } });
 const emptyBaseline = () => ({ schema: 'df-sec-baseline.v1', network: { publicListeners: [] }, ssh: { directories: [], files: [] },
   secrets: [], gitCanon: [], sqlite: [] });
 async function fixture(t) {
@@ -165,6 +170,8 @@ test('user timer invokes only the read-only watch and has no installation side e
   assert.match(comments, /approved hash pins/i);
   assert.match(comments, /never auto-baseline/i);
   assert.equal(unit.includes('df-sec-baseline.v1'), true);
+  assert.match(comments, /ledger-drill\.key/i);
+  assert.match(comments, /outside backupDir/i);
   assert.match(timer, /^Unit=df-sec-watch.service$/m);
   assert.match(timer, /^OnCalendar=hourly$/m);
   assert.match(timer, /^Persistent=false$/m);
@@ -179,6 +186,9 @@ test('authorized ledger drill is separated from the read-only watch by its own t
   assert.match(service, /^ProtectSystem=strict$/m);
   assert.match(service, /^PrivateTmp=true$/m);
   assert.doesNotMatch(service, /@REPO@\/ops\/df-sec-watch\.mjs/);
+  const serviceComments = service.split('\n').filter(line => line.startsWith('#')).map(line => line.replace(/^#\s?/, '')).join(' ');
+  assert.match(serviceComments, /ledger-drill\.key/i);
+  assert.match(serviceComments, /outside backupDir/i);
   assert.match(timer, /^Unit=ledger-drill.service$/m);
   assert.match(timer, /^OnCalendar=/m);
   assert.match(timer, /^Persistent=true$/m);
@@ -401,6 +411,7 @@ test('enrolled ledger: read-only watch requires a fresh authenticated matching d
   const live = join(root, 'live'), target = await mkdtemp('/dev/shm/df-backup-');
   t.after(() => rm(target, { recursive: true, force: true }));
   await mkdir(live, { mode: 0o700 });
+  const keyPath = join(root, LEDGER_RECEIPT_KEY_FILE);
   const path = join(live, 'decisions.db');
   const writer = new DatabaseSync(path);
   t.after(() => writer.close());
@@ -411,8 +422,9 @@ test('enrolled ledger: read-only watch requires a fresh authenticated matching d
   const baseline = { ...emptyBaseline(), sqlite: [{ path, backupDir: target, kind: 'decision-ledger' }] };
   let clock = Date.now();
   const now = () => clock;
-  const run = (opts = {}, dryRun = false) => runSecurityWatch({ baseline, dryRun, collectOptions: { procNet: {}, now, ...opts } });
-  const drill = (opts = {}) => runLedgerDrill({ baseline, now, ...opts });
+  const run = (opts = {}, dryRun = false) => runSecurityWatch({ baseline, dryRun,
+    collectOptions: { procNet: {}, now, receiptKeyPath: keyPath, ...opts } });
+  const drill = (opts = {}) => runLedgerDrill({ baseline, now, receiptKeyPath: keyPath, ...opts });
 
   const missing = await run();
   assert.equal(missing.ok, false);
@@ -425,10 +437,11 @@ test('enrolled ledger: read-only watch requires a fresh authenticated matching d
 
   const emptyDrill = await drill();
   assert.deepEqual(emptyDrill.map(row => [row.ok, row.rowCount, row.tipHash]), [[true, 0, null]]);
-  const receiptPath = join(target, LEDGER_RECEIPT_FILE), keyPath = join(target, LEDGER_RECEIPT_KEY_FILE);
+  const receiptPath = join(target, LEDGER_RECEIPT_FILE);
   const emptyReceipt = JSON.parse(await readFile(receiptPath, 'utf8'));
   assert.equal(emptyReceipt.schema, 'df-ledger-restore.v1');
   assert.equal(emptyReceipt.kind, 'decision-ledger');
+  assert.equal(emptyReceipt.sourcePath, path);
   assert.equal(emptyReceipt.integrity, 'ok');
   assert.equal(emptyReceipt.auth.alg, 'hmac-sha256');
   assert.match(emptyReceipt.auth.mac, /^[0-9a-f]{64}$/);
@@ -439,6 +452,7 @@ test('enrolled ledger: read-only watch requires a fresh authenticated matching d
   assert.equal(first.ok, true);
   assert.equal('boardBackup' in first, false);
   const firstReceipt = first.observed.sqlite[0].restore;
+  assert.equal(firstReceipt.sourcePath, path);
   assert.equal(firstReceipt.rowCount, 0);
   assert.equal(firstReceipt.tipHash, null);
   assert.ok(firstReceipt.artifact.startsWith(target + '/'));
@@ -496,11 +510,11 @@ test('enrolled ledger: read-only watch requires a fresh authenticated matching d
   assert.equal((await drill())[0].ok, true);
   assert.equal((await run()).ok, true);
 
-  const future = await runSecurityWatch({ baseline, collectOptions: { procNet: {}, now: () => clock - 1000 } });
+  const future = await runSecurityWatch({ baseline, collectOptions: { procNet: {}, now: () => clock - 1000, receiptKeyPath: keyPath } });
   assert.equal(future.ok, false);
   assert.equal(future.observed.sqlite[0].restoreError, 'ledger_restore_receipt_invalid');
   const stale = await runSecurityWatch({ baseline, dryRun: true,
-    collectOptions: { procNet: {}, now: () => clock + LEDGER_RECEIPT_MAX_AGE_MS + 1 } });
+    collectOptions: { procNet: {}, now: () => clock + LEDGER_RECEIPT_MAX_AGE_MS + 1, receiptKeyPath: keyPath } });
   assert.equal(stale.ok, false);
   assert.equal(stale.observed.sqlite[0].restoreError, 'ledger_restore_receipt_stale');
 
@@ -525,12 +539,24 @@ test('enrolled ledger: read-only watch requires a fresh authenticated matching d
   assert.equal((await drill())[0].ok, true);
   assert.equal((await run()).ok, true);
 
-  baseline.sqlite[0].backupDir = join(root, 'same-disk');
-  await mkdir(baseline.sqlite[0].backupDir, { mode: 0o700 });
+  const sameDisk = join(root, 'same-disk');
+  await mkdir(sameDisk, { mode: 0o700 });
+  // Place a valid, correctly re-signed receipt and artifact on the same filesystem as the live ledger.
+  const liveReceipt = JSON.parse(await readFile(receiptPath, 'utf8'));
+  await mkdir(join(sameDisk, 'snapshot-copy'), { mode: 0o700 });
+  const copiedArtifact = join(sameDisk, 'snapshot-copy', 'ledger.db');
+  await copyFile(liveReceipt.artifact, copiedArtifact);
+  await chmod(copiedArtifact, 0o600);
+  const copiedReceipt = await signReceipt({ ...liveReceipt, artifact: copiedArtifact,
+    sha256: sha256(await readFile(copiedArtifact)) }, keyPath);
+  await writeFile(join(sameDisk, LEDGER_RECEIPT_FILE), `${JSON.stringify(copiedReceipt)}\n`, { mode: 0o600 });
+  baseline.sqlite[0].backupDir = sameDisk;
   const sameDiskDrill = await drill();
   assert.equal(sameDiskDrill[0].ok, false);
   assert.equal(sameDiskDrill[0].code, 'ledger_backup_paths_invalid');
-  assert.equal((await run()).ok, false);
+  const sameDiskWatch = await run();
+  assert.equal(sameDiskWatch.ok, false);
+  assert.equal(sameDiskWatch.observed.sqlite[0].restoreError, 'ledger_backup_paths_invalid');
   baseline.sqlite[0].backupDir = join(root, 'unmounted');
   assert.equal((await run()).ok, false);
   baseline.sqlite[0].backupDir = target;
@@ -567,18 +593,19 @@ test('clean dry-run oneshot consumes a valid drill receipt and altered private p
   const baseline = { ...emptyBaseline(),
     ssh: { directories: [{ path: sshDir }], files: [{ path: knownHosts, sha256: sha256(pinnedHosts), mode: '0600' }] },
     sqlite: [{ path: dbPath, backupDir: target, kind: 'decision-ledger' }] };
+  const keyPath = join(root, LEDGER_RECEIPT_KEY_FILE);
   const baselinePath = join(root, 'sec-baseline.json');
   await writeFile(baselinePath, JSON.stringify(baseline));
   const procRoot = join(root, 'proc'), netDir = join(procRoot, 'net');
   await mkdir(netDir, { recursive: true });
   for (const name of ['tcp', 'tcp6', 'udp', 'udp6']) await writeFile(join(netDir, name), '');
-  const watchArgs = [cli, '--baseline', baselinePath, '--proc-root', procRoot, '--dry-run', '--json'];
+  const watchArgs = [cli, '--baseline', baselinePath, '--proc-root', procRoot, '--receipt-key', keyPath, '--dry-run', '--json'];
   const missing = spawnSync(process.execPath, watchArgs, { encoding: 'utf8' });
   assert.equal(missing.status, 2, missing.stderr);
   assert.equal(JSON.parse(missing.stdout).observed.sqlite[0].restoreError, 'ledger_restore_receipt_missing');
 
   const drillCli = fileURLToPath(new URL('./local/ledger-backup.mjs', import.meta.url));
-  const drilled = spawnSync(process.execPath, [drillCli, '--baseline', baselinePath, '--json'], { encoding: 'utf8' });
+  const drilled = spawnSync(process.execPath, [drillCli, '--baseline', baselinePath, '--receipt-key', keyPath, '--json'], { encoding: 'utf8' });
   assert.equal(drilled.status, 0, drilled.stdout + drilled.stderr);
   const drillResult = JSON.parse(drilled.stdout);
   assert.equal(drillResult.ok, true);
@@ -643,4 +670,190 @@ test('drifted real git canon remains pinned after repeated CLI audits', async t 
     assert.equal(JSON.parse(result.stdout).alerts[0].type, 'git_canon_commit_drift');
     assert.deepEqual(JSON.parse(await readFile(file)), baseline);
   }
+});
+
+test('receipts bind to their enrolled source ledger and duplicate backupDir is rejected', async t => {
+  const root = await fixture(t);
+  const liveA = join(root, 'live-a'), liveB = join(root, 'live-b');
+  await mkdir(liveA, { mode: 0o700 });
+  await mkdir(liveB, { mode: 0o700 });
+  const pathA = join(liveA, 'decisions.db'), pathB = join(liveB, 'decisions.db');
+  for (const path of [pathA, pathB]) {
+    const db = new DatabaseSync(path);
+    db.exec('PRAGMA journal_mode=WAL; CREATE TABLE ledger_records(line TEXT NOT NULL)');
+    db.close();
+  }
+  const targetA = await mkdtemp('/dev/shm/df-backup-'), targetB = await mkdtemp('/dev/shm/df-backup-');
+  t.after(async () => {
+    await rm(targetA, { recursive: true, force: true });
+    await rm(targetB, { recursive: true, force: true });
+  });
+  const keyPath = join(root, LEDGER_RECEIPT_KEY_FILE);
+  const now = () => Date.now();
+  const baseline = { ...emptyBaseline(), sqlite: [
+    { path: pathA, backupDir: targetA, kind: 'decision-ledger' },
+    { path: pathB, backupDir: targetB, kind: 'decision-ledger' },
+  ] };
+  const drilled = await runLedgerDrill({ baseline, now, receiptKeyPath: keyPath });
+  assert.deepEqual(drilled.map(row => [row.ok, row.rowCount, row.tipHash]), [[true, 0, null], [true, 0, null]]);
+  const receiptA = JSON.parse(await readFile(join(targetA, LEDGER_RECEIPT_FILE), 'utf8'));
+  const receiptBText = await readFile(join(targetB, LEDGER_RECEIPT_FILE), 'utf8');
+  const receiptB = JSON.parse(receiptBText);
+  assert.equal(receiptA.sourcePath, pathA);
+  assert.equal(receiptB.sourcePath, pathB);
+
+  const clean = await runSecurityWatch({ baseline, dryRun: true,
+    collectOptions: { procNet: {}, now, receiptKeyPath: keyPath } });
+  assert.equal(clean.ok, true);
+  assert.deepEqual(clean.observed.sqlite.map(row => row.restore.sourcePath), [pathA, pathB]);
+
+  // Re-sign A's receipt for B's artifact while keeping A's sourcePath: B must reject the cross-bound receipt.
+  const forgedB = await signReceipt({ ...receiptA, artifact: receiptB.artifact, sha256: receiptB.sha256,
+    verifiedAt: receiptB.verifiedAt }, keyPath);
+  await writeFile(join(targetB, LEDGER_RECEIPT_FILE), `${JSON.stringify(forgedB)}\n`, { mode: 0o600 });
+  const bound = await runSecurityWatch({ baseline, dryRun: true,
+    collectOptions: { procNet: {}, now, receiptKeyPath: keyPath } });
+  assert.equal(bound.ok, false);
+  assert.equal(bound.observed.sqlite.find(row => row.path === pathB).restoreError, 'ledger_restore_receipt_invalid');
+  await writeFile(join(targetB, LEDGER_RECEIPT_FILE), receiptBText, { mode: 0o600 });
+  assert.equal((await runSecurityWatch({ baseline, dryRun: true,
+    collectOptions: { procNet: {}, now, receiptKeyPath: keyPath } })).ok, true);
+
+  const duplicate = { ...emptyBaseline(), sqlite: [
+    { path: pathA, backupDir: targetA, kind: 'decision-ledger' },
+    { path: pathB, backupDir: `${targetA}/`, kind: 'decision-ledger' },
+  ] };
+  assert.throws(() => validateBaseline(duplicate), /duplicate backupDir/);
+  const beforeA = (await readdir(targetA)).sort();
+  await assert.rejects(() => runLedgerDrill({ baseline: duplicate, now, receiptKeyPath: keyPath }),
+    error => error.code === 'ledger_backup_baseline_invalid');
+  assert.deepEqual((await readdir(targetA)).sort(), beforeA);
+});
+
+test('standalone drill validates the full baseline before touching backupDir and honors --json on arg errors', async t => {
+  const root = await fixture(t);
+  const live = join(root, 'live');
+  await mkdir(live, { mode: 0o700 });
+  const dbPath = join(live, 'decisions.db');
+  const db = new DatabaseSync(dbPath);
+  db.exec('CREATE TABLE ledger_records(line TEXT NOT NULL)');
+  db.close();
+  const target = await mkdtemp('/dev/shm/df-backup-');
+  t.after(() => rm(target, { recursive: true, force: true }));
+  await writeFile(join(target, 'sentinel'), 'keep', { mode: 0o600 });
+  const keyPath = join(root, LEDGER_RECEIPT_KEY_FILE);
+  const base = { ...emptyBaseline(), sqlite: [{ path: dbPath, backupDir: target, kind: 'decision-ledger' }] };
+  const drillCli = fileURLToPath(new URL('./local/ledger-backup.mjs', import.meta.url));
+  const invalidCases = [
+    { ...base, schema: 'df-sec-baseline.v0' },
+    { ...base, secrets: [{ path: dbPath, sha256: sha256('x'), mode: '0600' }] },
+    { ...base, secrets: [{ path: join(root, '.env'), sha256: sha256('x'), mode: '0640' }] },
+    { ...base, sqlite: [base.sqlite[0], { path: dbPath, backupDir: join(root, 'other'), kind: 'decision-ledger' }] },
+  ];
+  for (const [index, invalid] of invalidCases.entries()) {
+    const baselinePath = join(root, `invalid-${index}.json`);
+    await writeFile(baselinePath, JSON.stringify(invalid));
+    const before = (await readdir(target)).sort();
+    const result = spawnSync(process.execPath,
+      [drillCli, '--baseline', baselinePath, '--receipt-key', keyPath, '--json'], { encoding: 'utf8' });
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    const parsed = JSON.parse(result.stdout);
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.entries[0].code, 'ledger_backup_baseline_invalid');
+    assert.deepEqual((await readdir(target)).sort(), before);
+    assert.equal(await readFile(join(target, 'sentinel'), 'utf8'), 'keep');
+  }
+  const badArg = spawnSync(process.execPath, [drillCli, '--unknown-flag', '--json'], { encoding: 'utf8' });
+  assert.equal(badArg.status, 1);
+  assert.equal(JSON.parse(badArg.stdout).ok, false);
+  const watchBadArg = spawnSync(process.execPath, [cli, '--unknown-flag', '--json'], { encoding: 'utf8' });
+  assert.equal(watchBadArg.status, 1);
+  assert.equal(JSON.parse(watchBadArg.stdout).ok, false);
+});
+
+test('watcher fails closed when the live ledger advances during artifact verification', async t => {
+  const root = await fixture(t);
+  const live = join(root, 'live');
+  await mkdir(live, { mode: 0o700 });
+  const path = join(live, 'decisions.db');
+  const writer = new DatabaseSync(path);
+  t.after(() => writer.close());
+  writer.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE ledger_records(line TEXT NOT NULL)');
+  const append = n => appendLedgerRecord({ n, value: 'private fixture' }, (line, row) => {
+    writer.prepare('INSERT INTO ledger_records VALUES (?)').run(line); return row.sha256;
+  });
+  const target = await mkdtemp('/dev/shm/df-backup-');
+  t.after(() => rm(target, { recursive: true, force: true }));
+  const keyPath = join(root, LEDGER_RECEIPT_KEY_FILE);
+  const baseline = { ...emptyBaseline(), sqlite: [{ path, backupDir: target, kind: 'decision-ledger' }] };
+  const now = () => Date.now();
+  assert.equal((await runLedgerDrill({ baseline, now, receiptKeyPath: keyPath }))[0].ok, true);
+  let anchorCalls = 0;
+  class ConcurrentAppendDatabase {
+    constructor(dbPath, options) { this.db = new DatabaseSync(dbPath, options); }
+    prepare(sql) {
+      if (sql.includes('SELECT count(*) AS rowCount')) {
+        anchorCalls++;
+        if (anchorCalls === 2) append(1);
+      }
+      return this.db.prepare(sql);
+    }
+    close() { this.db.close(); }
+  }
+  const report = await runSecurityWatch({ baseline, dryRun: true,
+    collectOptions: { procNet: {}, now, receiptKeyPath: keyPath, database: ConcurrentAppendDatabase } });
+  assert.equal(anchorCalls, 2);
+  assert.equal(report.ok, false);
+  assert.equal(report.observed.sqlite[0].restoreError, 'ledger_restore_stale');
+  assert.equal(writer.prepare('SELECT COUNT(*) AS n FROM ledger_records').get().n, 1);
+});
+
+test('HMAC receipt key must stay outside backupDir and co-located forging fails', async t => {
+  const root = await fixture(t);
+  const live = join(root, 'live');
+  await mkdir(live, { mode: 0o700 });
+  const path = join(live, 'decisions.db');
+  const db = new DatabaseSync(path);
+  db.exec('CREATE TABLE ledger_records(line TEXT NOT NULL)');
+  db.close();
+  const target = await mkdtemp('/dev/shm/df-backup-');
+  t.after(() => rm(target, { recursive: true, force: true }));
+  const externalKey = join(root, LEDGER_RECEIPT_KEY_FILE);
+  const insideKey = join(target, LEDGER_RECEIPT_KEY_FILE);
+  const baseline = { ...emptyBaseline(), sqlite: [{ path, backupDir: target, kind: 'decision-ledger' }] };
+  const now = () => Date.now();
+
+  const insideDrill = await runLedgerDrill({ baseline, now, receiptKeyPath: insideKey });
+  assert.equal(insideDrill[0].ok, false);
+  assert.equal(insideDrill[0].code, 'ledger_receipt_key_invalid');
+  assert.deepEqual(await readdir(target), []);
+  assert.equal((await runLedgerDrill({ baseline, now, receiptKeyPath: externalKey }))[0].ok, true);
+  // A post-drill receipt signing failure must not orphan the newly created snapshot-* directory.
+  const beforeBadKey = (await readdir(target)).sort();
+  const badKey = join(root, 'bad-key');
+  await writeFile(badKey, Buffer.alloc(32, 9), { mode: 0o644 });
+  const badKeyDrill = await runLedgerDrill({ baseline, now, receiptKeyPath: badKey });
+  assert.equal(badKeyDrill[0].ok, false);
+  assert.equal(badKeyDrill[0].code, 'ledger_receipt_key_invalid');
+  assert.deepEqual((await readdir(target)).sort(), beforeBadKey);
+
+  const insideWatch = await runSecurityWatch({ baseline, dryRun: true,
+    collectOptions: { procNet: {}, now, receiptKeyPath: insideKey } });
+  assert.equal(insideWatch.ok, false);
+  assert.equal(insideWatch.observed.sqlite[0].restoreError, 'ledger_receipt_key_invalid');
+
+  const receiptPath = join(target, LEDGER_RECEIPT_FILE);
+  const goodReceipt = JSON.parse(await readFile(receiptPath, 'utf8'));
+  await writeFile(insideKey, Buffer.alloc(32, 7), { mode: 0o600 });
+  const forged = await signReceipt({ ...goodReceipt, rowCount: 1, tipHash: 'a'.repeat(64) }, insideKey);
+  await writeFile(receiptPath, `${JSON.stringify(forged)}\n`, { mode: 0o600 });
+  const forgedWatch = await runSecurityWatch({ baseline, dryRun: true,
+    collectOptions: { procNet: {}, now, receiptKeyPath: externalKey } });
+  assert.equal(forgedWatch.ok, false);
+  assert.equal(forgedWatch.observed.sqlite[0].restoreError, 'ledger_restore_receipt_unauthenticated');
+  await rm(externalKey);
+  const noExternalKey = await runSecurityWatch({ baseline, dryRun: true,
+    collectOptions: { procNet: {}, now, receiptKeyPath: externalKey } });
+  assert.equal(noExternalKey.ok, false);
+  assert.equal(noExternalKey.observed.sqlite[0].restoreError, 'ledger_restore_receipt_unauthenticated');
 });

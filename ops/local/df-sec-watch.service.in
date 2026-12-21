@@ -8,6 +8,9 @@
 # alert types (not sensitive content), review the exact delta, then atomically
 # update only approved hash pins in the private df-sec-baseline.v1. Unexpected
 # drift remains nonzero; never auto-baseline.
+# The 32-byte 0600 HMAC receipt key is read-only here from an owner-only path
+# outside backupDir (default $HOME/.config/darkfactory/ledger-drill.key;
+# override with --receipt-key @RECEIPT_KEY@ or DF_LEDGER_RECEIPT_KEY).
 [Unit]
 Description=Check enrolled host security baselines without remediation
 

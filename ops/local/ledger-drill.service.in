@@ -4,6 +4,10 @@
 # df-sec-watch.service; never auto-baseline or auto-learn observed hashes.
 # Add an operator drop-in with ReadWritePaths=<enrolled backupDir> (private
 # target on a different filesystem); PrivateTmp supplies the isolated restore.
+# The 32-byte 0600 HMAC receipt key must live outside backupDir (default
+# $HOME/.config/darkfactory/ledger-drill.key; override with --receipt-key
+# @RECEIPT_KEY@ or DF_LEDGER_RECEIPT_KEY). Pre-create it in an owner-only
+# directory, or grant ReadWritePaths on its parent directory in the same drop-in.
 [Unit]
 Description=Run the authorized private decision-ledger restore drill
 

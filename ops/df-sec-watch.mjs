@@ -37,7 +37,7 @@ const hex64 = /^[\da-f]{64}$/;
 const sha40 = /^[\da-f]{40}$/;
 const octalMode = /^0[0-7]{3,4}$/;
 const protocols = new Set(['tcp4', 'tcp6', 'udp4', 'udp6']);
-const usage = 'df-sec-watch --baseline sec-baseline.json [--proc-root DIR] [--dry-run] [--json]';
+const usage = 'df-sec-watch --baseline sec-baseline.json [--proc-root DIR] [--receipt-key PATH] [--dry-run] [--json]';
 
 function fail(message) {
   throw new Error(`sec_watch_invalid: ${message}`);
@@ -181,6 +181,13 @@ export function validateBaseline(raw) {
   }).sort((a, b) => compare(a.path, b.path));
   const sqlitePaths = new Set(sqlite.map(row => row.path));
   if (sqlitePaths.size !== sqlite.length) fail('sqlite contains duplicate paths');
+  const backupDirs = new Set();
+  for (const row of sqlite) {
+    if (row.backupDir === undefined) continue;
+    const canonical = resolve(row.backupDir);
+    if (backupDirs.has(canonical)) fail('sqlite contains duplicate backupDir');
+    backupDirs.add(canonical);
+  }
   if (raw.host !== undefined && (typeof raw.host !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(raw.host))) fail('host invalid');
   if (raw.dispatcher !== undefined) {
     absolutePath(raw.dispatcher?.path, 'dispatcher.path');
@@ -467,8 +474,12 @@ async function collectSqlite(baseline, options) {
             AND name NOT IN ('ledger_records','decisions','decision_proposals') LIMIT 1`).get();
           if (unexpected) throw new Error('ledger_backup_schema_invalid');
           const expected = ledgerAnchor(db);
-          const receipt = await verifyLedgerReceipt(entry.backupDir, { now });
-          if (receipt.rowCount !== expected.rowCount || receipt.tipHash !== expected.tipHash) {
+          const receipt = await verifyLedgerReceipt(entry.backupDir, { now, sourcePath: entry.path,
+            ...(options.receiptKeyPath !== undefined && { receiptKeyPath: options.receiptKeyPath }) });
+          // Fail closed when the live ledger advanced while the artifact was being verified.
+          const after = ledgerAnchor(db);
+          if (after.rowCount !== expected.rowCount || after.tipHash !== expected.tipHash ||
+              receipt.rowCount !== expected.rowCount || receipt.tipHash !== expected.tipHash) {
             throw new Error('ledger_restore_stale');
           }
           row.restore = receipt;
@@ -802,20 +813,26 @@ export function formatSecurityReport(report) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  let json = process.argv.slice(2).includes('--json');
   try {
     const { values: v } = parseArgs({ options: {
-      baseline: { type: 'string' }, 'proc-root': { type: 'string' }, 'dry-run': { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean' },
+      baseline: { type: 'string' }, 'proc-root': { type: 'string' }, 'receipt-key': { type: 'string' },
+      'dry-run': { type: 'boolean' }, json: { type: 'boolean' }, help: { type: 'boolean' },
     } });
+    json = v.json === true;
     if (v.help) console.log(usage);
     else {
       if (!v.baseline) throw new Error(usage);
       const baseline = JSON.parse(await readFile(v.baseline, 'utf8'));
-      const report = await runSecurityWatch({ baseline, dryRun: v['dry-run'] === true, collectOptions: { procRoot: v['proc-root'] } });
-      await pipeline([(v.json ? JSON.stringify(report) : formatSecurityReport(report)) + '\n'], process.stdout);
+      const report = await runSecurityWatch({ baseline, dryRun: v['dry-run'] === true,
+        collectOptions: { procRoot: v['proc-root'], ...(v['receipt-key'] !== undefined && { receiptKeyPath: v['receipt-key'] }) } });
+      await pipeline([(json ? JSON.stringify(report) : formatSecurityReport(report)) + '\n'], process.stdout);
       if (!report.ok) process.exitCode = 2;
     }
   } catch (error) {
-    console.error(error.message);
+    if (json) {
+      await new Promise(resolve => process.stdout.write(JSON.stringify({ schema: 'df-sec-watch-report.v1', ok: false, error: error.message }) + '\n', () => resolve()));
+    } else console.error(error.message);
     process.exitCode = 1;
   }
 }
