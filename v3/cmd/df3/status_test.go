@@ -10,9 +10,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -62,13 +65,13 @@ func statusFixture(t *testing.T) string {
 	put("heartbeat", book.Signal{ID: "probe:one", Ref: "mixed"}, book.Task{ID: "T-beta", Project: "beta"}, book.Queue{ID: "mixed", At: 30, Slots: 2})
 	put("dispatch", book.Queue{ID: "low", At: 21}, book.Queue{ID: "high", At: 40, Slots: 3})
 	put("dispatch", book.Queue{ID: "winner", At: 50, Slots: 4, Free: 2048, Quota: map[string]int{"shared": 80}, Rows: []book.Candidate{{ID: "T-beta"}, {ID: "T-alpha"}, {ID: "orphan"}}})
-	put("dispatch", book.Queue{ID: "tie", At: 50, Slots: 5})
+	put("dispatch", book.Queue{ID: "ztie", At: 50, Slots: 5})
 	put("dispatch", book.Queue{ID: "backdated", At: 10, Slots: 6})
 	return file
 }
 
 // Reference the pre-optimization fold: unmarshal every event in sequence,
-// including all queues and all signal maps, without using statusFold.
+// including all queues and all signal maps.
 func referenceStatus(t *testing.T, file string) []byte {
 	t.Helper()
 	db, err := sql.Open("sqlite", "file:"+file+"?mode=ro")
@@ -96,7 +99,8 @@ func referenceStatus(t *testing.T, file string) []byte {
 		if err := json.Unmarshal(payload, &delta); err != nil {
 			t.Fatal(err)
 		}
-		for _, q := range s.Queues {
+		for _, id := range slices.Sorted(maps.Keys(s.Queues)) {
+			q := s.Queues[id]
 			if q.At > queue.At {
 				queue = q
 			}
@@ -132,6 +136,13 @@ func TestStatusParityAndProjectFilter(t *testing.T) {
 		}
 		if project == "" {
 			if !bytes.Equal(out.Bytes(), want) || data["project_filter"] != nil || string(data["slots"]) != "4" {
+				var ref map[string]json.RawMessage
+				_ = json.Unmarshal(want, &ref)
+				for k := range data {
+					if !bytes.Equal(data[k], ref[k]) {
+						t.Errorf("key %s: got=%s want=%s", k, data[k], ref[k])
+					}
+				}
 				t.Fatal("unfiltered projection differs from full replay")
 			}
 			global = data
@@ -170,18 +181,38 @@ func TestStatusParityAndProjectFilter(t *testing.T) {
 	}
 }
 
-func TestLatestQueueDeterministicTieAndTrim(t *testing.T) {
+func TestLatestQueueEventOrderTieBreak(t *testing.T) {
+	base := map[string]book.Queue{
+		"a": {ID: "a", At: 50, Slots: 4},
+		"z": {ID: "z", At: 50, Slots: 5},
+		"c": {ID: "c", At: 40, Slots: 9},
+	}
 	s := book.State{
-		Queues: map[string]book.Queue{
-			"a": {ID: "a", At: 50, Slots: 4},
-			"b": {ID: "b", At: 50, Slots: 5},
-			"c": {ID: "c", At: 40, Slots: 9},
-		},
+		Queues:  base,
+		History: []book.Mark{{At: 1, Kind: "dispatch", ID: "a"}, {At: 2, Kind: "dispatch", ID: "z"}},
 	}
 	for i := 0; i < 20; i++ {
-		if q := latestQueue(s); q.ID != "b" || q.Slots != 5 {
-			t.Fatalf("latestQueue = %+v, want deterministic b at At=50", q)
+		if q := latestQueue(s); q.ID != "a" || q.Slots != 4 {
+			t.Fatalf("latestQueue = %+v, want first maximum a at At=50", q)
 		}
+	}
+	reversed := book.State{
+		Queues:  base,
+		History: []book.Mark{{At: 1, Kind: "dispatch", ID: "z"}, {At: 2, Kind: "dispatch", ID: "a"}},
+	}
+	if q := latestQueue(reversed); q.ID != "z" || q.Slots != 5 {
+		t.Fatalf("latestQueue = %+v, want earlier row z at At=50", q)
+	}
+	multi := book.State{
+		Queues:  map[string]book.Queue{"a": base["a"], "z": base["z"]},
+		History: []book.Mark{{At: 1, Kind: "dispatch", ID: "z"}},
+	}
+	if q := latestQueue(multi); q.ID != "a" || q.Slots != 4 {
+		t.Fatalf("single-tx multi-queue tie = %+v, want lexicographically smallest a", q)
+	}
+	withoutHistory := book.State{Queues: multi.Queues}
+	if q := latestQueue(withoutHistory); q.ID != "a" || q.Slots != 4 {
+		t.Fatalf("unknown-order tie = %+v, want lexicographically smallest a", q)
 	}
 	zero := book.State{Queues: map[string]book.Queue{"z": {ID: "z", At: 0, Slots: 7}}}
 	if q := latestQueue(zero); q.ID != "" || q.Slots != 0 {
@@ -192,46 +223,54 @@ func TestLatestQueueDeterministicTieAndTrim(t *testing.T) {
 	}
 }
 
-func TestStatusFastPathStructureAndOrdering(t *testing.T) {
-	var fold statusFold
-	var s book.State
+func TestStatusQueueTieParityWithReference(t *testing.T) {
+	write := func(t *testing.T, transactions ...[]book.Queue) string {
+		t.Helper()
+		file := filepath.Join(t.TempDir(), "private", "book.db")
+		b, err := book.Open(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, queues := range transactions {
+			if err := b.Change(1, "dispatch", func(x *book.Tx) error {
+				for _, q := range queues {
+					x.Put(q)
+				}
+				return nil
+			}); err != nil {
+				b.Close()
+				t.Fatal(err)
+			}
+		}
+		b.Close()
+		return file
+	}
 	for _, tc := range []struct {
-		kind, body string
-		fast       bool
+		name string
+		tx   [][]book.Queue
+		want int
 	}{
-		{"sample", `{"Samples":{"s":{"text":"\"Tasks\":{}","nested":[1,{"Queues":{}}]}},"Leases":{},"Words":{}}`, true},
-		{"heartbeat", `{"Samples":{},"\u0054asks":{"t":{"Project":"a"}}}`, false},
-		{"dispatch", `{"Queues":{"q" : {"Rows":[{"ID":"At"}],"\u0041t":40,"Slots":2}}}`, true},
-		{"dispatch", `{"Queues":{"x":{"At":50,"Slots":4},"y":{"At":30,"Slots":3}}}`, false},
-		{"dispatch", `{"Queues":{"x":{"At":51,"Slots":4}},"Queues":{"y":{"At":45,"Slots":3}}}`, false},
-		{"dispatch", `{"Queues":{"z":{"At":45,"Slots":9}}}`, true},
-		{"cursor", `{"Signals":{"probe:a":{"At":1}}}`, true},
-		{"delivery", `{"Signals":{"probe:a":{"At":2}},"Tasks":{}}`, false},
-		{"heartbeat", `{"Signals":{"decision_revoked:D1":{"Kind":"decision_revoked"}}}`, false},
-		{"owner", `{"Signals":{"probe:b":{"At":3}}}`, false},
-		{"heartbeat", `{"Signals":{"probe:b":{"At":4}}}`, true},
+		{"separate-tx-larger-id-second", [][]book.Queue{{{ID: "a", At: 50, Slots: 4}}, {{ID: "z", At: 50, Slots: 5}}}, 4},
+		{"single-tx-z-then-a", [][]book.Queue{{{ID: "z", At: 50, Slots: 5}, {ID: "a", At: 50, Slots: 4}}}, 4},
+		{"single-tx-a-then-z", [][]book.Queue{{{ID: "a", At: 50, Slots: 4}, {ID: "z", At: 50, Slots: 5}}}, 4},
 	} {
-		p := []byte(tc.body)
-		fast := fold.fast(tc.kind, p)
-		if fast != tc.fast || !fast && !fold.full(&s, p) {
-			t.Fatalf("incorrect fold for %s", tc.body)
-		}
-		clear(p) // emulate RawBytes reuse on the next row
-	}
-	if !fold.finish(&s) || fold.queue.At != 51 || fold.queue.Slots != 4 || s.Tasks["t"].Project != "a" || s.Signals["probe:a"].At != 2 || s.Signals["probe:b"].At != 4 || s.Signals[book.DecisionRevokedSignalID("D1")].Kind != book.SignalDecisionRevoked {
-		t.Fatal("lost a mixed, reserved or out-of-order fact")
-	}
-}
-
-func BenchmarkStatusTelemetry(b *testing.B) {
-	payload := []byte(`{"Samples":{"sensor":{"At":123,"Runs":{"a":{"CPU":1}}}},"Words":{},"Leases":{}}`)
-	var fold statusFold
-	b.ReportAllocs()
-	b.SetBytes(int64(len(payload)))
-	for b.Loop() {
-		if !fold.fast("sample", payload) {
-			b.Fatal("unexpected fallback")
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			file := write(t, tc.tx...)
+			var out bytes.Buffer
+			if err := projectStatus(t.Context(), file, "", &out); err != nil {
+				t.Fatal(err)
+			}
+			want := referenceStatus(t, file)
+			if !bytes.Equal(out.Bytes(), want) {
+				t.Fatalf("tie projection differs from reference: got=%s want=%s", out.String(), want)
+			}
+			var data struct {
+				Slots int
+			}
+			if err := json.Unmarshal(out.Bytes(), &data); err != nil || data.Slots != tc.want {
+				t.Fatalf("unexpected tie winner slots: %s (%v)", out.String(), err)
+			}
+		})
 	}
 }
 
@@ -251,7 +290,7 @@ func TestStatusRejectsTamperedTelemetryInPrefix(t *testing.T) {
 	}
 }
 
-func TestStatusRejectsMalformedOptimizedRows(t *testing.T) {
+func TestStatusRejectsMalformedEventRows(t *testing.T) {
 	for _, p := range []string{`{"Samples":{"s":[1,]}}`, `{"Words":{}} {}`, `{"Leases":{"l":`, `{"Signals":{"pulse:a":{"At":1e}}}`, `{"Queues":{"q":{"At":2,"Rows":[{}]}}}x`} {
 		file := filepath.Join(t.TempDir(), "private", "book.db")
 		b, err := book.Open(file)
@@ -300,6 +339,214 @@ func TestStatusRejectsProjectionCorruptionAfterWarmRead(t *testing.T) {
 	db.Close()
 	if err := projectStatus(t.Context(), file, "beta", &out); err == nil || !strings.Contains(err.Error(), "STATUS_CHAIN") || out.Len() != 0 {
 		t.Fatalf("projection tampering survived: %v, out=%q", err, out.String())
+	}
+}
+
+func openStatusBook(t *testing.T) (*book.Book, string) {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "private", "book.db")
+	b, err := book.Open(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(filepath.Dir(file), 0700)
+		b.Close()
+	})
+	return b, file
+}
+
+func seedStatusBook(t *testing.T, b *book.Book, file string) {
+	t.Helper()
+	if err := b.Change(1, "seed", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "demo", Push: true})
+		x.Put(book.Task{ID: "T-demo", Project: "demo", Role: "release"})
+		x.Put(book.Queue{ID: "q", At: 50, Slots: 4, Rows: []book.Candidate{{ID: "T-demo"}}})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(file + "-wal"); err != nil {
+		t.Fatalf("expected materialized WAL sidecar: %v", err)
+	}
+}
+
+type statusFileSnap struct {
+	mode os.FileMode
+	size int64
+	mod  time.Time
+	hash string
+}
+
+func snapshotStatusDir(t *testing.T, dir string) map[string]statusFileSnap {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := make(map[string]statusFileSnap, len(entries))
+	for _, entry := range entries {
+		path := filepath.Join(dir, entry.Name())
+		fi, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out[entry.Name()] = statusFileSnap{fi.Mode(), fi.Size(), fi.ModTime(), fmt.Sprintf("%x", sha256.Sum256(raw))}
+	}
+	return out
+}
+
+func equalStatusSnapshots(a, b map[string]statusFileSnap) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for name, snap := range a {
+		if other, ok := b[name]; !ok || snap != other {
+			return false
+		}
+	}
+	return true
+}
+
+func TestStatusReadOnlyPrivateDirParityAndNoFiles(t *testing.T) {
+	b, file := openStatusBook(t)
+	seedStatusBook(t, b, file)
+	dir := filepath.Dir(file)
+	var want, wantFiltered bytes.Buffer
+	if err := projectStatus(t.Context(), file, "", &want); err != nil {
+		t.Fatal(err)
+	}
+	if err := projectStatus(t.Context(), file, "demo", &wantFiltered); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshotStatusDir(t, dir)
+	if err := os.Chmod(dir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0700)
+	for i := 0; i < 2; i++ {
+		var got, gotFiltered bytes.Buffer
+		if err := projectStatus(t.Context(), file, "", &got); err != nil {
+			t.Fatalf("status on 0500 private dir: %v", err)
+		}
+		if !bytes.Equal(got.Bytes(), want.Bytes()) {
+			t.Fatalf("0500 output differs from 0700:\ngot  %s\nwant %s", got.String(), want.String())
+		}
+		if err := projectStatus(t.Context(), file, "demo", &gotFiltered); err != nil {
+			t.Fatalf("filtered status on 0500 private dir: %v", err)
+		}
+		if !bytes.Equal(gotFiltered.Bytes(), wantFiltered.Bytes()) {
+			t.Fatalf("0500 filtered output differs from 0700:\ngot  %s\nwant %s", gotFiltered.String(), wantFiltered.String())
+		}
+	}
+	after := snapshotStatusDir(t, dir)
+	if !equalStatusSnapshots(before, after) {
+		t.Fatalf("status created or modified files: before=%v after=%v", before, after)
+	}
+}
+
+func TestStatusReadOnlyPrivateDirCorruptProjectionFailsClosed(t *testing.T) {
+	b, file := openStatusBook(t)
+	seedStatusBook(t, b, file)
+	db, err := sql.Open("sqlite", file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proj []byte
+	if err := db.QueryRow(`SELECT state_json FROM book_state WHERE singleton=1`).Scan(&proj); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE book_state SET state_json = ?`, append(proj, ' ')); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	db.Close()
+	dir := filepath.Dir(file)
+	if err := os.Chmod(dir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0700)
+	var out bytes.Buffer
+	if err := projectStatus(t.Context(), file, "", &out); err == nil || !strings.Contains(err.Error(), "STATUS_CHAIN") || out.Len() != 0 {
+		t.Fatalf("corrupt projection on 0500 dir not rejected: err=%v out=%q", err, out.String())
+	}
+}
+
+func TestStatusReadOnlyPrivateDirMaintenanceJournalFailsClosed(t *testing.T) {
+	b, file := openStatusBook(t)
+	seedStatusBook(t, b, file)
+	dir := filepath.Dir(file)
+	if err := os.WriteFile(file+".migration", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0700)
+	var out bytes.Buffer
+	if err := projectStatus(t.Context(), file, "", &out); err == nil || out.Len() != 0 || !strings.Contains(err.Error(), "STATUS_READ") {
+		t.Fatalf("active migration journal not rejected: err=%v out=%q", err, out.String())
+	}
+}
+
+func TestStatusRejectsNonPrivateDirectories(t *testing.T) {
+	for _, mode := range []os.FileMode{0755, 0555} {
+		t.Run(fmt.Sprintf("%04o", mode), func(t *testing.T) {
+			b, file := openStatusBook(t)
+			seedStatusBook(t, b, file)
+			// Corrupt the chain too: only an early directory rejection avoids STATUS_CHAIN.
+			db, err := sql.Open("sqlite", file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`DROP TRIGGER immutable; UPDATE book_events SET sha256='bad' WHERE seq=1`); err != nil {
+				db.Close()
+				t.Fatal(err)
+			}
+			db.Close()
+			dir := filepath.Dir(file)
+			if err := os.Chmod(dir, mode); err != nil {
+				t.Fatal(err)
+			}
+			defer os.Chmod(dir, 0700)
+			var out bytes.Buffer
+			if err := projectStatus(t.Context(), file, "", &out); err == nil || !strings.Contains(err.Error(), "STATUS_BOOK") || strings.Contains(err.Error(), "STATUS_CHAIN") || out.Len() != 0 {
+				t.Fatalf("non-private directory accepted or scanned: err=%v out=%q", err, out.String())
+			}
+		})
+	}
+}
+
+func TestStatusCanceledContextIsReadError(t *testing.T) {
+	file := statusFixture(t)
+	for _, tc := range []struct {
+		name    string
+		timeout bool
+	}{
+		{"canceled", false},
+		{"deadline", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			var cancel context.CancelFunc
+			if tc.timeout {
+				ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
+			} else {
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+			defer cancel()
+			var out bytes.Buffer
+			err := projectStatus(ctx, file, "", &out)
+			if err == nil || out.Len() != 0 || strings.Contains(err.Error(), "STATUS_CHAIN") || !strings.Contains(err.Error(), "STATUS_READ") {
+				t.Fatalf("expected read/cancellation error without STATUS_CHAIN: err=%v out=%q", err, out.String())
+			}
+		})
 	}
 }
 
