@@ -12,6 +12,7 @@ import (
 	"golang.org/x/sys/unix"
 	"io"
 	"maps"
+	"math"
 	sqlite "modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 	"net/url"
@@ -160,15 +161,17 @@ type State struct {
 	History     []Mark                `json:",omitempty"`
 }
 type Book struct {
-	db        *sql.DB
-	path      string
-	mu        sync.Mutex
-	live      State
-	head      string
-	schema    int
+	db   *sql.DB
+	path string
+	mu   sync.Mutex
+	projectionCache
+	dirID     fileIdentity
 	fileID    fileIdentity
 	tracked   bool
 	closeOnce sync.Once
+
+	afterEventInsert func(*sql.Tx) error // fault injection before projection CAS
+	afterCommit      func()              // fault injection before cache publication
 
 	// Event scans serialize with each other, never with View or Change.
 	eventsSem            chan struct{}
@@ -1706,22 +1709,6 @@ func (c *verifiedExistingConnector) Connect(ctx context.Context) (driver.Conn, e
 	return conn, nil
 }
 
-func ensureBookObjects(db *sql.DB) error {
-	if _, e := db.Exec(`CREATE INDEX IF NOT EXISTS wake ON book_events(seq) WHERE event_kind NOT IN ('dispatch','heartbeat','sample','cursor','delivery');
- CREATE TRIGGER IF NOT EXISTS sequential BEFORE INSERT ON book_events WHEN NEW.seq != COALESCE((SELECT max(seq)+1 FROM book_events),1) OR NEW.ts<=COALESCE((SELECT max(ts) FROM book_events),0) OR NEW.sha256_prev!=COALESCE((SELECT sha256 FROM book_events ORDER BY seq DESC LIMIT 1),'') BEGIN SELECT RAISE(ABORT,'non-sequential'); END;
- CREATE TRIGGER IF NOT EXISTS immutable BEFORE UPDATE ON book_events BEGIN SELECT RAISE(ABORT,'immutable'); END;
- CREATE TRIGGER IF NOT EXISTS permanent BEFORE DELETE ON book_events BEGIN SELECT RAISE(ABORT,'immutable'); END;`); e != nil {
-		return e
-	}
-	for view, key := range map[string]string{"runs": "Runs", "check_files": "Checks", "machine_samples": "Samples", "queue_snapshots": "Queues"} {
-		if _, e := db.Exec(fmt.Sprintf(`CREATE VIEW IF NOT EXISTS %s AS SELECT seq,ts,j.key AS id,j.value AS fact FROM book_events,json_each(CAST(payload_json AS TEXT),'$.%s') j`, view, key)); e != nil {
-			return e
-		}
-	}
-	_, e := db.Exec(`CREATE VIEW IF NOT EXISTS queue_deviations AS SELECT * FROM queue_snapshots WHERE fact->>'Chosen' != fact->>'Expected'`)
-	return e
-}
-
 func Open(path string) (*Book, error) {
 	abs, e := filepath.Abs(path)
 	if e != nil {
@@ -1833,29 +1820,12 @@ func Open(path string) (*Book, error) {
 		return nil, e
 	}
 	dbOpenedConn = true
+	create := createdFile != nil // only the exclusive creator may install a schema
 	retireCreated()
-
-	for _, pragma := range []string{`PRAGMA busy_timeout=10000`, `PRAGMA synchronous=FULL`} {
-		if _, e = db.Exec(pragma); e != nil {
-			return nil, e
-		}
-	}
-	var mode string
-	if e = db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); e != nil {
+	b := &Book{db: db, path: abs, dirID: dirID, fileID: fileID, tracked: true}
+	if e = b.openProjection(create); e != nil {
 		return nil, e
 	}
-	if !strings.EqualFold(mode, "wal") {
-		if _, e = db.Exec(`PRAGMA journal_mode=WAL`); e != nil {
-			return nil, e
-		}
-	}
-	if _, e = db.Exec(`CREATE TABLE IF NOT EXISTS book_events(seq INTEGER PRIMARY KEY,ts INTEGER NOT NULL UNIQUE,entity_type TEXT NOT NULL,entity_id TEXT NOT NULL,event_kind TEXT NOT NULL,payload_json BLOB NOT NULL,sha256_prev TEXT NOT NULL,sha256 TEXT NOT NULL);`); e != nil {
-		return nil, e
-	}
-	if e = ensureBookObjects(db); e != nil {
-		return nil, e
-	}
-	b := &Book{db: db, path: abs, fileID: fileID, tracked: true}
 	tracked = false
 	return b, nil
 }
@@ -1943,31 +1913,10 @@ func OpenExisting(path string) (*Book, error) {
 	connector.mu.Unlock()
 	retirePinned()
 
-	var table string
-	if e = db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name='book_events'`).Scan(&table); e != nil {
-		if errors.Is(e, sql.ErrNoRows) {
-			return nil, errors.New("uninitialized book database")
-		}
+	b := &Book{db: db, path: abs, dirID: dirID, fileID: fileID, tracked: true}
+	if e = b.openProjection(false); e != nil {
 		return nil, e
 	}
-	rows, e := db.Query(`SELECT seq,ts,entity_type,entity_id,event_kind,payload_json,sha256_prev,sha256 FROM book_events LIMIT 0`)
-	if e != nil {
-		return nil, e
-	}
-	rows.Close()
-	var mode string
-	if e = db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); e != nil {
-		return nil, e
-	}
-	if !strings.EqualFold(mode, "wal") {
-		if _, e = db.Exec(`PRAGMA journal_mode=WAL`); e != nil {
-			return nil, e
-		}
-	}
-	if e = ensureBookObjects(db); e != nil {
-		return nil, e
-	}
-	b := &Book{db: db, path: abs, fileID: fileID, tracked: true}
 	tracked = false
 	return b, nil
 }
@@ -2010,27 +1959,22 @@ func digest(seq int, m Mark, typ, prev string, p []byte) string {
 	h.Write(p)
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
-func (b *Book) replay(db query, at int64) (s State, head string, err error) {
-	if at == 0 {
-		r, e := db.Query(`PRAGMA schema_version`)
-		if e != nil {
-			return s, "", e
-		}
-		var schema int
-		if !r.Next() || r.Scan(&schema) != nil {
-			r.Close()
-			return s, "", ErrDenied
-		}
-		r.Close()
-		if b.schema == schema {
-			s = b.live
-			head = b.head
-		}
-		b.schema = schema
-		b.live = State{}
-		b.head = ""
+
+// replayFrom owns the supplied prefix and never publishes a partial reduction.
+func replayFrom(db query, s State, head string, at int64) (State, string, error) {
+	stmt := `SELECT seq,ts,entity_type,entity_id,event_kind,payload_json,sha256_prev,sha256 FROM main.book_events`
+	var filters []string
+	var args []any
+	if s.Seq > 0 {
+		filters, args = append(filters, `seq>?`), append(args, s.Seq)
 	}
-	rows, e := db.Query(`SELECT * FROM book_events WHERE seq>? AND (?=0 OR ts<=?) ORDER BY seq`, s.Seq, at, at)
+	if at > 0 {
+		filters, args = append(filters, `ts<=?`), append(args, at)
+	}
+	if len(filters) > 0 {
+		stmt += ` WHERE ` + strings.Join(filters, ` AND `)
+	}
+	rows, e := db.Query(stmt+` ORDER BY seq`, args...)
 	if e != nil {
 		return State{}, "", e
 	}
@@ -2054,11 +1998,6 @@ func (b *Book) replay(db query, at int64) (s State, head string, err error) {
 	if rows.Err() != nil {
 		return State{}, "", rows.Err()
 	}
-	if at == 0 {
-		b.live = s
-		b.head = head
-		s = cloneState(s)
-	}
 	return s, head, nil
 }
 
@@ -2075,60 +2014,98 @@ func (b *Book) Count() (int, error) {
 func (b *Book) View(at int64) (State, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	s, _, e := b.replay(b.db, at)
-	return s, e
+	if at < 0 {
+		return State{}, ErrDenied
+	}
+	if at > 0 {
+		s, _, err := replayFrom(b.db, State{}, "", at)
+		return s, err
+	}
+	return b.viewProjection()
 }
+
+// Change invokes fn once, under the SQLite writer lock. Callbacks must not do
+// network I/O. Only the serialized patch, never the callback's State, is durable.
 func (b *Book) Change(at int64, kind string, fn func(*Tx) error) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	tx, e := b.db.Begin()
-	if e != nil {
-		return e
+	published := false
+	defer func() {
+		if !published {
+			b.dropProjectionCache()
+		}
+	}()
+	conn, err := b.projectionConn(false)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	// Both verified connectors use _txlock=immediate for a writable BeginTx.
+	tx, err := conn.BeginTx(context.Background(), nil)
+	if err != nil {
+		return err
 	}
 	defer tx.Rollback()
-	s, prev, e := b.replay(tx, 0)
-	if e != nil {
-		return e
+	if err := checkBookSchema(tx, projectionFormat); err != nil {
+		return err
 	}
-	n := s.Seq
+	snapshot, err := b.readProjection(tx)
+	if err != nil {
+		return err
+	}
+	if err := b.checkProjectionPath(); err != nil {
+		return err
+	}
+	old := snapshot.verified
 	if at == 0 {
 		at = time.Now().UnixMilli()
 	}
-	if n > 0 {
-		at = max(at, s.Last+1)
+	if at < 0 || old.last == math.MaxInt64 || old.seq == math.MaxInt {
+		return ErrDenied
 	}
-	x := &Tx{State: s, At: at}
-	if e = fn(x); e != nil {
-		return e
+	at = max(at, old.last+1)
+	x := &Tx{State: cloneState(snapshot.live), At: at}
+	if err := fn(x); err != nil {
+		return err
 	}
 	if x.invalid {
 		return ErrDenied
 	}
-	if x.typ == "" {
-		return nil
+	if x.typ != "" {
+		p, err := marshalPatch(x.patch)
+		if err != nil {
+			return err
+		}
+		m := Mark{at, kind, x.id}
+		next := cloneState(snapshot.live)
+		if err := reduceEvent(&next, old.seq+1, m, x.typ, p, reduceWrite); err != nil {
+			return err
+		}
+		hash := digest(next.Seq, m, x.typ, old.hash, p)
+		if err := execOne(tx, `INSERT INTO book_events VALUES(?,?,?,?,?,?,?,?)`, next.Seq, at, x.typ, x.id, kind, p, old.hash, hash); err != nil {
+			return err
+		}
+		if b.afterEventInsert != nil {
+			if err := b.afterEventInsert(tx); err != nil {
+				return err
+			}
+		}
+		snapshot.verified, err = advanceProjection(tx, old, next, hash)
+		if err != nil {
+			return err
+		}
+		snapshot.live = next
 	}
-	p, e := marshalPatch(x.patch)
-	if e != nil {
-		return e
+	if err := b.checkProjectionPath(); err != nil {
+		return err
 	}
-	// Neither x.State nor x.At is authoritative after the callback.
-	next := cloneState(b.live)
-	m := Mark{at, kind, x.id}
-	if e = reduceEvent(&next, n+1, m, x.typ, p, reduceWrite); e != nil {
-		return e
+	if err := tx.Commit(); err != nil {
+		return err
 	}
-	head := digest(n+1, m, x.typ, prev, p)
-	result, e := tx.Exec(`INSERT INTO book_events VALUES(?,?,?,?,?,?,?,?)`, n+1, at, x.typ, x.id, kind, p, prev, head)
-	if e != nil {
-		return e
+	if b.afterCommit != nil && x.typ != "" {
+		b.afterCommit()
 	}
-	if rows, err := result.RowsAffected(); err != nil || rows != 1 {
-		return ErrDenied
-	}
-	if e = tx.Commit(); e != nil {
-		b.live, b.head = State{}, ""
-		return e
-	}
-	b.live, b.head = next, head
+	b.projectionCache = snapshot
+	published = true
 	return nil
 }
