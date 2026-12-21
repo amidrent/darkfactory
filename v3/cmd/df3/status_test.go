@@ -101,7 +101,10 @@ func referenceStatus(t *testing.T, file string) []byte {
 		}
 		for _, id := range slices.Sorted(maps.Keys(s.Queues)) {
 			q := s.Queues[id]
-			if q.At > queue.At {
+			if q.At <= 0 {
+				continue
+			}
+			if q.At > queue.At || (q.At == queue.At && q.ID < queue.ID) {
 				queue = q
 			}
 		}
@@ -181,38 +184,40 @@ func TestStatusParityAndProjectFilter(t *testing.T) {
 	}
 }
 
-func TestLatestQueueEventOrderTieBreak(t *testing.T) {
+func TestLatestQueueDeterministicTieBreak(t *testing.T) {
 	base := map[string]book.Queue{
 		"a": {ID: "a", At: 50, Slots: 4},
 		"z": {ID: "z", At: 50, Slots: 5},
 		"c": {ID: "c", At: 40, Slots: 9},
 	}
-	s := book.State{
-		Queues:  base,
-		History: []book.Mark{{At: 1, Kind: "dispatch", ID: "a"}, {At: 2, Kind: "dispatch", ID: "z"}},
-	}
-	for i := 0; i < 20; i++ {
-		if q := latestQueue(s); q.ID != "a" || q.Slots != 4 {
-			t.Fatalf("latestQueue = %+v, want first maximum a at At=50", q)
+	for i := 0; i < 50; i++ {
+		if q := latestQueue(book.State{Queues: base}); q.ID != "a" || q.Slots != 4 {
+			t.Fatalf("latestQueue = %+v, want lexicographically smallest a at At=50", q)
 		}
 	}
-	reversed := book.State{
-		Queues:  base,
-		History: []book.Mark{{At: 1, Kind: "dispatch", ID: "z"}, {At: 2, Kind: "dispatch", ID: "a"}},
+	for _, name := range []string{"a-then-z", "z-then-a"} {
+		t.Run(name, func(t *testing.T) {
+			queues := map[string]book.Queue{}
+			if name == "a-then-z" {
+				for _, id := range []string{"a", "z"} {
+					queues[id] = base[id]
+				}
+			} else {
+				for _, id := range []string{"z", "a"} {
+					queues[id] = base[id]
+				}
+			}
+			if q := latestQueue(book.State{Queues: queues}); q.ID != "a" || q.Slots != 4 {
+				t.Fatalf("latestQueue = %+v, want lexicographically smallest a at At=50", q)
+			}
+		})
 	}
-	if q := latestQueue(reversed); q.ID != "z" || q.Slots != 5 {
-		t.Fatalf("latestQueue = %+v, want earlier row z at At=50", q)
-	}
-	multi := book.State{
-		Queues:  map[string]book.Queue{"a": base["a"], "z": base["z"]},
-		History: []book.Mark{{At: 1, Kind: "dispatch", ID: "z"}},
-	}
-	if q := latestQueue(multi); q.ID != "a" || q.Slots != 4 {
-		t.Fatalf("single-tx multi-queue tie = %+v, want lexicographically smallest a", q)
-	}
-	withoutHistory := book.State{Queues: multi.Queues}
-	if q := latestQueue(withoutHistory); q.ID != "a" || q.Slots != 4 {
-		t.Fatalf("unknown-order tie = %+v, want lexicographically smallest a", q)
+	increasing := book.State{Queues: map[string]book.Queue{
+		"a": {ID: "a", At: 50, Slots: 4},
+		"z": {ID: "z", At: 60, Slots: 5},
+	}}
+	if q := latestQueue(increasing); q.ID != "z" || q.Slots != 5 {
+		t.Fatalf("latestQueue = %+v, want higher At z regardless of ID order", q)
 	}
 	zero := book.State{Queues: map[string]book.Queue{"z": {ID: "z", At: 0, Slots: 7}}}
 	if q := latestQueue(zero); q.ID != "" || q.Slots != 0 {
@@ -250,7 +255,10 @@ func TestStatusQueueTieParityWithReference(t *testing.T) {
 		tx   [][]book.Queue
 		want int
 	}{
-		{"separate-tx-larger-id-second", [][]book.Queue{{{ID: "a", At: 50, Slots: 4}}, {{ID: "z", At: 50, Slots: 5}}}, 4},
+		{"separate-tx-a-then-z-tie", [][]book.Queue{{{ID: "a", At: 50, Slots: 4}}, {{ID: "z", At: 50, Slots: 5}}}, 4},
+		{"separate-tx-z-then-a-tie", [][]book.Queue{{{ID: "z", At: 50, Slots: 5}}, {{ID: "a", At: 50, Slots: 4}}}, 4},
+		{"separate-tx-increasing-at-z-wins", [][]book.Queue{{{ID: "a", At: 50, Slots: 4}}, {{ID: "z", At: 60, Slots: 5}}}, 5},
+		{"separate-tx-increasing-at-a-wins", [][]book.Queue{{{ID: "z", At: 50, Slots: 5}}, {{ID: "a", At: 60, Slots: 4}}}, 4},
 		{"single-tx-z-then-a", [][]book.Queue{{{ID: "z", At: 50, Slots: 5}, {ID: "a", At: 50, Slots: 4}}}, 4},
 		{"single-tx-a-then-z", [][]book.Queue{{{ID: "a", At: 50, Slots: 4}, {ID: "z", At: 50, Slots: 5}}}, 4},
 	} {

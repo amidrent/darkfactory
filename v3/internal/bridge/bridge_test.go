@@ -1240,6 +1240,106 @@ func TestReadOnlyStateVerifiedSnapshotLifecycle(t *testing.T) {
 	}
 }
 
+func TestReadOnlyStatusDeterministicEqualTimestampQueues(t *testing.T) {
+	fixedNow := time.UnixMilli(2000)
+	for _, tc := range []struct {
+		name   string
+		queues []book.Queue
+	}{
+		{"a-then-z", []book.Queue{
+			{ID: "a", At: 1000, Slots: 4, Free: 512, SlotMiB: 1536, Quota: map[string]int{"codex": 11}},
+			{ID: "z", At: 1000, Slots: 4, Free: 8192, SlotMiB: 1536, Quota: map[string]int{"codex": 99}},
+		}},
+		{"z-then-a", []book.Queue{
+			{ID: "z", At: 1000, Slots: 4, Free: 8192, SlotMiB: 1536, Quota: map[string]int{"codex": 99}},
+			{ID: "a", At: 1000, Slots: 4, Free: 512, SlotMiB: 1536, Quota: map[string]int{"codex": 11}},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, path := openTestBook(t)
+			if err := b.Change(1000, "dispatch", func(x *book.Tx) error {
+				for _, q := range tc.queues {
+					x.Put(q)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			b.Close()
+			s := newTestBridgeServer(nil, path, "127.0.0.1:18741", false)
+			s.Now = func() time.Time { return fixedNow }
+			var first []byte
+			for i := 0; i < 50; i++ {
+				rec := doReq(s, http.MethodGet, "/api/factory-status", testBearer, nil, nil)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("request %d got %d: %s", i, rec.Code, rec.Body.String())
+				}
+				if i == 0 {
+					first = append([]byte(nil), rec.Body.Bytes()...)
+					var payload struct {
+						Quota     map[string]int       `json:"quota"`
+						MemGuards []telemetry.MemGuard `json:"mem_guards"`
+					}
+					if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+						t.Fatal(err)
+					}
+					if payload.Quota["codex"] != 11 {
+						t.Fatalf("quota=%v, want deterministic lexicographically smallest queue a quota 11", payload.Quota)
+					}
+					if len(payload.MemGuards) != 1 || payload.MemGuards[0].Severity != "crit" || payload.MemGuards[0].Machine != "scheduler" {
+						t.Fatalf("mem_guards=%+v, want critical guard from queue a free memory", payload.MemGuards)
+					}
+					continue
+				}
+				if !bytes.Equal(first, rec.Body.Bytes()) {
+					t.Fatalf("request %d output diverged from first: got=%s want=%s", i, rec.Body.String(), first)
+				}
+			}
+		})
+	}
+}
+
+func TestReadOnlyStatusIgnoresStaleSamplesForMemProbe(t *testing.T) {
+	fixedNow := time.UnixMilli(100000)
+	b, path := openTestBook(t)
+	if err := b.Change(1000, "sample", func(x *book.Tx) error {
+		x.Put(book.Sample{
+			ID: "stale:1", Machine: "stale", Role: "worker",
+			At: fixedNow.UnixMilli() - 60000, Heartbeat: fixedNow.UnixMilli() - 60000,
+			Online: true, Total: 32000, Free: 9000,
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b.Close()
+	st, _, err := ReadOnlyState(t.Context(), path)
+	if err != nil {
+		t.Fatalf("ReadOnlyState: %v", err)
+	}
+	if st.Samples != nil {
+		t.Fatalf("ReadOnlyState exposed Samples=%v, want nil telemetry contract", st.Samples)
+	}
+	s := newTestBridgeServer(nil, path, "127.0.0.1:18741", false)
+	s.Now = func() time.Time { return fixedNow }
+	s.MemProbe = func() (int64, int64) {
+		return 32000, 512
+	}
+	rec := doReq(s, http.MethodGet, "/api/factory-status", testBearer, nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status got %d: %s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		MemGuards []telemetry.MemGuard `json:"mem_guards"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.MemGuards) != 1 || payload.MemGuards[0].Machine != "local" || payload.MemGuards[0].Severity != "crit" || payload.MemGuards[0].Code != "MEM_GUARD_CRIT" {
+		t.Fatalf("mem_guards=%+v, want critical local MemProbe warning preserved", payload.MemGuards)
+	}
+}
+
 func TestReadOnlyStateRejectsUnsafeAndCorruptFiles(t *testing.T) {
 	_, path := openTestBook(t)
 	if _, _, err := ReadOnlyState(t.Context(), filepath.Join(t.TempDir(), "missing.db")); err == nil || !strings.Contains(err.Error(), "BRIDGE_BOOK") {

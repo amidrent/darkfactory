@@ -50,39 +50,20 @@ func projectStatus(ctx context.Context, file, project string, out io.Writer) err
 }
 
 // latestQueue returns the queue snapshot with the highest logical timestamp.
-// Equal timestamps keep the first maximum in event history order, and fall
-// back to the lexicographically smallest queue ID for an unknown order.
+// Ties on At are resolved strictly deterministically by the lexicographically
+// smallest queue ID. Real book transactions use strictly monotonic timestamps
+// and History intentionally evicts intermediate transient dispatch marks, so
+// the winner must not depend on History order or Go map iteration order.
 func latestQueue(s book.State) book.Queue {
-	arrival := make(map[string]int, len(s.History))
-	for i, mark := range s.History {
-		if _, seen := arrival[mark.ID]; !seen {
-			arrival[mark.ID] = i
-		}
-	}
 	var best book.Queue
 	bestID := ""
-	bestRank, bestKnown := 0, false
-	for _, id := range slices.Sorted(maps.Keys(s.Queues)) {
-		q := s.Queues[id]
+	have := false
+	for id, q := range s.Queues {
 		if q.At <= 0 {
 			continue
 		}
-		rank, known := arrival[id]
-		if q.At > best.At {
-			best, bestID, bestRank, bestKnown = q, id, rank, known
-			continue
-		}
-		if q.At < best.At {
-			continue
-		}
-		if known && bestKnown && rank != bestRank {
-			if rank < bestRank {
-				best, bestID, bestRank, bestKnown = q, id, rank, known
-			}
-			continue
-		}
-		if id < bestID {
-			best, bestID, bestRank, bestKnown = q, id, rank, known
+		if !have || q.At > best.At || (q.At == best.At && id < bestID) {
+			best, bestID, have = q, id, true
 		}
 	}
 	return best

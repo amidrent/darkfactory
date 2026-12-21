@@ -165,6 +165,9 @@ func ReadOnlyState(ctx context.Context, file string) (book.State, string, error)
 		}
 		return book.State{}, "", fault.New("BRIDGE_BOOK", "Check ledger schema and WAL access")
 	}
+	// Preserve the prior read-only bridge telemetry contract: Samples are not
+	// part of ReadOnlyState output, so stale samples cannot mask MemProbe.
+	s.Samples = nil
 	return s, head, nil
 }
 
@@ -359,6 +362,24 @@ type statusPayload struct {
 	Truncated      bool                    `json:"truncated,omitempty"`
 }
 
+// latestBridgeQueue selects the queue with the greatest At and resolves
+// equal-At ties by lexicographically smallest ID so status output never
+// depends on Go map iteration order.
+func latestBridgeQueue(st book.State) book.Queue {
+	var best book.Queue
+	bestID := ""
+	have := false
+	for id, q := range st.Queues {
+		if q.At <= 0 {
+			continue
+		}
+		if !have || q.At > best.At || (q.At == best.At && id < bestID) {
+			best, bestID, have = q, id, true
+		}
+	}
+	return best
+}
+
 func (s Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	q, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
@@ -390,12 +411,7 @@ func (s Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			hosts = map[string]*book.Sample{"local": {Machine: "local", Role: telemetry.LocalHostRole(total), Total: total, Free: free, At: atMs, Online: true}}
 		}
 	}
-	var latestQueue book.Queue
-	for _, q := range st.Queues {
-		if q.At > latestQueue.At {
-			latestQueue = q
-		}
-	}
+	latestQueue := latestBridgeQueue(st)
 	activeSlots := 0
 	for _, run := range st.Runs {
 		if run.End == 0 {
@@ -573,12 +589,7 @@ func buildStatusJSON(st book.State, writable bool, projectFilter, token string, 
 	})
 
 	quota := map[string]int{}
-	var latestQueue book.Queue
-	for _, q := range st.Queues {
-		if q.At > latestQueue.At {
-			latestQueue = q
-		}
-	}
+	latestQueue := latestBridgeQueue(st)
 	for k, v := range latestQueue.Quota {
 		cleanKey := safeField(k, 48, token)
 		if cleanKey != "" {
