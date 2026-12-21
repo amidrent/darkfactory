@@ -9,8 +9,11 @@
 #   df-evolution-deliver.sh --retire [--dry-run]
 # It runs the controlled retirement sequence:
 #   1. backup the four legacy unit files, their drop-ins and enablement links
-#      privately with SHA-256 checksums;
-#   2. disable and stop schedulers (timers) before stopping their services;
+#      (both *.wants and *.requires) privately with SHA-256 checksums;
+#   2. verify the user manager is reachable, inventory reverse dependencies /
+#      external triggers before any mutation, then disable and stop schedulers
+#      (timers) before stopping their services and drained them within a
+#      bounded timeout;
 #   3. move outstanding pending proposals/dream evidence into the private
 #      archive outside the active state and systemd search paths;
 #   4. verify the archived fragments, then remove them from the unit search
@@ -47,9 +50,24 @@ for arg in "$@"; do
   esac
 done
 if [[ $retire == false ]]; then
-  if [[ $dry_run == true ]]; then fail 'retired'; fi
-  fail 'usage: df-evolution-deliver.sh --retire [--dry-run]'
+  fail 'retired'
 fi
+
+# Optional explicit test hook: never used unless set by the caller. The script
+# is invoked through /bin/bash so fixtures do not need an executable bit (for
+# example under a noexec /tmp).
+systemctl_script=${DF_SYSTEMCTL_SCRIPT:-}
+if [[ -n $systemctl_script ]]; then
+  [[ $systemctl_script == /* ]] || fail 'invalid_systemctl_hook'
+  [[ -f $systemctl_script && ! -L $systemctl_script && -r $systemctl_script ]] || fail 'invalid_systemctl_hook'
+fi
+systemctl_user() {
+  if [[ -n $systemctl_script ]]; then
+    /bin/bash "$systemctl_script" "$@"
+  else
+    command systemctl "$@"
+  fi
+}
 
 home=${HOME:-}
 [[ -n $home && $home == /* && $home != / ]] || fail 'missing_home'
@@ -67,7 +85,16 @@ services=(df-dream.service df-evolution-deliver.service)
 units=("${timers[@]}" "${services[@]}")
 unit_dir=$config_home/systemd/user
 archive_root=$state_home/darkfactory-nightly-retired
-reports_dir=$state_home/darkfactory/reports
+home_state=$home/.local/state
+state_reports_dir=$state_home/darkfactory/reports
+home_reports_dir=$home_state/darkfactory/reports
+if [[ $state_reports_dir == "$home_reports_dir" ]]; then
+  reports_dirs=("$state_reports_dir")
+  reports_archive_names=(reports)
+else
+  reports_dirs=("$state_reports_dir" "$home_reports_dir")
+  reports_archive_names=(reports reports-home)
+fi
 dream_dir=$state_home/darkfactory-dream
 
 assert_private_dir() {
@@ -122,11 +149,11 @@ assert_safe_chain() {
   done
 }
 
-validate_private_if_exists() {
-  local path=$1 label=$2
-  assert_safe_chain "$state_home" "$path" "$label"
-  [[ ! -L $path ]] || fail "unsafe_$label"
-  if [[ -e $path ]]; then assert_private_dir "$path" "$label"; fi
+validate_private_path() {
+  local base=$1 target=$2 label=$3
+  assert_safe_chain "$base" "$target" "$label"
+  [[ ! -L $target ]] || fail "unsafe_$label"
+  if [[ -e $target ]]; then assert_private_dir "$target" "$label"; fi
 }
 
 unit_file_state() {
@@ -141,8 +168,9 @@ unit_file_state() {
 }
 
 ensure_private_dir "$state_home" 'state_home'
-validate_private_if_exists "$reports_dir" 'pending_reports'
-validate_private_if_exists "$dream_dir" 'dream_state'
+validate_private_path "$state_home" "$state_reports_dir" 'pending_reports'
+validate_private_path "$home" "$home_reports_dir" 'pending_reports'
+validate_private_path "$state_home" "$dream_dir" 'dream_state'
 [[ ! -L $archive_root ]] || fail 'unsafe_archive_root'
 if [[ -e $archive_root ]]; then assert_private_dir "$archive_root" 'archive_root'; fi
 
@@ -154,10 +182,20 @@ if [[ -e $unit_dir ]]; then
   unit_dir_exists=true
 fi
 
+json_escape() {
+  local value=$1
+  value=${value//\\/\\\\}
+  value=${value//\"/\\\"}
+  value=${value//$'\n'/\\n}
+  value=${value//$'\r'/\\r}
+  value=${value//$'\t'/\\t}
+  printf '%s' "$value"
+}
+
 json_array() {
   local out='[' sep='' item
   for item in "$@"; do
-    out+="${sep}\"$item\""
+    out+="${sep}\"$(json_escape "$item")\""
     sep=','
   done
   printf '%s]' "$out"
@@ -172,18 +210,90 @@ for unit in "${units[@]}"; do
   esac
 done
 reports_pending=false
+for reports_dir in "${reports_dirs[@]}"; do
+  if [[ -d $reports_dir && ! -L $reports_dir ]]; then reports_pending=true; fi
+done
 dream_pending=false
-if [[ -d $reports_dir ]]; then reports_pending=true; fi
-if [[ -d $dream_dir ]]; then dream_pending=true; fi
+if [[ -d $dream_dir && ! -L $dream_dir ]]; then dream_pending=true; fi
 
 if [[ $dry_run == true ]]; then
   all_json=$(json_array "${units[@]}")
   present_json=$(json_array ${present_units[@]+"${present_units[@]}"})
   masked_json=$(json_array ${masked_units[@]+"${masked_units[@]}"})
   printf '{"schema":"df-nightly-retirement.v1","status":"planned","dry_run":true,"units":%s,"present_units":%s,"masked_units":%s,"pending":{"reports":%s,"dream_state":%s},"archive_root":"%s"}\n' \
-    "$all_json" "$present_json" "$masked_json" "$reports_pending" "$dream_pending" "$archive_root"
+    "$all_json" "$present_json" "$masked_json" "$reports_pending" "$dream_pending" "$(json_escape "$archive_root")"
   exit 0
 fi
+
+# User manager must be reachable before anything is moved or stopped.
+manager_reachable() {
+  local version rc=0
+  version=$(systemctl_user --user show --property=Version --value 2>/dev/null) || rc=$?
+  (( rc == 0 )) && [[ -n $version ]]
+}
+manager_reachable || fail 'manager_unreachable'
+
+refs_retired_unit() {
+  local file=$1
+  grep -Eq '^[^#;]*(df-dream\.(service|timer)|df-evolution-deliver\.(service|timer))([^[:alnum:]_.-]|$)' -- "$file"
+}
+
+# Inventory external dependent/trigger units before any mutation. Triggers
+# such as df-dream.path / df-evolution-deliver.path or *.socket, and any other
+# external unit referencing a retired target, must not be silently broken.
+check_external_dependents() {
+  local entry name base sub rel
+  [[ $unit_dir_exists == true ]] || return 0
+  for entry in "$unit_dir"/*; do
+    [[ -e $entry || -L $entry ]] || continue
+    name=$(basename -- "$entry")
+    case $name in
+      df-dream.service|df-dream.timer|df-evolution-deliver.service|df-evolution-deliver.timer) continue ;;
+      df-dream.service.d|df-dream.timer.d|df-evolution-deliver.service.d|df-evolution-deliver.timer.d) continue ;;
+      *.wants|*.requires) continue ;;
+    esac
+    base=${name%.*}
+    case $base in
+      df-dream|df-evolution-deliver)
+        fail "unexpected_dependent_unit: $name"
+        ;;
+    esac
+    if [[ -f $entry && ! -L $entry ]]; then
+      if refs_retired_unit "$entry"; then fail "unexpected_dependent_unit: $name"; fi
+    elif [[ -d $entry && ! -L $entry ]]; then
+      while IFS= read -r -d '' sub; do
+        if refs_retired_unit "$sub"; then
+          rel=${sub#"$unit_dir"/}
+          fail "unexpected_dependent_unit: $rel"
+        fi
+      done < <(find "$entry" -type f -print0 2>/dev/null)
+    fi
+  done
+}
+check_external_dependents
+
+# Reverse dependencies of retired services reveal external callers (path or
+# socket triggers, units Requiring/Wanting a retired service) that removal
+# would break. Standard aggregate targets/slices are expected graph noise.
+check_reverse_dependencies() {
+  local service output line
+  for service in "${services[@]}"; do
+    output=$(systemctl_user --user list-dependencies --reverse --plain --no-legend -- "$service") \
+      || fail "dependency_query_failed: $service"
+    while IFS= read -r line; do
+      line=${line#"${line%%[![:space:]]*}"}
+      [[ -n $line ]] || continue
+      line=${line%%[[:space:]]*}
+      [[ $line == "$service" ]] && continue
+      case " ${units[*]} " in *" $line "*) continue ;; esac
+      case $line in
+        *.target|*.slice) continue ;;
+      esac
+      fail "unexpected_dependent_unit: $line"
+    done <<< "$output"
+  done
+}
+check_reverse_dependencies
 
 ensure_private_dir "$archive_root" 'archive_root'
 stamp=$(date -u +%Y%m%dT%H%M%SZ) || fail 'clock_failed'
@@ -225,47 +335,99 @@ if [[ $unit_dir_exists == true ]]; then
       cp -a -- "$dropin" "$run_dir/backup/units/$unit.d" || fail 'backup_failed'
     fi
   done
-  for wants in "$unit_dir"/*.wants; do
-    [[ -e $wants || -L $wants ]] || continue
-    [[ -d $wants && ! -L $wants ]] || fail 'unsafe_enablement_dir'
-    wants_name=$(basename -- "$wants")
+  for enablement in "$unit_dir"/*.wants "$unit_dir"/*.requires; do
+    [[ -e $enablement || -L $enablement ]] || continue
+    [[ -d $enablement && ! -L $enablement ]] || fail 'unsafe_enablement_dir'
+    enablement_name=$(basename -- "$enablement")
     for unit in "${units[@]}"; do
-      link=$wants/$unit
+      link=$enablement/$unit
       [[ -L $link || -e $link ]] || continue
-      mkdir -p -- "$run_dir/backup/enablement/$wants_name" || fail 'backup_failed'
-      chmod 700 -- "$run_dir/backup/enablement/$wants_name" || fail 'backup_failed'
-      cp -a -- "$link" "$run_dir/backup/enablement/$wants_name/$unit" || fail 'backup_failed'
+      mkdir -p -- "$run_dir/backup/enablement/$enablement_name" || fail 'backup_failed'
+      chmod 700 -- "$run_dir/backup/enablement/$enablement_name" || fail 'backup_failed'
+      cp -a -- "$link" "$run_dir/backup/enablement/$enablement_name/$unit" || fail 'backup_failed'
     done
   done
 fi
 write_evidence_index
 
 # 2. Stop schedulers before services: disable+stop every timer first, then
-#    stop the oneshot services (drain). A failure aborts before fragment removal.
+#    stop the oneshot services and drain them within a bounded timeout. A
+#    failure aborts before pending evidence or fragments are touched.
 manager_unit_loaded() {
   local state rc=0
-  state=$(systemctl --user show --property=LoadState --value "$1" 2>/dev/null) || rc=$?
-  (( rc == 0 )) || return 1
+  state=$(systemctl_user --user show --property=LoadState --value "$1" 2>/dev/null) || rc=$?
+  (( rc == 0 )) || fail "show_failed: $1"
+  [[ -n $state ]] || fail "show_empty: $1"
   [[ $state == loaded ]]
 }
 for timer in "${timers[@]}"; do
   if manager_unit_loaded "$timer" || [[ $(unit_file_state "$timer") == file ]]; then
-    systemctl --user disable --now "$timer" || fail "stop_timer_failed: $timer"
+    systemctl_user --user disable --now "$timer" || fail "stop_timer_failed: $timer"
   fi
 done
 for service in "${services[@]}"; do
   if manager_unit_loaded "$service" || [[ $(unit_file_state "$service") == file ]]; then
-    systemctl --user stop "$service" || fail "stop_service_failed: $service"
+    systemctl_user --user stop "$service" || fail "stop_service_failed: $service"
   fi
+done
+
+assert_unit_inactive() {
+  local unit=$1 rc=0
+  systemctl_user --user is-active --quiet "$unit" || rc=$?
+  case $rc in
+    0) fail "unit_still_active: $unit" ;;
+    3|4) ;;
+    *) fail "is_active_failed: $unit" ;;
+  esac
+}
+
+drain_services() {
+  local drain_seconds=${DF_RETIRE_DRAIN_SECONDS:-30}
+  local poll_ms=${DF_RETIRE_POLL_MS:-500}
+  [[ $drain_seconds =~ ^[0-9]+$ ]] || fail 'invalid_drain_seconds'
+  [[ $poll_ms =~ ^[0-9]+$ ]] || fail 'invalid_poll_ms'
+  (( poll_ms > 0 )) || fail 'invalid_poll_ms'
+  local deadline=$((SECONDS + drain_seconds)) service rc active sleep_s
+  while :; do
+    active=false
+    for service in "${services[@]}"; do
+      rc=0
+      systemctl_user --user is-active --quiet "$service" || rc=$?
+      case $rc in
+        0) active=true ;;
+        3|4) ;;
+        *) fail "is_active_failed: $service" ;;
+      esac
+    done
+    if [[ $active == false ]]; then return 0; fi
+    (( SECONDS < deadline )) || fail 'drain_timeout'
+    sleep_s=$(printf '%d.%03d' $((poll_ms / 1000)) $((poll_ms % 1000)))
+    sleep "$sleep_s" || fail 'drain_sleep_failed'
+  done
+}
+
+# Check masked units too: a mask must never hide a still-active legacy unit
+# before pending evidence is moved out of live state.
+for unit in ${masked_units[@]+"${masked_units[@]}"}; do
+  assert_unit_inactive "$unit"
+done
+drain_services
+for unit in "${units[@]}"; do
+  assert_unit_inactive "$unit"
 done
 
 # 3. Archive outstanding pending proposals and dream evidence out of live state.
 reports_archived=false
 dream_archived=false
-if [[ -d $reports_dir && ! -L $reports_dir ]]; then
-  mv -- "$reports_dir" "$run_dir/pending/reports" || fail 'archive_pending_failed'
-  reports_archived=true
-fi
+reports_index=0
+for reports_dir in "${reports_dirs[@]}"; do
+  archive_name=${reports_archive_names[$reports_index]}
+  if [[ -d $reports_dir && ! -L $reports_dir ]]; then
+    mv -- "$reports_dir" "$run_dir/pending/$archive_name" || fail 'archive_pending_failed'
+    reports_archived=true
+  fi
+  reports_index=$((reports_index + 1))
+done
 if [[ -d $dream_dir && ! -L $dream_dir ]]; then
   mv -- "$dream_dir" "$run_dir/pending/darkfactory-dream" || fail 'archive_pending_failed'
   dream_archived=true
@@ -295,14 +457,14 @@ if [[ $unit_dir_exists == true ]]; then
       rm -rf -- "$dropin" || fail 'remove_dropin_failed'
     fi
   done
-  for wants in "$unit_dir"/*.wants; do
-    [[ -e $wants || -L $wants ]] || continue
-    [[ -d $wants && ! -L $wants ]] || fail 'unsafe_enablement_dir'
-    wants_name=$(basename -- "$wants")
+  for enablement in "$unit_dir"/*.wants "$unit_dir"/*.requires; do
+    [[ -e $enablement || -L $enablement ]] || continue
+    [[ -d $enablement && ! -L $enablement ]] || fail 'unsafe_enablement_dir'
+    enablement_name=$(basename -- "$enablement")
     for unit in "${units[@]}"; do
-      link=$wants/$unit
+      link=$enablement/$unit
       [[ -L $link || -e $link ]] || continue
-      backup=$run_dir/backup/enablement/$wants_name/$unit
+      backup=$run_dir/backup/enablement/$enablement_name/$unit
       if [[ -L $link ]]; then
         [[ -L $backup && $(readlink -- "$link") == "$(readlink -- "$backup")" ]] || fail 'archive_mismatch'
       else
@@ -313,12 +475,15 @@ if [[ $unit_dir_exists == true ]]; then
   done
 fi
 
-# 5. Reload the user manager and verify inactive/disabled/absent.
-systemctl --user daemon-reload || fail 'daemon_reload_failed'
+# 5. Reload the user manager and verify inactive/disabled/absent fail-closed.
+systemctl_user --user daemon-reload || fail 'daemon_reload_failed'
 for unit in "${units[@]}"; do
-  loaded=$(systemctl --user show --property=LoadState --value "$unit" 2>/dev/null || true)
+  loaded=
+  rc=0
+  loaded=$(systemctl_user --user show --property=LoadState --value "$unit" 2>/dev/null) || rc=$?
+  (( rc == 0 )) || fail "show_failed: $unit"
   case $loaded in
-    ''|not-found) ;;
+    not-found) ;;
     masked)
       preserved=false
       for masked in ${masked_units[@]+"${masked_units[@]}"}; do
@@ -326,10 +491,17 @@ for unit in "${units[@]}"; do
       done
       $preserved || fail "unit_still_masked: $unit"
       ;;
+    '') fail "show_empty: $unit" ;;
     *) fail "unit_still_loaded: $unit" ;;
   esac
-  if systemctl --user is-active --quiet "$unit" 2>/dev/null; then fail "unit_still_active: $unit"; fi
-  if systemctl --user is-enabled --quiet "$unit" 2>/dev/null; then fail "unit_still_enabled: $unit"; fi
+  assert_unit_inactive "$unit"
+  rc=0
+  systemctl_user --user is-enabled --quiet "$unit" || rc=$?
+  case $rc in
+    0) fail "unit_still_enabled: $unit" ;;
+    1|4) ;;
+    *) fail "is_enabled_failed: $unit" ;;
+  esac
   remaining=$(unit_file_state "$unit")
   [[ $remaining == none || $remaining == mask ]] || fail "unit_file_present: $unit"
 done
@@ -344,4 +516,4 @@ cat > "$run_dir/manifest.json" <<EOF
 EOF
 chmod 600 -- "$run_dir/manifest.json" || fail 'manifest_failed'
 
-printf '{"schema":"df-nightly-retirement.v1","status":"retired","archive":"%s","units":%s}\n' "$run_dir" "$all_json"
+printf '{"schema":"df-nightly-retirement.v1","status":"retired","archive":"%s","units":%s}\n' "$(json_escape "$run_dir")" "$all_json"

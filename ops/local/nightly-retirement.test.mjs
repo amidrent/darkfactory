@@ -49,8 +49,32 @@ check_unit() {
   local unit=$1
   [[ $allowed == *" $unit "* ]] || { echo "unexpected unit: $unit" >&2; exit 65; }
 }
+if [[ $cmd == show && " $* " == *" --property=Version "* && -n \${FAKE_FAIL_REACHABILITY:-} ]]; then
+  echo "injected unreachable manager" >&2
+  exit 76
+fi
+if [[ -e $state/reloaded ]]; then
+  if [[ $cmd == show && -n \${FAKE_FAIL_SHOW_AFTER_RELOAD:-} ]]; then
+    echo "injected show transport failure" >&2
+    exit 76
+  fi
+  if [[ $cmd == is-active && -n \${FAKE_FAIL_IS_ACTIVE_AFTER_RELOAD:-} ]]; then
+    echo "injected is-active transport failure" >&2
+    exit 77
+  fi
+  if [[ $cmd == is-enabled && -n \${FAKE_FAIL_IS_ENABLED_AFTER_RELOAD:-} ]]; then
+    echo "injected is-enabled transport failure" >&2
+    exit 78
+  fi
+fi
 case $cmd in
   show)
+    if [[ " $* " == *" --property=Version "* ]]; then
+      [[ " $* " == *" --value "* ]] || { echo "expected --value" >&2; exit 78; }
+      printf '255.4-fake\\n'
+      exit 0
+    fi
+    [[ " $* " == *" --property=LoadState "* && " $* " == *" --value "* ]] || { echo "unsupported show args: $*" >&2; exit 78; }
     unit=\${*: -1}
     check_unit "$unit"
     path=$unit_dir/$unit
@@ -61,6 +85,17 @@ case $cmd in
     else
       printf 'not-found\\n'
     fi
+    ;;
+  list-dependencies)
+    [[ " $* " == *" --reverse "* && " $* " == *" --plain "* && " $* " == *" --no-legend "* ]] || { echo "unsupported list-dependencies args: $*" >&2; exit 79; }
+    unit=\${*: -1}
+    check_unit "$unit"
+    if [[ -n \${FAKE_FAIL_LIST_DEPS:-} ]]; then
+      echo "injected dependency query failure" >&2
+      exit 80
+    fi
+    printf '%s\\n' "$unit"
+    if [[ -n \${FAKE_EXTRA_DEPENDENT:-} ]]; then printf '  %s\\n' "$FAKE_EXTRA_DEPENDENT"; fi
     ;;
   disable)
     [[ \${1:-} == --now ]] || { echo "expected --now" >&2; exit 66; }
@@ -82,24 +117,26 @@ case $cmd in
       echo "injected stop failure" >&2
       exit 70
     fi
-    rm -f -- "$state/active/$1"
+    if [[ -n \${FAKE_DRAIN_POLLS:-} ]]; then
+      printf '%s\\n' "$FAKE_DRAIN_POLLS" > "$state/drain.$1"
+    elif [[ -n \${FAKE_KEEP_ACTIVE:-} ]]; then
+      :
+    else
+      rm -f -- "$state/active/$1"
+    fi
     ;;
   daemon-reload)
     for unit in df-dream.service df-dream.timer df-evolution-deliver.service df-evolution-deliver.timer; do
       path=$unit_dir/$unit
       if [[ -e $path || -L $path ]]; then
-        if [[ ! -L $path ]]; then
-          echo "unit file still present: $unit" >&2
-          exit 71
-        fi
-        if [[ $(readlink -- "$path") != /dev/null ]]; then
+        if [[ ! -L $path || $(readlink -- "$path") != /dev/null ]]; then
           echo "unit file still present: $unit" >&2
           exit 71
         fi
       fi
-      for wants in "$unit_dir"/*.wants; do
-        [[ -e $wants || -L $wants ]] || continue
-        if [[ -e $wants/$unit || -L $wants/$unit ]]; then
+      for enablement in "$unit_dir"/*.wants "$unit_dir"/*.requires; do
+        [[ -e $enablement || -L $enablement ]] || continue
+        if [[ -e $enablement/$unit || -L $enablement/$unit ]]; then
           echo "enablement link still present: $unit" >&2
           exit 72
         fi
@@ -109,20 +146,35 @@ case $cmd in
         exit 73
       fi
     done
+    touch "$state/reloaded"
     ;;
   is-active)
     [[ \${1:-} == --quiet ]] || exit 74
     shift || true
-    check_unit "\${1:-}"
-    if [[ -e $state/active/$1 ]]; then exit 0; fi
+    [[ $# -eq 1 ]] || exit 74
+    check_unit "$1"
+    unit=$1
+    if [[ -e $state/active/$unit ]]; then
+      if [[ -e $state/drain.$unit ]]; then
+        n=$(<"$state/drain.$unit")
+        if (( n <= 1 )); then
+          rm -f -- "$state/active/$unit" "$state/drain.$unit"
+        else
+          printf '%s\\n' "$((n - 1))" > "$state/drain.$unit"
+        fi
+      fi
+      exit 0
+    fi
     exit 3
     ;;
   is-enabled)
     [[ \${1:-} == --quiet ]] || exit 74
     shift || true
-    check_unit "\${1:-}"
+    [[ $# -eq 1 ]] || exit 74
+    check_unit "$1"
     if [[ -e $state/enabled/$1 ]]; then exit 0; fi
-    exit 1
+    if [[ -e $unit_dir/$1 || -L $unit_dir/$1 ]]; then exit 1; fi
+    exit 4
     ;;
   *)
     echo "unsupported fake command: $cmd" >&2
@@ -148,24 +200,27 @@ const LEGACY_UNITS = {
   'df-evolution-deliver.timer': '[Unit]\nDescription=Legacy weekly timer fixture\n\n[Timer]\nUnit=df-evolution-deliver.service\nOnCalendar=Sun *-*-* 07:00:00 UTC\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n',
 };
 
-function seedFixture(t, { withPending = true, masked = [] } = {}) {
-  const home = mkdtempSync(join(tmpdir(), 'df-nightly-retire-'));
+function seedFixture(t, { withPending = true, masked = [], distinctState = false, homePrefix = 'df-nightly-retire-' } = {}) {
+  const home = mkdtempSync(join(tmpdir(), homePrefix));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const configHome = join(home, '.config');
-  const stateHome = join(home, '.local', 'state');
+  const homeState = join(home, '.local', 'state');
+  const stateHome = distinctState ? join(home, 'xdg-state') : homeState;
   const unitDir = join(configHome, 'systemd', 'user');
   const fakeState = join(home, 'fake-systemd');
   const binDir = join(home, 'bin');
+  const fakeScript = join(home, 'fake-systemctl');
   const logPath = join(home, 'systemctl.log');
   const hcLog = join(home, 'hc.log');
   const nodeLog = join(home, 'node.log');
-  for (const dir of [binDir, stateHome, configHome, join(fakeState, 'active'), join(fakeState, 'enabled'), unitDir, join(unitDir, 'timers.target.wants')]) {
+  for (const dir of [binDir, homeState, stateHome, configHome, join(fakeState, 'active'), join(fakeState, 'enabled'), unitDir, join(unitDir, 'timers.target.wants')]) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
   const fx = {
-    home, configHome, stateHome, unitDir, binDir, fakeState, logPath, hcLog, nodeLog,
+    home, configHome, stateHome, homeState, unitDir, binDir, fakeState, fakeScript, logPath, hcLog, nodeLog,
     archiveRoot: join(stateHome, 'darkfactory-nightly-retired'),
     reportsDir: join(stateHome, 'darkfactory', 'reports'),
+    homeReportsDir: join(homeState, 'darkfactory', 'reports'),
     dreamDir: join(stateHome, 'darkfactory-dream'),
     legacyUnits: {}, dropins: {}, enablement: {}, unrelated: {}, reportsFiles: {}, dreamFiles: {},
   };
@@ -233,10 +288,10 @@ function seedFixture(t, { withPending = true, masked = [] } = {}) {
       fx.dreamFiles[rel] = content;
     }
   }
-  writeFileSync(join(binDir, 'systemctl'), FAKE_SYSTEMCTL, { mode: 0o755 });
+  writeFileSync(fakeScript, FAKE_SYSTEMCTL, { mode: 0o600 });
+  chmodSync(fakeScript, 0o600);
   writeFileSync(join(binDir, 'hc'), FAKE_HC, { mode: 0o755 });
   writeFileSync(join(binDir, 'node'), FAKE_NODE, { mode: 0o755 });
-  chmodSync(join(binDir, 'systemctl'), 0o755);
   chmodSync(join(binDir, 'hc'), 0o755);
   chmodSync(join(binDir, 'node'), 0o755);
   fx.env = {
@@ -245,6 +300,7 @@ function seedFixture(t, { withPending = true, masked = [] } = {}) {
     XDG_CONFIG_HOME: configHome,
     XDG_STATE_HOME: stateHome,
     PATH: `${binDir}:${process.env.PATH || '/usr/bin:/bin'}`,
+    DF_SYSTEMCTL_SCRIPT: fakeScript,
     FAKE_SYSTEMCTL_STATE: fakeState,
     FAKE_SYSTEMCTL_LOG: logPath,
     FAKE_UNIT_DIR: unitDir,
@@ -599,4 +655,196 @@ test('masked legacy units are preserved as masks and never unmasked or restarted
   assert.equal(log.includes('--user disable --now df-dream.timer'), false);
   assert.ok(log.includes('--user disable --now df-evolution-deliver.timer'));
   assert.ok(log.includes('--user stop df-dream.service'));
+});
+
+test('fixture fake systemctl is invoked via /bin/bash without +x and without host PATH fallback', t => {
+  const fx = seedFixture(t);
+  assert.equal(statSync(fx.fakeScript).mode & 0o111, 0);
+  assert.equal(existsSync(join(fx.binDir, 'systemctl')), false);
+  const source = read(wrapperPath);
+  assert.match(source, /DF_SYSTEMCTL_SCRIPT/);
+  assert.match(source, /\/bin\/bash "\$systemctl_script"/);
+  const { runDir } = retireSuccessfully(fx);
+  assert.ok(existsSync(join(runDir, 'manifest.json')));
+});
+
+test('external dependent units and path/socket triggers fail closed before any mutation', t => {
+  {
+    const fx = seedFixture(t);
+    writeFileSync(join(fx.unitDir, 'df-dream.path'), '[Path]\nPathChanged=/tmp/x\nUnit=df-dream.service\n', { mode: 0o600 });
+    const result = runWrapper(fx, ['--retire']);
+    assert.equal(result.status, 2);
+    assert.equal(result.stderr, 'evolution_deliver_unexpected_dependent_unit: df-dream.path\n');
+    assert.equal(existsSync(fx.archiveRoot), false);
+    assert.equal(logLines(fx).some(line => /--user (?:disable|stop|daemon-reload)\b/.test(line)), false);
+    for (const [name, content] of Object.entries(fx.legacyUnits)) {
+      assert.equal(read(join(fx.unitDir, name)), content, name);
+    }
+    for (const [rel, content] of Object.entries(fx.reportsFiles)) {
+      assert.equal(read(join(fx.reportsDir, rel)), content);
+    }
+  }
+  {
+    const fx = seedFixture(t);
+    writeFileSync(join(fx.unitDir, 'external.service'), '[Unit]\nRequires=df-evolution-deliver.service\n', { mode: 0o600 });
+    const result = runWrapper(fx, ['--retire']);
+    assert.equal(result.status, 2);
+    assert.equal(result.stderr, 'evolution_deliver_unexpected_dependent_unit: external.service\n');
+    assert.equal(existsSync(fx.archiveRoot), false);
+    assert.equal(logLines(fx).some(line => /--user (?:disable|stop|daemon-reload)\b/.test(line)), false);
+  }
+  {
+    const fx = seedFixture(t);
+    const result = runWrapper(fx, ['--retire'], { FAKE_EXTRA_DEPENDENT: 'df-evolution-deliver.path' });
+    assert.equal(result.status, 2);
+    assert.equal(result.stderr, 'evolution_deliver_unexpected_dependent_unit: df-evolution-deliver.path\n');
+    assert.ok(logLines(fx).includes('--user list-dependencies --reverse --plain --no-legend -- df-dream.service'));
+    assert.equal(existsSync(fx.archiveRoot), false);
+    assert.equal(logLines(fx).some(line => /--user (?:disable|stop|daemon-reload)\b/.test(line)), false);
+  }
+});
+
+test('retirement archives and removes both *.wants and *.requires enablement links', t => {
+  const fx = seedFixture(t);
+  mkdirSync(join(fx.unitDir, 'multi-user.target.requires'), { recursive: true, mode: 0o700 });
+  symlinkSync('/etc/systemd/user/df-dream.service', join(fx.unitDir, 'multi-user.target.requires', 'df-dream.service'));
+  const { runDir } = retireSuccessfully(fx);
+  assert.equal(lstatSync(join(fx.unitDir, 'multi-user.target.requires', 'df-dream.service'), { throwIfNoEntry: false }), undefined);
+  const backup = join(runDir, 'backup', 'enablement', 'multi-user.target.requires', 'df-dream.service');
+  assert.ok(lstatSync(backup).isSymbolicLink());
+  assert.equal(readlinkSync(backup), '/etc/systemd/user/df-dream.service');
+  assert.match(read(join(runDir, 'SYMLINKS.txt')), /backup\/enablement\/multi-user\.target\.requires\/df-dream\.service -> \/etc\/systemd\/user\/df-dream\.service/);
+});
+
+test('retirement drains active services cleanly within timeout and fails closed on drain timeout', t => {
+  {
+    const fx = seedFixture(t);
+    const result = runWrapper(fx, ['--retire'], {
+      FAKE_DRAIN_POLLS: '2',
+      DF_RETIRE_DRAIN_SECONDS: '5',
+      DF_RETIRE_POLL_MS: '10',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const payload = JSON.parse(result.stdout);
+    assert.ok(existsSync(join(payload.archive, 'manifest.json')));
+    const activePolls = logLines(fx).filter(line => line === '--user is-active --quiet df-dream.service').length;
+    assert.ok(activePolls >= 4, `expected bounded drain polls, got ${activePolls}`);
+    assert.equal(existsSync(join(fx.fakeState, 'active', 'df-dream.service')), false);
+  }
+  {
+    const fx = seedFixture(t);
+    const result = runWrapper(fx, ['--retire'], {
+      FAKE_KEEP_ACTIVE: '1',
+      DF_RETIRE_DRAIN_SECONDS: '0',
+      DF_RETIRE_POLL_MS: '10',
+    });
+    assert.equal(result.status, 2);
+    assert.equal(result.stderr, 'evolution_deliver_drain_timeout\n');
+    const log = logLines(fx);
+    assert.equal(log.includes('--user daemon-reload'), false);
+    const dirs = runDirs(fx);
+    assert.equal(dirs.length, 1);
+    assert.equal(existsSync(join(fx.archiveRoot, dirs[0], 'manifest.json')), false);
+    for (const [rel, content] of Object.entries(fx.reportsFiles)) {
+      assert.equal(read(join(fx.reportsDir, rel)), content);
+    }
+    for (const [rel, content] of Object.entries(fx.dreamFiles)) {
+      assert.equal(read(join(fx.dreamDir, rel)), content);
+    }
+    for (const [name, content] of Object.entries(fx.legacyUnits)) {
+      assert.equal(read(join(fx.unitDir, name)), content, name);
+    }
+  }
+});
+
+test('retirement archives legacy HOME reports even when XDG_STATE_HOME is distinct', t => {
+  const fx = seedFixture(t, { distinctState: true });
+  const legacyFiles = {
+    '20261221T020000Z/legacy-weekly-audit.json': '{"legacy":true}\n',
+    '20261221T020000Z/legacy-dream.json': '{"legacy":"dream"}\n',
+  };
+  for (const [rel, content] of Object.entries(legacyFiles)) {
+    writePrivate(join(fx.homeReportsDir, rel), content);
+  }
+  const { runDir } = retireSuccessfully(fx);
+  assert.equal(existsSync(fx.reportsDir), false);
+  assert.equal(existsSync(fx.homeReportsDir), false);
+  for (const [rel, content] of Object.entries(fx.reportsFiles)) {
+    assert.equal(read(join(runDir, 'pending', 'reports', rel)), content);
+  }
+  for (const [rel, content] of Object.entries(legacyFiles)) {
+    assert.equal(read(join(runDir, 'pending', 'reports-home', rel)), content);
+  }
+  const manifest = JSON.parse(read(join(runDir, 'manifest.json')));
+  assert.deepEqual(manifest.pending, { reports: true, dream_state: true });
+});
+
+test('retirement fails closed on manager transport errors and never writes a success manifest', t => {
+  {
+    const fx = seedFixture(t);
+    const result = runWrapper(fx, ['--retire'], { FAKE_FAIL_SHOW_AFTER_RELOAD: '1' });
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /^evolution_deliver_show_failed: df-dream\.timer$/m);
+    const dirs = runDirs(fx);
+    assert.equal(dirs.length, 1);
+    assert.equal(existsSync(join(fx.archiveRoot, dirs[0], 'manifest.json')), false);
+    assert.ok(logLines(fx).includes('--user daemon-reload'));
+  }
+  {
+    const fx = seedFixture(t);
+    const result = runWrapper(fx, ['--retire'], { FAKE_FAIL_IS_ACTIVE_AFTER_RELOAD: '1' });
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /^evolution_deliver_is_active_failed: df-dream\.timer$/m);
+    const dirs = runDirs(fx);
+    assert.equal(dirs.length, 1);
+    assert.equal(existsSync(join(fx.archiveRoot, dirs[0], 'manifest.json')), false);
+  }
+  {
+    const fx = seedFixture(t);
+    const result = runWrapper(fx, ['--retire'], { FAKE_FAIL_IS_ENABLED_AFTER_RELOAD: '1' });
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /^evolution_deliver_is_enabled_failed: df-dream\.timer$/m);
+    const dirs = runDirs(fx);
+    assert.equal(dirs.length, 1);
+    assert.equal(existsSync(join(fx.archiveRoot, dirs[0], 'manifest.json')), false);
+  }
+  {
+    const fx = seedFixture(t);
+    const result = runWrapper(fx, ['--retire'], { FAKE_FAIL_REACHABILITY: '1' });
+    assert.equal(result.status, 2);
+    assert.equal(result.stderr, 'evolution_deliver_manager_unreachable\n');
+    assert.equal(existsSync(fx.archiveRoot), false);
+    assert.equal(logLines(fx).some(line => /--user (?:disable|stop|daemon-reload|list-dependencies)\b/.test(line)), false);
+    for (const [rel, content] of Object.entries(fx.reportsFiles)) {
+      assert.equal(read(join(fx.reportsDir, rel)), content);
+    }
+  }
+});
+
+test('active masked legacy units fail closed before pending evidence is moved', t => {
+  const fx = seedFixture(t, { masked: ['df-dream.service'] });
+  writeFileSync(join(fx.fakeState, 'active', 'df-dream.service'), '');
+  const result = runWrapper(fx, ['--retire']);
+  assert.equal(result.status, 2);
+  assert.equal(result.stderr, 'evolution_deliver_unit_still_active: df-dream.service\n');
+  assert.equal(logLines(fx).includes('--user daemon-reload'), false);
+  for (const [rel, content] of Object.entries(fx.reportsFiles)) {
+    assert.equal(read(join(fx.reportsDir, rel)), content);
+  }
+  for (const [rel, content] of Object.entries(fx.dreamFiles)) {
+    assert.equal(read(join(fx.dreamDir, rel)), content);
+  }
+  const dirs = runDirs(fx);
+  assert.equal(dirs.length, 1);
+  assert.equal(existsSync(join(fx.archiveRoot, dirs[0], 'manifest.json')), false);
+});
+
+test('JSON output safely escapes quote and backslash characters in paths', t => {
+  const fx = seedFixture(t, { homePrefix: 'df "quote-\\-' });
+  const { payload } = retireSuccessfully(fx);
+  assert.equal(typeof payload.archive, 'string');
+  assert.ok(payload.archive.startsWith(fx.home), payload.archive);
+  assert.equal(dirname(payload.archive), fx.archiveRoot);
+  const manifest = JSON.parse(read(join(payload.archive, 'manifest.json')));
+  assert.equal(manifest.schema, 'df-nightly-retirement.v1');
 });
