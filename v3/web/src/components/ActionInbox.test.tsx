@@ -30,6 +30,18 @@ const state: State = {
   Decisions: { D1: { ID: "D1", Actor: "owner", Reason: "Выбор", At: 20 } },
 };
 
+test("compact question headings outrank the later widgets.css rules", async () => {
+  // Vitest stubs CSS imports in Node.
+  const { readFileSync } = await vi.importActual<{
+    readFileSync(path: URL, encoding: "utf8"): string;
+  }>("node:fs");
+  const inboxCss = readFileSync(new URL("../inbox.css", import.meta.url), "utf8");
+  const mobile = inboxCss.split("@media (max-width: 767px)")[1]?.split("\n}")[0];
+  // (0,3,1) must strictly beat .inbox .question h2 (0,2,1), not tie it.
+  expect(mobile).toMatch(/^\s*\.inbox \.inbox-actions \.inbox-action h2\s*\{[^}]*font-size:\s*1rem;/m);
+  expect(inboxCss).toMatch(/^\.inbox \.inbox-action h2\s*\{[^}]*max-width:\s*none;/m);
+});
+
 test("only a reversible non-stop question is a single tap", () => {
   expect(needsConfirmation(question)).toBe(false);
   expect(needsConfirmation({ ...question, Kind: "red_stop" })).toBe(true);

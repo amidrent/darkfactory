@@ -11,6 +11,7 @@
   line-height: 1.4;
 }
 .inbox .inbox-action h2 {
+  max-width: none;
   flex-wrap: wrap;
   gap: 6px 10px;
   font-size: 1.125rem;
@@ -178,7 +179,7 @@ dialog[open]:has(> .request-detail) {
   .inbox .inbox-action h3 {
     font-size: var(--small);
   }
-  .inbox .inbox-action h2 {
+  .inbox .inbox-actions .inbox-action h2 {
     font-size: 1rem;
   }
   .inbox .inbox-action .actions {

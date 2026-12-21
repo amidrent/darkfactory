@@ -141,6 +141,10 @@ function SpecAction({
   useLayoutEffect(() => {
     if (choosing) field.current?.focus();
   }, [choosing]);
+  function cancelOption() {
+    setOption(undefined);
+    requestAnimationFrame(() => choose.current?.focus());
+  }
   function decide(outcome: FindingOutcome) {
     if (!submit || (atCap && outcome === "rejected")) return;
     void run(() =>
@@ -196,6 +200,9 @@ function SpecAction({
                 disabled={busy}
                 placeholder="Укажите решение по замечанию…"
                 onChange={(e) => setOption(e.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Escape" && !busy) cancelOption();
+                }}
               />
               {!option.trim() && <span className="muted">Для отправки нужен текст варианта.</span>}
             </label>
@@ -212,15 +219,12 @@ function SpecAction({
                   ref={choose}
                   disabled={busy || option?.trim() === ""}
                   onClick={() => (choosing ? decide("selected_option") : setOption(""))}
-                  aria-expanded={choosing}
+                  aria-expanded={choosing ? undefined : false}
                 >
                   Выбрать вариант
                 </button>
                 {choosing && (
-                  <button disabled={busy} onClick={() => {
-                    setOption(undefined);
-                    requestAnimationFrame(() => choose.current?.focus());
-                  }}>
+                  <button disabled={busy} onClick={cancelOption}>
                     Отмена
                   </button>
                 )}

@@ -156,6 +156,8 @@ export function RecentRequests({ state }: { state: State }) {
               aria-label={`Заявка ${r.ID}: ${r.Title || r.Project}`}
               aria-haspopup="dialog"
               onClick={(event) => {
+                // A second click can arrive before React commits the selection.
+                if (trigger.current) return;
                 trigger.current = event.currentTarget;
                 trigger.current.focus({ preventScroll: true });
                 history.pushState({ requestSheet: true }, "");
