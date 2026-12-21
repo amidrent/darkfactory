@@ -2,13 +2,11 @@
 package book
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
 	"df3/internal/telemetry/meter"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"golang.org/x/sys/unix"
@@ -110,6 +108,7 @@ type Queue struct {
 	Slots, Free, SlotMiB int
 	Killed               bool
 	Quota                map[string]int
+	DecisionSHA256       string `json:",omitempty"`
 }
 type Lease struct {
 	ID, Token, Branch, Project, Run string
@@ -338,7 +337,8 @@ func (x *Tx) Put(value any) {
 			put(&s.SpecReviews, v.ID, cloneSpecReview(v))
 			x.id = v.ID
 		default:
-			panic("unknown fact")
+			x.invalid = true
+			return
 		}
 	}
 	x.typ = fmt.Sprintf("%T", value)
@@ -2011,7 +2011,6 @@ func digest(seq int, m Mark, typ, prev string, p []byte) string {
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 func (b *Book) replay(db query, at int64) (s State, head string, err error) {
-	var last int64
 	if at == 0 {
 		r, e := db.Query(`PRAGMA schema_version`)
 		if e != nil {
@@ -2030,11 +2029,10 @@ func (b *Book) replay(db query, at int64) (s State, head string, err error) {
 		b.schema = schema
 		b.live = State{}
 		b.head = ""
-		last = s.Last
 	}
 	rows, e := db.Query(`SELECT * FROM book_events WHERE seq>? AND (?=0 OR ts<=?) ORDER BY seq`, s.Seq, at, at)
 	if e != nil {
-		return s, "", e
+		return State{}, "", e
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -2043,50 +2041,19 @@ func (b *Book) replay(db query, at int64) (s State, head string, err error) {
 		var typ, prev, hash string
 		var p []byte
 		if e = rows.Scan(&seq, &m.At, &typ, &m.ID, &m.Kind, &p, &prev, &hash); e != nil {
-			return s, "", e
+			return State{}, "", e
 		}
-		if seq != s.Seq+1 || m.At <= last || prev != head || digest(seq, m, typ, prev, p) != hash {
+		if prev != head || digest(seq, m, typ, prev, p) != hash {
 			return State{}, "", errors.New("broken book chain")
 		}
-		raw, patch, e := decodePatch(p)
-		if e != nil {
+		if e = reduceEvent(&s, seq, m, typ, p, reduceReplay); e != nil {
 			return State{}, "", e
 		}
-		for _, id := range slices.Sorted(maps.Keys(patch.Tasks)) {
-			t := patch.Tasks[id]
-			if s.Tasks[id].Status != t.Status {
-				s.Changes = append(s.Changes, Transition{id, t.Status, m.At})
-			}
-		}
-		if e = applyPatch(&s, patch); e != nil {
-			return State{}, "", e
-		}
-		// History is the scrubber index, not the event count. Keep the first and
-		// latest instant and semantic changes, not every idle poll or heartbeat.
-		if s.transient && len(s.History) > 1 {
-			s.History = s.History[:len(s.History)-1]
-		}
-		s.transient = false
-		if typ == "book.Sample" || typ == "book.Queue" && m.Kind == "dispatch" || m.Kind == "heartbeat" || m.Kind == "cursor" || m.Kind == "delivery" {
-			if len(raw) == 1 {
-				for k := range raw {
-					s.transient = k == "Samples" || k == "Queues" || k == "Signals" || k == "Leases"
-				}
-			}
-		}
-		s.Seq = seq
-		s.Last = m.At
-		s.History = append(s.History, m)
-		last = m.At
 		head = hash
-		if seq%256 == 0 {
-			trim(s, last)
-		}
 	}
 	if rows.Err() != nil {
 		return State{}, "", rows.Err()
 	}
-	trim(s, last)
 	if at == 0 {
 		b.live = s
 		b.head = head
@@ -2094,114 +2061,7 @@ func (b *Book) replay(db query, at int64) (s State, head string, err error) {
 	}
 	return s, head, nil
 }
-func decodePatch(p []byte) (map[string]json.RawMessage, State, error) {
-	var raw map[string]json.RawMessage
-	if e := json.Unmarshal(p, &raw); e != nil {
-		return nil, State{}, e
-	}
-	if raw == nil {
-		return nil, State{}, errors.New("invalid book event payload")
-	}
-	for _, v := range raw {
-		if bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
-			return nil, State{}, ErrDenied
-		}
-	}
-	var patch State
-	if e := json.Unmarshal(p, &patch); e != nil {
-		return nil, State{}, e
-	}
-	return raw, patch, nil
-}
-func applyPatch(s *State, patch State) error {
-	return applyPatchWithReviewValidator(s, patch, validateSpecReview)
-}
 
-func applyPatchWithReviewValidator(s *State, patch State, validReview func(State, SpecReview) bool) error {
-	for id, v := range patch.Projects {
-		put(&s.Projects, id, v)
-	}
-	for id, v := range patch.Requests {
-		put(&s.Requests, id, v)
-	}
-	for id, v := range patch.Tasks {
-		put(&s.Tasks, id, cloneTask(v))
-	}
-	for id, v := range patch.Words {
-		put(&s.Words, id, v)
-	}
-	for id, v := range patch.Questions {
-		put(&s.Questions, id, cloneQuestion(v))
-	}
-	for id, v := range patch.Runs {
-		put(&s.Runs, id, v)
-	}
-	for id, v := range patch.Checks {
-		put(&s.Checks, id, v)
-	}
-	for id, v := range patch.Samples {
-		put(&s.Samples, id, cloneSample(v))
-	}
-	for id, v := range patch.Queues {
-		put(&s.Queues, id, cloneQueue(v))
-	}
-	for id, v := range patch.Leases {
-		put(&s.Leases, id, cloneLease(v))
-	}
-	for id, v := range patch.Proofs {
-		put(&s.Proofs, id, v)
-	}
-	for _, id := range slices.Sorted(maps.Keys(patch.Decisions)) {
-		d := patch.Decisions[id]
-		if id == "" || d.ID != id || s.Decisions[id].ID != "" {
-			return ErrDenied
-		}
-		put(&s.Decisions, id, d)
-	}
-	for _, id := range slices.Sorted(maps.Keys(patch.Signals)) {
-		sig := patch.Signals[id]
-		if isReservedDecisionSignal(id, sig) {
-			if sig.ID != id || !validateReservedDecisionSignal(*s, sig) {
-				return ErrDenied
-			}
-		}
-		put(&s.Signals, id, sig)
-	}
-	if len(patch.SpecReviews) > 0 {
-		ids, ok := sortedSpecReviewIDs(patch.SpecReviews)
-		if !ok {
-			return ErrDenied
-		}
-		for _, id := range ids {
-			sr := patch.SpecReviews[id]
-			if sr.ID != id || !validReview(*s, sr) {
-				return ErrDenied
-			}
-			put(&s.SpecReviews, id, cloneSpecReview(sr))
-		}
-	}
-	return nil
-}
-func trim(s State, last int64) {
-	hosts := map[string]int64{}
-	for _, v := range s.Samples {
-		hosts[v.Machine] = max(hosts[v.Machine], v.At)
-	}
-	for id, v := range s.Samples {
-		if v.At < last-600000 && v.At < hosts[v.Machine] {
-			delete(s.Samples, id)
-		}
-	}
-	var latest int64
-	for _, q := range s.Queues {
-		latest = max(latest, q.At)
-	}
-	for id, q := range s.Queues {
-		if q.At < latest && q.Expected == q.Chosen {
-			delete(s.Queues, id)
-		}
-	}
-}
 func (b *Book) Watermark() (int, error) {
 	var n int
 	err := b.db.QueryRow(`SELECT coalesce(max(seq),0) FROM book_events WHERE event_kind NOT IN ('dispatch','heartbeat','sample','cursor','delivery')`).Scan(&n)
@@ -2238,32 +2098,37 @@ func (b *Book) Change(at int64, kind string, fn func(*Tx) error) error {
 		at = max(at, s.Last+1)
 	}
 	x := &Tx{State: s, At: at}
-	if e = fn(x); e != nil || x.typ == "" {
+	if e = fn(x); e != nil {
 		return e
 	}
 	if x.invalid {
 		return ErrDenied
 	}
-	p, e := json.Marshal(x.patch)
+	if x.typ == "" {
+		return nil
+	}
+	p, e := marshalPatch(x.patch)
 	if e != nil {
 		return e
 	}
-	_, patch, e := decodePatch(p)
-	if e != nil {
-		return e
-	}
-	pre := cloneState(b.live)
-	// Revalidate the serialized facts in replay order against the actual event
-	// timestamp, independent of any changes the callback made to x.State or x.At.
-	if e = applyPatchWithReviewValidator(&pre, patch, func(s State, sr SpecReview) bool {
-		return validateSpecReviewWrite(s, sr, at)
-	}); e != nil {
-		return e
-	}
+	// Neither x.State nor x.At is authoritative after the callback.
+	next := cloneState(b.live)
 	m := Mark{at, kind, x.id}
-	_, e = tx.Exec(`INSERT INTO book_events VALUES(?,?,?,?,?,?,?,?)`, n+1, at, x.typ, x.id, kind, p, prev, digest(n+1, m, x.typ, prev, p))
+	if e = reduceEvent(&next, n+1, m, x.typ, p, reduceWrite); e != nil {
+		return e
+	}
+	head := digest(n+1, m, x.typ, prev, p)
+	result, e := tx.Exec(`INSERT INTO book_events VALUES(?,?,?,?,?,?,?,?)`, n+1, at, x.typ, x.id, kind, p, prev, head)
 	if e != nil {
 		return e
 	}
-	return tx.Commit()
+	if rows, err := result.RowsAffected(); err != nil || rows != 1 {
+		return ErrDenied
+	}
+	if e = tx.Commit(); e != nil {
+		b.live, b.head = State{}, ""
+		return e
+	}
+	b.live, b.head = next, head
+	return nil
 }

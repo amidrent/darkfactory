@@ -1,0 +1,230 @@
+package book
+
+import (
+	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
+	"errors"
+	"maps"
+	"regexp"
+	"slices"
+)
+
+// Keep the legacy event bytes (including omitempty, nil slices and sorted map
+// keys), but never let the encoder replace invalid UTF-8 in a fact or its ID.
+func marshalPatch(patch State) ([]byte, error) {
+	return jsonv2.Marshal(patch, json.DefaultOptionsV1(), jsontext.AllowInvalidUTF8(false))
+}
+
+// Read just the identity of each member, not another copy of every payload.
+// Older facts can rely on the map key alone; an explicit conflicting ID is
+// ambiguous (transitions and notifications would otherwise use different IDs).
+type factMaps map[string]map[string]*struct{ ID string }
+
+var patchNames = jsonv2.JoinOptions(jsonv2.MatchCaseInsensitiveNames(true), json.MatchCaseSensitiveDelimiter(true))
+
+// A patch is an object of fact maps, not a serialized projection. In particular
+// History cannot be supplied by a writer, and null must not erase a map or
+// silently turn a fact into a zero value. Keep the original map names for the
+// legacy scrubber. The typed pass accepts legacy case variants but rejects
+// unknown fields and duplicate names (including aliases of the same field).
+func decodePatch(p []byte) (factMaps, State, error) {
+	var raw factMaps
+	if err := jsonv2.Unmarshal(p, &raw, patchNames); err != nil {
+		return nil, State{}, ErrDenied
+	}
+	count := 0
+	for _, facts := range raw {
+		if facts == nil {
+			return nil, State{}, ErrDenied
+		}
+		for id, fact := range facts {
+			if fact == nil || fact.ID != "" && fact.ID != id {
+				return nil, State{}, ErrDenied
+			}
+			count++
+		}
+	}
+	if count == 0 {
+		return nil, State{}, ErrDenied
+	}
+	var patch State
+	if err := jsonv2.Unmarshal(p, &patch, patchNames, jsonv2.RejectUnknownMembers(true)); err != nil {
+		return nil, State{}, ErrDenied
+	}
+	return raw, patch, nil
+}
+
+type reductionMode bool
+
+const (
+	reduceReplay reductionMode = false
+	reduceWrite  reductionMode = true
+)
+
+// reduceEvent consumes exactly one serialized transaction on a privately owned
+// prefix. Callers discard the working state on error and publish only after the
+// whole replay or SQL commit succeeds. No callback state is an input here.
+func reduceEvent(s *State, seq int, m Mark, typ string, p []byte, mode reductionMode) error {
+	if seq <= 0 || seq != s.Seq+1 || m.At <= s.Last {
+		return errors.New("broken book chain")
+	}
+	raw, patch, err := decodePatch(p)
+	if err != nil {
+		return err
+	}
+	validReview := validateSpecReview
+	if mode == reduceWrite {
+		if overwritesFinalFact(*s, patch) {
+			return ErrDenied
+		}
+		validReview = func(s State, sr SpecReview) bool {
+			return validateSpecReviewWrite(s, sr, m.At)
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(patch.Tasks)) {
+		if status := patch.Tasks[id].Status; status != s.Tasks[id].Status {
+			s.Changes = append(s.Changes, Transition{id, status, m.At})
+		}
+	}
+	if err := applyPatchWithReviewValidator(s, patch, validReview); err != nil {
+		return err
+	}
+
+	// The first mark and all semantic marks survive. A transient tail is
+	// replaced by the next mark, even across a cached prefix boundary.
+	if s.transient && len(s.History) > 1 {
+		s.History = s.History[:len(s.History)-1]
+	}
+	s.transient = transientEvent(typ, m.Kind, raw)
+	s.History = append(s.History, m)
+	s.Seq, s.Last = seq, m.At
+	// Every prefix must match incremental application, independent of where
+	// reads happened to stop. Trim only after applying the entire transaction.
+	trim(*s, m.At)
+	return nil
+}
+
+func transientEvent(typ, kind string, raw factMaps) bool {
+	// The event header describes only the last Put, never the entire patch.
+	if len(raw) != 1 || (raw["Samples"] == nil && raw["Queues"] == nil && raw["Signals"] == nil && raw["Leases"] == nil) {
+		return false
+	}
+	return typ == "book.Sample" || typ == "book.Queue" && kind == "dispatch" ||
+		kind == "heartbeat" || kind == "cursor" || kind == "delivery"
+}
+
+// Recheck Put's write-only fences against the actual predecessor. Deleting a
+// map entry in the callback must not allow it to rewrite a finalized fact.
+func overwritesFinalFact(s, patch State) bool {
+	for id := range patch.Words {
+		if s.Words[id].ID != "" {
+			return true
+		}
+	}
+	for id := range patch.Proofs {
+		if s.Proofs[id].ID != "" {
+			return true
+		}
+	}
+	for id := range patch.Checks {
+		if s.Checks[id].ID != "" {
+			return true
+		}
+	}
+	for id := range patch.Runs {
+		if s.Runs[id].End != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeFacts[T any](dst *map[string]T, facts map[string]T, clone func(T) T) {
+	for _, id := range slices.Sorted(maps.Keys(facts)) {
+		v := facts[id]
+		if clone != nil {
+			v = clone(v)
+		}
+		put(dst, id, v)
+	}
+}
+
+// The notification index shares map validation and application, but maintains
+// its own cursor and does not need the scrubber or transition slices.
+func applyPatch(s *State, patch State) error {
+	return applyPatchWithReviewValidator(s, patch, validateSpecReview)
+}
+
+var decisionDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+func applyPatchWithReviewValidator(s *State, patch State, validReview func(State, SpecReview) bool) error {
+	for _, q := range patch.Queues {
+		if q.DecisionSHA256 != "" && !decisionDigest.MatchString(q.DecisionSHA256) {
+			return ErrDenied
+		}
+	}
+	mergeFacts(&s.Projects, patch.Projects, nil)
+	mergeFacts(&s.Requests, patch.Requests, nil)
+	mergeFacts(&s.Tasks, patch.Tasks, cloneTask)
+	mergeFacts(&s.Words, patch.Words, nil)
+	mergeFacts(&s.Questions, patch.Questions, cloneQuestion)
+	mergeFacts(&s.Runs, patch.Runs, nil)
+	mergeFacts(&s.Checks, patch.Checks, nil)
+	mergeFacts(&s.Samples, patch.Samples, cloneSample)
+	mergeFacts(&s.Queues, patch.Queues, cloneQueue)
+	mergeFacts(&s.Leases, patch.Leases, cloneLease)
+	mergeFacts(&s.Proofs, patch.Proofs, nil)
+
+	// A signal can bind a decision in this patch. Reviews see both, plus
+	// project and run facts, and must be replayed in numeric (SR9, SR10) order.
+	for _, id := range slices.Sorted(maps.Keys(patch.Decisions)) {
+		d := patch.Decisions[id]
+		if id == "" || d.ID != id || s.Decisions[id].ID != "" {
+			return ErrDenied
+		}
+		put(&s.Decisions, id, d)
+	}
+	for _, id := range slices.Sorted(maps.Keys(patch.Signals)) {
+		sig := patch.Signals[id]
+		if isReservedDecisionSignal(id, sig) && (sig.ID != id || !validateReservedDecisionSignal(*s, sig)) {
+			return ErrDenied
+		}
+		put(&s.Signals, id, sig)
+	}
+	if len(patch.SpecReviews) > 0 {
+		ids, ok := sortedSpecReviewIDs(patch.SpecReviews)
+		if !ok {
+			return ErrDenied
+		}
+		for _, id := range ids {
+			sr := patch.SpecReviews[id]
+			if sr.ID != id || !validReview(*s, sr) {
+				return ErrDenied
+			}
+			put(&s.SpecReviews, id, cloneSpecReview(sr))
+		}
+	}
+	return nil
+}
+
+func trim(s State, last int64) {
+	hosts := map[string]int64{}
+	for _, v := range s.Samples {
+		hosts[v.Machine] = max(hosts[v.Machine], v.At)
+	}
+	for id, v := range s.Samples {
+		if v.At < last-600000 && v.At < hosts[v.Machine] {
+			delete(s.Samples, id)
+		}
+	}
+	var latest int64
+	for _, q := range s.Queues {
+		latest = max(latest, q.At)
+	}
+	for id, q := range s.Queues {
+		if q.At < latest && q.Expected == q.Chosen {
+			delete(s.Queues, id)
+		}
+	}
+}
