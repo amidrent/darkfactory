@@ -8,6 +8,9 @@ import (
 	"maps"
 	"regexp"
 	"slices"
+	"strings"
+
+	"df3/internal/usage"
 )
 
 // Keep the legacy event bytes (including omitempty, nil slices and sorted map
@@ -156,9 +159,43 @@ func applyPatch(s *State, patch State) error {
 	return applyPatchWithReviewValidator(s, patch, validateSpecReview)
 }
 
+func (r Run) hasUsageDetails() bool {
+	return r.CacheKnown || r.CachedTokens != 0 || r.ChargeKnown || r.ChargeMicro != 0 ||
+		r.UsageSource != "" || r.RateVersion != "" || r.TariffDigest != ""
+}
+
+// ValidUsage checks the shape of a measurement, not its origin or spend authority.
+// Legacy facts can contain unflagged counters and costs without provenance. Never
+// infer flags, charge or source for them on replay.
+func (r Run) ValidUsage() bool {
+	if !r.hasUsageDetails() {
+		return r.TokensIn >= 0 && r.TokensOut >= 0 && r.CostMicro >= 0
+	}
+	source := usage.Source(r.UsageSource)
+	if source == "" {
+		source = usage.SourceUnknown
+	}
+	a := usage.Accounting{
+		Tokens: usage.Tokens{Known: r.TokensKnown, In: int64(r.TokensIn), Out: int64(r.TokensOut),
+			CacheKnown: r.CacheKnown, Cached: int64(r.CachedTokens)},
+		Cost: usage.Cost{Known: r.CostKnown, Micro: int64(r.CostMicro), Source: source,
+			RateVersion: r.RateVersion, TariffDigest: r.TariffDigest},
+		Charge: usage.Charge{Known: r.ChargeKnown, Micro: int64(r.ChargeMicro)},
+	}
+	return a.Validate() == nil && (r.RateVersion == "" || !strings.ContainsAny(r.RateVersion, `/\`) && !Sensitive(r.RateVersion))
+}
+
 var decisionDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func applyPatchWithReviewValidator(s *State, patch State, validReview func(State, SpecReview) bool) error {
+	for id, r := range patch.Runs {
+		// Legacy replay predates the write fence. Never let an extended
+		// event add, replace or erase measurements on a finalized run.
+		old := s.Runs[id]
+		if !r.ValidUsage() || old.End != 0 && (old.hasUsageDetails() || r.hasUsageDetails()) {
+			return ErrDenied
+		}
+	}
 	for _, q := range patch.Queues {
 		if q.DecisionSHA256 != "" && !decisionDigest.MatchString(q.DecisionSHA256) {
 			return ErrDenied

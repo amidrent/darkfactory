@@ -279,7 +279,23 @@ type Result struct {
 	Output                                    string
 	Exit                                      int
 	CPU, MiB                                  int64
+	// Host measurements only. Cache reads are already included in TokensIn;
+	// incremental charge is independent of the measured allocation CostMicro.
+	CachedTokens, ChargeMicro              int    `json:",omitempty"`
+	CacheKnown, ChargeKnown                bool   `json:",omitempty"`
+	UsageSource, RateVersion, TariffDigest string `json:",omitempty"`
 }
+
+func (r Result) validUsage() bool {
+	return (book.Run{
+		TokensKnown: r.TokensKnown, TokensIn: r.TokensIn, TokensOut: r.TokensOut,
+		CacheKnown: r.CacheKnown, CachedTokens: r.CachedTokens,
+		CostKnown: r.CostKnown, CostMicro: r.CostMicro,
+		ChargeKnown: r.ChargeKnown, ChargeMicro: r.ChargeMicro,
+		UsageSource: r.UsageSource, RateVersion: r.RateVersion, TariffDigest: r.TariffDigest,
+	}).ValidUsage()
+}
+
 type Adapter interface {
 	Call(context.Context, Job) (Result, error)
 }
@@ -353,6 +369,9 @@ func Receipt(path string) (r Result, e error) {
 		return r, e
 	}
 	e = strict.Decode(b, &r)
+	if e == nil && !r.validUsage() {
+		return Result{}, book.ErrDenied
+	}
 	var t ticket
 	raw, err := os.ReadFile(path)
 	if e == nil && (err != nil || strict.Decode(raw, &t) != nil || t.Nonce == "" || r.Nonce != t.Nonce || t.Job.ID != r.ID || r.ID != filepath.Base(path)) {

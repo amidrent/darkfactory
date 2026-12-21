@@ -88,6 +88,11 @@ type Run struct {
 	Rework, Limit                                                                      bool
 	AttemptID, ArbiterTargetRunID, ManifestSHA256                                      string `json:",omitempty"`
 	TokensKnown, CostKnown                                                             bool   `json:",omitempty"`
+	// Format-1 projections use JSON v2: omitempty alone emits 0 and false
+	// there, changing the canonical bytes (and digest) of every older run.
+	CachedTokens, ChargeMicro              int    `json:",omitempty,omitzero"`
+	CacheKnown, ChargeKnown                bool   `json:",omitempty,omitzero"`
+	UsageSource, RateVersion, TariffDigest string `json:",omitempty"`
 }
 type Check struct {
 	ID, Run, Path, Failure, SHA   string
@@ -1768,6 +1773,21 @@ func (c *verifiedExistingConnector) Connect(ctx context.Context) (driver.Conn, e
 	return conn, nil
 }
 
+// Cold writable opens decode the current projection without replaying its
+// prefix. Check the same measurement invariants as the reducer before serving
+// that snapshot; subsequent advances go through the reducer itself.
+func (b *Book) openProjectionWithUsageCheck(create bool) error {
+	if err := b.openProjection(create); err != nil {
+		return err
+	}
+	for _, r := range b.live.Runs {
+		if !r.ValidUsage() {
+			return errBookState
+		}
+	}
+	return nil
+}
+
 func Open(path string) (*Book, error) {
 	abs, e := filepath.Abs(path)
 	if e != nil {
@@ -1905,7 +1925,7 @@ func Open(path string) (*Book, error) {
 	create := createdFile != nil // only the exclusive creator may install a schema
 	retireCreated()
 	b := &Book{db: db, path: abs, dirID: dirID, fileID: fileID, tracked: true}
-	if e = b.openProjection(create); e != nil {
+	if e = b.openProjectionWithUsageCheck(create); e != nil {
 		return nil, e
 	}
 	b.fence, fence = fence, nil
@@ -2007,7 +2027,7 @@ func OpenExisting(path string) (*Book, error) {
 	retirePinned()
 
 	b := &Book{db: db, path: abs, dirID: dirID, fileID: fileID, tracked: true}
-	if e = b.openProjection(false); e != nil {
+	if e = b.openProjectionWithUsageCheck(false); e != nil {
 		return nil, e
 	}
 	b.fence, fence = fence, nil

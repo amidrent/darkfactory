@@ -5,6 +5,7 @@ import (
 	"context"
 	"df3/internal/book"
 	"df3/internal/strict"
+	"df3/internal/usage"
 	"encoding/json"
 	"io"
 	"io/fs"
@@ -148,6 +149,76 @@ func SeatFor(provider, model string) (Seat, bool) {
 	return Seat{}, false
 }
 
+// Decode only model-authored work. In particular, never decode the message
+// into Result: bogus counters (even malformed ones) must not affect the
+// verdict, supply host evidence or shadow future measurement fields.
+func gatewayContent(j Job, content string) (Result, error) {
+	var msg struct {
+		ID, SHA, Verdict, Finding, Patch string
+		Evidence, Warning, Reason        string
+		Steps                            []Step
+		NoChanges                        bool
+	}
+	if strict.Decode([]byte(content), &msg) != nil || msg.ID != j.ID || msg.SHA != j.SHA {
+		return Result{}, book.ErrDenied
+	}
+	return Result{
+		ID: msg.ID, SHA: msg.SHA, Verdict: msg.Verdict, Finding: msg.Finding, Patch: msg.Patch,
+		Evidence: msg.Evidence, Warning: msg.Warning, Reason: msg.Reason, Steps: msg.Steps, NoChanges: msg.NoChanges,
+	}, nil
+}
+
+type gatewayUsage struct {
+	In      *int `json:"prompt_tokens"`
+	Out     *int `json:"completion_tokens"`
+	Cached  *int `json:"cached_tokens"`
+	Details struct {
+		Cached *int `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+}
+
+func (u gatewayUsage) apply(r *Result, headers http.Header, maxCost int) error {
+	cached := u.Details.Cached
+	if u.Cached != nil {
+		if cached != nil {
+			return book.ErrDenied // ambiguous cache accounting
+		}
+		cached = u.Cached
+	}
+	for _, n := range []*int{u.In, u.Out, cached} {
+		if n != nil && *n < 0 {
+			return book.ErrDenied
+		}
+	}
+	if cached != nil && u.In != nil && *cached > *u.In {
+		return book.ErrDenied
+	}
+	// A partial token pair cannot establish a measured zero for the other
+	// dimension. Cost, if reported, is still independently measurable.
+	if u.In != nil && u.Out != nil {
+		r.TokensKnown, r.TokensIn, r.TokensOut = true, *u.In, *u.Out
+		r.UsageSource = string(usage.SourceUnknown)
+		if cached != nil {
+			r.CacheKnown, r.CachedTokens = true, *cached
+		}
+	}
+	costs := headers.Values("X-DF3-Cost-Micro")
+	if len(costs) != 0 || maxCost > 0 {
+		if len(costs) != 1 {
+			return book.ErrDenied
+		}
+		cost, err := strconv.ParseUint(costs[0], 10, strconv.IntSize-1)
+		if err != nil || int(cost) > maxCost {
+			return book.ErrDenied
+		}
+		// This legacy metered gateway reports the actual capped charge.
+		// No header (even on a zero-cap job) is not a verified free call.
+		r.CostKnown, r.CostMicro, r.UsageSource = true, int(cost), string(usage.SourceProvider)
+		r.ChargeKnown, r.ChargeMicro = true, int(cost)
+	}
+	return nil
+}
+
 // Driver speaks the chat-completions protocol over an explicitly bound local
 // Unix gateway. The model never chooses the transport, model ID, cost or tools.
 func Driver(ctx context.Context, in io.Reader, out io.Writer, socket string) error {
@@ -206,34 +277,21 @@ func DriverWithSeat(ctx context.Context, seat Seat, in io.Reader, out io.Writer,
 	var v struct {
 		Model   string
 		Choices []struct{ Message struct{ Content string } }
-		Usage   struct {
-			In  int `json:"prompt_tokens"`
-			Out int `json:"completion_tokens"`
-		}
+		Usage   gatewayUsage
 	}
-	if resp.StatusCode != 200 || strict.Read(resp.Body, 8<<20, &v) != nil || v.Usage.In < 0 || v.Usage.Out < 0 || len(resp.Header.Values("X-DF3-Cost-Micro")) > 1 || len(v.Choices) != 1 || v.Model != seat.Model {
+	if resp.StatusCode != 200 || strict.Read(resp.Body, 8<<20, &v) != nil || len(v.Choices) != 1 || v.Model != seat.Model {
 		return book.ErrDenied
 	}
-	var r Result
-	if strict.Decode([]byte(v.Choices[0].Message.Content), &r) != nil || r.TokensIn < 0 || r.TokensOut < 0 || r.CostMicro < 0 || r.ID != j.ID || r.SHA != j.SHA {
+	r, e := gatewayContent(j, v.Choices[0].Message.Content)
+	if e != nil || v.Usage.apply(&r, resp.Header, j.MaxCostMicro) != nil {
 		return book.ErrDenied
-	}
-	r.TokensIn = v.Usage.In
-	r.TokensOut = v.Usage.Out
-	r.TokensKnown = true
-	r.CostMicro = 0
-	r.CostKnown = false
-	if cost := resp.Header.Get("X-DF3-Cost-Micro"); cost != "" || j.MaxCostMicro > 0 {
-		r.CostMicro, e = strconv.Atoi(cost)
-		if e != nil || r.CostMicro < 0 || r.CostMicro > j.MaxCostMicro {
-			return book.ErrDenied
-		}
-		r.CostKnown = true
 	}
 	headers := map[string]string{}
 	for k := range resp.Header {
 		headers[k] = strings.Join(resp.Header.Values(k), ",")
 	}
-	r.Remaining, r.QuotaKnown = QuotaHeader(headers)
+	if remaining, ok := QuotaHeader(headers); ok {
+		r.Remaining, r.QuotaKnown = remaining, true
+	}
 	return json.NewEncoder(out).Encode(r)
 }
