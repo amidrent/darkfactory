@@ -14,7 +14,7 @@ See [docs/STATUS.md](docs/STATUS.md) for current subsystem maturity and [docs/AR
 flowchart TD
     Intake["Stage 1-2: Grill, Spec, and Atomic plan.json (AllowedPaths + Draft Hygiene)"] --> SpecRev["Stage 3: Parallel 2-Family Blind spec-review (bwrap-ro, cap 5 rounds)"]
     SpecRev -->|"PASS + ManifestSHA256"| Enqueue["dfc enqueue -> book.db (SQLite WAL, SHA-256 chain)"]
-    SpecRev -->|"User decision needed"| Owner["Owner Desk (df-serve Web v2 + PWA / dfc decide)"]
+    SpecRev -->|"User decision needed"| Owner["Owner Desk (dfc serve Web v2 + PWA / dfc decide)"]
     Owner --> SpecRev
     Enqueue --> Sched["Portfolio Scheduler + Disjoint-Scope Slot Allocator"]
     Sched --> Worker["Stage 4: Isolated git worktree Worker (Herdr hc-space + bwrap-rw)"]
@@ -29,14 +29,14 @@ flowchart TD
     Book[("book.db — Append-Only SHA-256 Event Ledger")] <--> Enqueue
     Book <--> Sched
     Book <--> Proof
-    Book --> Serve["df-serve (HTTP/SSE API + Embedded React 19 PWA)"]
+    Book --> Serve["dfc serve (HTTP/SSE API + Embedded React 19 PWA)"]
 ```
 
 ### Core Components
 
 - **Unified Go Controller (`v3/cmd/df3` -> `dfc`):** Single statically compiled binary serving the portfolio daemon (`dfc run --portfolio`), Stage 3 review runner (`dfc spec-review`), DAG enqueuer (`dfc enqueue`), authenticated web/SSE observatory (`dfc serve`), local webhook bridge (`dfc bridge`), host resource meter (`dfc meter`), fast verified status (`dfc status --project <id> --json`), hygiene scanner (`dfc hygiene-check`), and worktree-side submission/verdict commands.
 - **Append-Only Hash-Chained Ledger (`v3/internal/book` -> `book.db`):** SQLite WAL database protected by `sequential`, `immutable`, and `permanent` triggers plus per-row SHA-256 chaining (`seq`, `ts`, `entity_type`, `entity_id`, `event_kind`, `payload_json`, `sha256_prev`, `sha256`). Every read projection replays through a single deterministic Go reducer; live event polling runs on an isolated read-only SQLite connection (`OFD`/`POSIX` lock-safe via `bookFDState` retirement) with full genesis-to-head hash verification and background startup warmup.
-- **Herdr Interactive Execution & Linux Sandboxing (`v3/internal/runtime`, `ops/bin/pi-runner`):** Workers run in visible, inspectable **Herdr Core** terminal spaces inside isolated per-task `git worktree` checkouts confined with Linux `bwrap` (`bwrap-rw` for workers with single-provider filtered credentials and read-only pinned skills; `bwrap-ro` for blind reviewers).
+- **Herdr Interactive Execution & Linux Sandboxing (`v3/internal/runtime`, `ops/bin/pi-runner`):** Workers and reviewers execute in visible, inspectable **Herdr Core** terminal spaces inside isolated per-task `git worktree` checkouts. Stage 3 `spec-review` wraps reviewers in controller-enforced `bwrap-ro`; interactive `pi`/`codex` runs execute through `ops/bin/pi-runner` (`bwrap-rw` / `bwrap-ro` with single-provider filtered credentials and read-only pinned skills), while `agy` sessions run in isolated Herdr workspaces verified by host-side git, Scope Fence, and signed receipt gates.
 - **Web v2 Observatory + Mobile PWA (`v3/web`):** Embedded React 19 + Vite + TypeScript + Tailwind v4 SPA (`//go:embed`) with three operator screens (Action Inbox with 1-click `ROUND_CAP` / `/api/decide` / `/api/answer`, Live Pipeline, Book & Scorecard), strict CSP (`default-src 'none'`, zero `unsafe-inline`), self-hosted `@fontsource/onest` typography, and an app-shell-only Service Worker (`sw.js`, zero caching of `/api/*`).
 - **Single-Writer Work-Item Tracker (`v3/cmd/df-items`):** Dedicated Go CLI/store for lightweight operational tracking alongside `book.db`.
 
@@ -75,7 +75,7 @@ All numbers below are measured directly against `main` (`v3` Go codebase, Decemb
 
 ## Quick Start & Verification
 
-Prerequisites: **Go 1.24+**, **Node.js 22+**, **Linux `bwrap`** (for `-tags=bwrap` sandbox tests), and **Java + `tla2tools.jar`** (optional, for `npm run test:tla`).
+Prerequisites: **Go 1.27+** (`v3/go.mod`), **Node.js 22.18+** (`package.json`), **Linux `bwrap`** (for `-tags=bwrap` sandbox tests), and **Java + `tla2tools.jar`** (optional, for `npm run test:tla`).
 
 ```bash
 # 1. Build unified Go binary (includes embedded Web v2 + build-time PWA icons)
