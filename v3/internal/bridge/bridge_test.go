@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -1208,6 +1209,88 @@ func TestFactoryEventsGetDeliveryStateAndReadOnly(t *testing.T) {
 	}
 	if _, exists := stRo.Signals[deliverySignalID("file-ro")]; exists {
 		t.Fatal("ReadOnlyPath GET mutated book.db with delivery:file-ro")
+	}
+}
+
+func TestReadOnlyStateVerifiedSnapshotLifecycle(t *testing.T) {
+	b, path := openTestBook(t)
+	seedProjects(t, b)
+	if err := b.Change(1500, "extra", func(x *book.Tx) error {
+		x.Put(book.Signal{ID: "probe:p1", At: 1500, Ref: "ok"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	view, err := b.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live, head, err := ReadOnlyState(t.Context(), path)
+	if err != nil {
+		t.Fatalf("live ReadOnlyState: %v", err)
+	}
+	if len(head) != 64 || live.Seq != view.Seq || live.Last != view.Last ||
+		!reflect.DeepEqual(live.Projects, view.Projects) || !reflect.DeepEqual(live.Signals, view.Signals) {
+		t.Fatalf("live snapshot mismatch: head=%q seq=%d/%d", head, live.Seq, view.Seq)
+	}
+	b.Close()
+	closed, closedHead, err := ReadOnlyState(t.Context(), path)
+	if err != nil || closedHead != head || !reflect.DeepEqual(closed, live) {
+		t.Fatalf("closed snapshot mismatch: err=%v head=%q/%q", err, closedHead, head)
+	}
+}
+
+func TestReadOnlyStateRejectsUnsafeAndCorruptFiles(t *testing.T) {
+	_, path := openTestBook(t)
+	if _, _, err := ReadOnlyState(t.Context(), filepath.Join(t.TempDir(), "missing.db")); err == nil || !strings.Contains(err.Error(), "BRIDGE_BOOK") {
+		t.Fatalf("missing book err=%v, want BRIDGE_BOOK", err)
+	}
+	sym := filepath.Join(filepath.Dir(path), "link.db")
+	if err := os.Symlink(path, sym); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ReadOnlyState(t.Context(), sym); err == nil || !strings.Contains(err.Error(), "BRIDGE_BOOK") {
+		t.Fatalf("symlink book err=%v, want BRIDGE_BOOK", err)
+	}
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ReadOnlyState(t.Context(), path); err == nil || !strings.Contains(err.Error(), "BRIDGE_BOOK") {
+		t.Fatalf("0644 book err=%v, want BRIDGE_BOOK", err)
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, defect := range []string{"chain", "projection"} {
+		t.Run(defect, func(t *testing.T) {
+			b, dbPath := openTestBook(t)
+			seedProjects(t, b)
+			if _, _, err := ReadOnlyState(t.Context(), dbPath); err != nil {
+				t.Fatalf("warm ReadOnlyState: %v", err)
+			}
+			b.Close()
+			rawDB, err := sql.Open("sqlite", dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var execErr error
+			if defect == "chain" {
+				_, execErr = rawDB.Exec(`DROP TRIGGER immutable; UPDATE book_events SET sha256 = 'deadbeef' WHERE seq = 1`)
+			} else {
+				var proj []byte
+				if err = rawDB.QueryRow(`SELECT state_json FROM book_state WHERE singleton=1`).Scan(&proj); err == nil {
+					_, execErr = rawDB.Exec(`UPDATE book_state SET state_json = ?`, append(proj, ' '))
+				}
+			}
+			rawDB.Close()
+			if execErr != nil {
+				t.Fatal(execErr)
+			}
+			if _, _, err := ReadOnlyState(t.Context(), dbPath); err == nil || !strings.Contains(err.Error(), "BRIDGE_CHAIN") {
+				t.Fatalf("%s corruption err=%v, want BRIDGE_CHAIN", defect, err)
+			}
+		})
 	}
 }
 

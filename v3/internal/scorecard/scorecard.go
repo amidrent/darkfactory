@@ -3,26 +3,20 @@
 package scorecard
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"database/sql"
 	"df3/internal/book"
 	"df3/internal/fault"
+	"df3/internal/notify"
 	"df3/internal/release"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"maps"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
-
-	_ "modernc.org/sqlite"
 )
 
 // Window identifies a supported scorecard lookback window.
@@ -570,9 +564,9 @@ func DefaultBookPath(home string) string {
 	return filepath.Join(home, ".local", "state", "df3-live", "book.db")
 }
 
-// LoadReadOnly opens an existing 0600 SQLite WAL Book in strictly read-only
-// query_only mode, verifies the complete SHA-256 hash chain from genesis to head,
-// and reconstructs the scorecard-relevant book.State including State.Changes.
+// LoadReadOnly opens an existing 0600 Book through the shared verified current
+// reader. A cold or changed file agrees with a strict reduction from genesis
+// and a matching projection, preserving the canonical State including Changes.
 func LoadReadOnly(ctx context.Context, file string) (book.State, error) {
 	if strings.TrimSpace(file) == "" {
 		return book.State{}, fault.New("SCORECARD_BOOK", "Supply an existing 0600 --book path")
@@ -585,96 +579,17 @@ func LoadReadOnly(ctx context.Context, file string) (book.State, error) {
 	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0600 {
 		return book.State{}, fault.New("SCORECARD_BOOK", "Select an existing regular 0600 Book")
 	}
-	uri := url.URL{Scheme: "file", Path: abs, RawQuery: "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)"}
-	db, err := sql.Open("sqlite", uri.String())
+	s, _, err := book.ReadCurrent(ctx, abs)
 	if err != nil {
-		return book.State{}, fault.New("SCORECARD_OPEN", "Cannot open Book read-only")
-	}
-	defer db.Close()
-
-	rows, err := db.QueryContext(ctx, "SELECT seq,ts,entity_type,entity_id,event_kind,payload_json,sha256_prev,sha256 FROM book_events ORDER BY seq")
-	if err != nil {
+		if errors.Is(err, notify.ErrBookCorrupt) {
+			return book.State{}, fault.New("SCORECARD_CHAIN", "The Book event chain is incomplete or corrupt")
+		}
+		if errors.Is(err, book.ErrDenied) {
+			return book.State{}, fault.New("SCORECARD_BOOK", "Select an existing regular 0600 Book")
+		}
 		return book.State{}, fault.New("SCORECARD_READ", "Check ledger schema and WAL access")
 	}
-	defer rows.Close()
-
-	var (
-		s    book.State
-		head string
-		bad  = fault.New("SCORECARD_CHAIN", "The Book event chain is incomplete or corrupt")
-	)
-	for rows.Next() {
-		var (
-			seq                 int
-			at                  int64
-			typ, id, kind, prev string
-			hash                string
-			payload             []byte
-		)
-		if rows.Scan(&seq, &at, &typ, &id, &kind, &payload, &prev, &hash) != nil || prev != head || seq != s.Seq+1 || at <= s.Last {
-			return book.State{}, bad
-		}
-		h := sha256.New()
-		fmt.Fprintf(h, "%d:%d:%q:%q:%q:%s:", seq, at, typ, id, kind, prev)
-		h.Write(payload)
-		if hash != fmt.Sprintf("%x", h.Sum(nil)) {
-			return book.State{}, bad
-		}
-
-		var raw map[string]json.RawMessage
-		if json.Unmarshal(payload, &raw) != nil || raw == nil {
-			return book.State{}, bad
-		}
-		for _, v := range raw {
-			if bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
-				return book.State{}, bad
-			}
-		}
-
-		var patch struct {
-			book.State
-			Samples struct{}
-			Queues  struct{}
-		}
-		if json.Unmarshal(payload, &patch) != nil {
-			return book.State{}, bad
-		}
-
-		for _, tid := range slices.Sorted(maps.Keys(patch.Tasks)) {
-			t := patch.Tasks[tid]
-			if s.Tasks[tid].Status != t.Status {
-				s.Changes = append(s.Changes, book.Transition{ID: tid, Status: t.Status, At: at})
-			}
-		}
-
-		mergeMap(&s.Projects, patch.Projects)
-		mergeMap(&s.Requests, patch.Requests)
-		mergeMap(&s.Tasks, patch.Tasks)
-		mergeMap(&s.Runs, patch.Runs)
-		mergeMap(&s.Checks, patch.Checks)
-		mergeMap(&s.Proofs, patch.Proofs)
-		mergeMap(&s.Decisions, patch.Decisions)
-		mergeMap(&s.Signals, patch.Signals)
-		mergeMap(&s.SpecReviews, patch.SpecReviews)
-
-		s.Seq = seq
-		s.Last = at
-		head = hash
-	}
-	if rows.Err() != nil {
-		return book.State{}, bad
-	}
 	return s, nil
-}
-
-func mergeMap[V any](dst *map[string]V, src map[string]V) {
-	if len(src) == 0 {
-		return
-	}
-	if *dst == nil {
-		*dst = make(map[string]V, len(src))
-	}
-	maps.Copy(*dst, src)
 }
 
 // FormatText writes a concise human-readable scorecard summary and model table.

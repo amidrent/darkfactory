@@ -7,10 +7,12 @@ import (
 	"database/sql"
 	"df3/internal/book"
 	"df3/internal/fault"
+	"df3/internal/notify"
 	"df3/internal/release"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/json/jsontext"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -38,7 +40,32 @@ func projectStatus(ctx context.Context, file, project string, out io.Writer) err
 	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0600 {
 		return fault.New("STATUS_BOOK", "Select an existing 0600 Book")
 	}
-	uri := url.URL{Scheme: "file", Path: abs, RawQuery: "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)"}
+	s, head, err := book.ReadCurrent(ctx, abs)
+	if err != nil {
+		// The shared reader requires a 0700 directory, while status historically
+		// supports readable read-only (for example 0500) private directories with
+		// an already-materialized WAL. Keep that contract with a full verified scan.
+		if readableLegacyStatusDir(filepath.Dir(abs)) {
+			return projectStatusScan(ctx, abs, project, out)
+		}
+		if errors.Is(err, notify.ErrBookCorrupt) {
+			return fault.New("STATUS_CHAIN", "The Book event chain is incomplete or corrupt")
+		}
+		if errors.Is(err, book.ErrDenied) {
+			return fault.New("STATUS_BOOK", "Select an existing 0600 Book")
+		}
+		return fault.New("STATUS_READ", "Check ledger schema and WAL access")
+	}
+	return writeStatus(out, s, head, latestQueue(s), project)
+}
+
+func readableLegacyStatusDir(dir string) bool {
+	fi, err := os.Lstat(dir)
+	return err == nil && fi.IsDir() && fi.Mode().Perm() != 0700 && fi.Mode().Perm()&0500 == 0500
+}
+
+func projectStatusScan(ctx context.Context, file, project string, out io.Writer) error {
+	uri := url.URL{Scheme: "file", Path: file, RawQuery: "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)"}
 	db, err := sql.Open("sqlite", uri.String())
 	if err != nil {
 		return fault.New("STATUS_OPEN", "Cannot open Book read-only")
@@ -264,6 +291,24 @@ func (f *statusFold) finish(s *book.State) bool {
 		s.Signals[id] = sig
 	}
 	return true
+}
+
+// latestQueue returns the queue snapshot with the highest logical timestamp.
+// Equal timestamps resolve deterministically by descending queue ID, never by
+// Go map iteration order.
+func latestQueue(s book.State) book.Queue {
+	var best book.Queue
+	bestID := ""
+	for _, id := range slices.Sorted(maps.Keys(s.Queues)) {
+		q := s.Queues[id]
+		if q.At <= 0 {
+			continue
+		}
+		if q.At > best.At || q.At == best.At && id > bestID {
+			best, bestID = q, id
+		}
+	}
+	return best
 }
 
 func writeStatus(out io.Writer, s book.State, head string, queue book.Queue, project string) error {

@@ -497,8 +497,8 @@ func TestGoldenProofAcceptanceIntermediateAndPublishedWindowing(t *testing.T) {
 
 	st := book.State{
 		Projects: map[string]book.Project{
-			"localproj": {ID: "localproj", Name: "Local", Rank: 1, Slots: 2, Push: false},
-			"pubproj":   {ID: "pubproj", Name: "Pub", Rank: 2, Slots: 2, Push: true},
+			"localproj":     {ID: "localproj", Name: "Local", Rank: 1, Slots: 2, Push: false},
+			"agent-catalog": {ID: "agent-catalog", Name: "Pub", Rank: 2, Slots: 2, Push: true},
 		},
 		SpecReviews: map[string]book.SpecReview{
 			"SR1": {ID: "SR1", CaseID: "c1", Project: "localproj", Round: 1, Status: "pass", ManifestSHA256: manifestSHA},
@@ -515,10 +515,10 @@ func TestGoldenProofAcceptanceIntermediateAndPublishedWindowing(t *testing.T) {
 			},
 			// 4. Non-worker task (teamlead) done without Proof -> neither accepted_in_book nor intermediate_workers_done.
 			"T_TL": {ID: "T_TL", Project: "localproj", Role: "teamlead", Status: "done"},
-			// 5. Published in pubproj (release.Verified == true), Proof.At in 24h, task done in 24h.
-			"T_PUB_IN": {ID: "T_PUB_IN", Project: "pubproj", Role: "release", Status: "done", SHA: sha4},
-			// 6. Published in pubproj, Proof.At 48h ago (outside 24h, inside 7d), task done 48h ago.
-			"T_PUB_OLD": {ID: "T_PUB_OLD", Project: "pubproj", Role: "release", Status: "done", SHA: sha4},
+			// 5. Published in agent-catalog (release.Verified == true), Proof.At in 24h, task done in 24h.
+			"T_PUB_IN": {ID: "T_PUB_IN", Project: "agent-catalog", Role: "release", Status: "done", SHA: sha4},
+			// 6. Published in agent-catalog, Proof.At 48h ago (outside 24h, inside 7d), task done 48h ago.
+			"T_PUB_OLD": {ID: "T_PUB_OLD", Project: "agent-catalog", Role: "release", Status: "done", SHA: sha4},
 		},
 		Runs: map[string]book.Run{
 			// T_ACC runs (worker metered to verify WindowSummary vs ModelRow totals explicitly)
@@ -1023,6 +1023,42 @@ func TestLoadReadOnlyParityAndSecurity(t *testing.T) {
 	rawDB.Close()
 	if _, err := LoadReadOnly(context.Background(), dbPath); err == nil || !strings.Contains(err.Error(), "SCORECARD_CHAIN") {
 		t.Fatalf("expected SCORECARD_CHAIN error on tampered book, got %v", err)
+	}
+}
+
+func TestLoadReadOnlyRejectsProjectionCorruptionAfterWarmRead(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "priv", "book.db")
+	b, err := book.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Change(1000, "seed", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "agent-catalog", Name: "Catalog", Push: true})
+		return nil
+	}); err != nil {
+		b.Close()
+		t.Fatal(err)
+	}
+	b.Close()
+	if _, err := LoadReadOnly(context.Background(), dbPath); err != nil {
+		t.Fatalf("warm LoadReadOnly failed: %v", err)
+	}
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proj []byte
+	if err := rawDB.QueryRow(`SELECT state_json FROM book_state WHERE singleton=1`).Scan(&proj); err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	if _, err := rawDB.Exec(`UPDATE book_state SET state_json = ?`, append(proj, ' ')); err != nil {
+		rawDB.Close()
+		t.Fatal(err)
+	}
+	rawDB.Close()
+	if _, err := LoadReadOnly(context.Background(), dbPath); err == nil || !strings.Contains(err.Error(), "SCORECARD_CHAIN") {
+		t.Fatalf("expected SCORECARD_CHAIN on projection tamper, got %v", err)
 	}
 }
 

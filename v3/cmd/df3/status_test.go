@@ -170,6 +170,28 @@ func TestStatusParityAndProjectFilter(t *testing.T) {
 	}
 }
 
+func TestLatestQueueDeterministicTieAndTrim(t *testing.T) {
+	s := book.State{
+		Queues: map[string]book.Queue{
+			"a": {ID: "a", At: 50, Slots: 4},
+			"b": {ID: "b", At: 50, Slots: 5},
+			"c": {ID: "c", At: 40, Slots: 9},
+		},
+	}
+	for i := 0; i < 20; i++ {
+		if q := latestQueue(s); q.ID != "b" || q.Slots != 5 {
+			t.Fatalf("latestQueue = %+v, want deterministic b at At=50", q)
+		}
+	}
+	zero := book.State{Queues: map[string]book.Queue{"z": {ID: "z", At: 0, Slots: 7}}}
+	if q := latestQueue(zero); q.ID != "" || q.Slots != 0 {
+		t.Fatalf("zero-time queue should stay ignored: %+v", q)
+	}
+	if q := latestQueue(book.State{}); q.ID != "" || q.At != 0 {
+		t.Fatalf("empty queues = %+v", q)
+	}
+}
+
 func TestStatusFastPathStructureAndOrdering(t *testing.T) {
 	var fold statusFold
 	var s book.State
@@ -252,6 +274,32 @@ func TestStatusRejectsMalformedOptimizedRows(t *testing.T) {
 		if err := projectStatus(t.Context(), file, "missing", &out); err == nil || !strings.Contains(err.Error(), "STATUS_CHAIN") || out.Len() != 0 {
 			t.Fatalf("malformed row accepted: %s, err=%v", p, err)
 		}
+	}
+}
+
+func TestStatusRejectsProjectionCorruptionAfterWarmRead(t *testing.T) {
+	file := statusFixture(t)
+	var out bytes.Buffer
+	if err := projectStatus(t.Context(), file, "", &out); err != nil {
+		t.Fatalf("warm status failed: %v", err)
+	}
+	out.Reset()
+	db, err := sql.Open("sqlite", file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var proj []byte
+	if err := db.QueryRow(`SELECT state_json FROM book_state WHERE singleton=1`).Scan(&proj); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE book_state SET state_json = ?`, append(proj, ' ')); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	db.Close()
+	if err := projectStatus(t.Context(), file, "beta", &out); err == nil || !strings.Contains(err.Error(), "STATUS_CHAIN") || out.Len() != 0 {
+		t.Fatalf("projection tampering survived: %v, out=%q", err, out.String())
 	}
 }
 

@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
-	"database/sql"
 	"df3/internal/book"
 	"df3/internal/fault"
 	"df3/internal/notify"
@@ -144,9 +143,9 @@ func LoadToken(path string) (string, error) {
 	return tok, nil
 }
 
-// ReadOnlyState opens an existing 0600 SQLite WAL Book in query_only read-only
-// mode and folds its entire SHA-256 event chain without mutating or creating
-// any database file.
+// ReadOnlyState opens an existing 0600 Book through the shared verified
+// current reader. A cold or changed file agrees with a strict reduction from
+// genesis and a matching projection; no database file is mutated or created.
 func ReadOnlyState(ctx context.Context, file string) (book.State, string, error) {
 	abs, err := filepath.Abs(file)
 	if err != nil {
@@ -156,57 +155,15 @@ func ReadOnlyState(ctx context.Context, file string) (book.State, string, error)
 	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0600 {
 		return book.State{}, "", fault.New("BRIDGE_BOOK", "Select an existing regular 0600 Book")
 	}
-	uri := url.URL{Scheme: "file", Path: abs, RawQuery: "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)"}
-	db, err := sql.Open("sqlite", uri.String())
+	s, head, err := book.ReadCurrent(ctx, abs)
 	if err != nil {
-		return book.State{}, "", fault.New("BRIDGE_BOOK", "Cannot open Book read-only")
-	}
-	defer db.Close()
-	rows, err := db.QueryContext(ctx, "SELECT seq,ts,entity_type,entity_id,event_kind,payload_json,sha256_prev,sha256 FROM book_events ORDER BY seq")
-	if err != nil {
+		if errors.Is(err, notify.ErrBookCorrupt) {
+			return book.State{}, "", fault.New("BRIDGE_CHAIN", "The Book event chain is incomplete or corrupt")
+		}
+		if errors.Is(err, book.ErrDenied) {
+			return book.State{}, "", fault.New("BRIDGE_BOOK", "Select an existing regular 0600 Book")
+		}
 		return book.State{}, "", fault.New("BRIDGE_BOOK", "Check ledger schema and WAL access")
-	}
-	defer rows.Close()
-	var s book.State
-	var head string
-	var latestQueue book.Queue
-	bad := fault.New("BRIDGE_CHAIN", "The Book event chain is incomplete or corrupt")
-	for rows.Next() {
-		var seq int
-		var at int64
-		var typ, id, kind, prev, hash string
-		var payload []byte
-		if rows.Scan(&seq, &at, &typ, &id, &kind, &payload, &prev, &hash) != nil || prev != head || seq != s.Seq+1 || at <= s.Last {
-			return book.State{}, "", bad
-		}
-		h := sha256.New()
-		fmt.Fprintf(h, "%d:%d:%q:%q:%q:%s:", seq, at, typ, id, kind, prev)
-		h.Write(payload)
-		if hash != fmt.Sprintf("%x", h.Sum(nil)) {
-			return book.State{}, "", bad
-		}
-		s.Seq = seq
-		s.Last = at
-		head = hash
-		delta := struct {
-			*book.State
-			Samples struct{}
-		}{State: &s}
-		if json.Unmarshal(payload, &delta) != nil {
-			return book.State{}, "", bad
-		}
-		for _, q := range s.Queues {
-			if q.At > latestQueue.At {
-				latestQueue = q
-			}
-		}
-		s.Queues = nil
-	}
-	if rows.Err() != nil {
-		return book.State{}, "", bad
-	}
-	if latestQueue.At > 0 {
-		s.Queues = map[string]book.Queue{latestQueue.ID: latestQueue}
 	}
 	return s, head, nil
 }
