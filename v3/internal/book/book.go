@@ -156,6 +156,7 @@ type State struct {
 	Questions   map[string]Question   `json:",omitempty"`
 	Decisions   map[string]Decision   `json:",omitempty"`
 	Runs        map[string]Run        `json:",omitempty"`
+	TrackRuns   map[string]TrackRun   `json:",omitempty"`
 	Checks      map[string]Check      `json:",omitempty"`
 	Samples     map[string]Sample     `json:",omitempty"`
 	Queues      map[string]Queue      `json:",omitempty"`
@@ -253,6 +254,7 @@ func cloneState(s State) State {
 	s.Questions = maps.Clone(s.Questions)
 	s.Decisions = maps.Clone(s.Decisions)
 	s.Runs = maps.Clone(s.Runs)
+	s.TrackRuns = maps.Clone(s.TrackRuns)
 	s.Checks = maps.Clone(s.Checks)
 	s.Samples = maps.Clone(s.Samples)
 	s.Queues = maps.Clone(s.Queues)
@@ -280,6 +282,9 @@ func cloneState(s State) State {
 	for k, sr := range s.SpecReviews {
 		s.SpecReviews[k] = cloneSpecReview(sr)
 	}
+	for k, tr := range s.TrackRuns {
+		s.TrackRuns[k] = cloneTrackRun(tr)
+	}
 	return s
 }
 func (x *Tx) Put(value any) {
@@ -294,6 +299,8 @@ func (x *Tx) Put(value any) {
 		x.invalid = x.invalid || x.Checks[v.ID].ID != ""
 	case Run:
 		x.invalid = x.invalid || x.Runs[v.ID].End != 0
+	case TrackRun:
+		x.invalid = x.invalid || !validTrackPut(x.State, v)
 	case Signal:
 		if isReservedDecisionSignal(v.ID, v) {
 			x.invalid = x.invalid || !validateReservedDecisionSignal(x.State, v)
@@ -323,6 +330,9 @@ func (x *Tx) Put(value any) {
 			x.id = v.ID
 		case Run:
 			put(&s.Runs, v.ID, v)
+			x.id = v.ID
+		case TrackRun:
+			put(&s.TrackRuns, v.ID, cloneTrackRun(v))
 			x.id = v.ID
 		case Check:
 			put(&s.Checks, v.ID, v)
@@ -1782,6 +1792,11 @@ func (b *Book) openProjectionWithUsageCheck(create bool) error {
 	}
 	for _, r := range b.live.Runs {
 		if !r.ValidUsage() {
+			return errBookState
+		}
+	}
+	for id, tr := range b.live.TrackRuns {
+		if !validTrackStateRecord(b.live, id, tr) {
 			return errBookState
 		}
 	}

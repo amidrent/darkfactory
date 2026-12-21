@@ -212,6 +212,9 @@ func Project(s book.State, at, from int64, demoMode, mini bool) Snapshot {
 	}
 	s.Leases = nil
 	s.Samples = nil
+	// Raw TrackRun facts (including phase digests) never travel through the
+	// embedded State projection; M1-32 alone adds a separate sanitized field.
+	s.TrackRuns = nil
 	s.Signals = markers
 	if mini {
 		for k, v := range s.Decisions {

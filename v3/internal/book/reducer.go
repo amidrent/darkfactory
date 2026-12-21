@@ -140,6 +140,11 @@ func overwritesFinalFact(s, patch State) bool {
 			return true
 		}
 	}
+	for id := range patch.TrackRuns {
+		if old := s.TrackRuns[id]; old.ID != "" && old.Terminal() {
+			return true
+		}
+	}
 	return false
 }
 
@@ -196,6 +201,9 @@ func applyPatchWithReviewValidator(s *State, patch State, validReview func(State
 			return ErrDenied
 		}
 	}
+	if len(patch.TrackRuns) > 0 && !validTrackPatch(*s, patch.Projects, patch.TrackRuns) {
+		return ErrDenied
+	}
 	for _, q := range patch.Queues {
 		if q.DecisionSHA256 != "" && !decisionDigest.MatchString(q.DecisionSHA256) {
 			return ErrDenied
@@ -207,6 +215,7 @@ func applyPatchWithReviewValidator(s *State, patch State, validReview func(State
 	mergeFacts(&s.Words, patch.Words, nil)
 	mergeFacts(&s.Questions, patch.Questions, cloneQuestion)
 	mergeFacts(&s.Runs, patch.Runs, nil)
+	mergeFacts(&s.TrackRuns, patch.TrackRuns, cloneTrackRun)
 	mergeFacts(&s.Checks, patch.Checks, nil)
 	mergeFacts(&s.Samples, patch.Samples, cloneSample)
 	mergeFacts(&s.Queues, patch.Queues, cloneQueue)
