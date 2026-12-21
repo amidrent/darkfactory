@@ -12,8 +12,7 @@
 #      (both *.wants and *.requires) privately with SHA-256 checksums;
 #   2. verify the user manager is reachable, inventory reverse dependencies /
 #      external triggers before any mutation, then disable and stop schedulers
-#      (timers) before stopping their services and drained them within a
-#      bounded timeout;
+#      (timers), let services drain within a bounded timeout, then stop them;
 #   3. move outstanding pending proposals/dream evidence into the private
 #      archive outside the active state and systemd search paths;
 #   4. verify the archived fragments, then remove them from the unit search
@@ -77,7 +76,7 @@ state_home=${XDG_STATE_HOME:-$home/.local/state}
 [[ $config_home == /* && $config_home != / && $state_home == /* && $state_home != / ]] || fail 'invalid_environment'
 
 # The exact retirement allowlist. Nothing outside these four units is ever
-# read, stopped, disabled, removed or reset; unrelated jobs and watcher pins
+# stopped, disabled, removed or reset; unrelated jobs and watcher pins
 # (for example df-sec-watch, ledger-drill, df-weekly-audit and private
 # baseline pins) are deliberately untouched.
 timers=(df-dream.timer df-evolution-deliver.timer)
@@ -105,7 +104,7 @@ assert_private_dir() {
 }
 
 ensure_private_dir() {
-  local path=$1 label=$2 rel cur seg
+  local path=$1 label=$2 action=$3 rel cur seg
   local -a parts
   if [[ $path == "$home"/* ]]; then
     [[ -d $home && ! -L $home && -O $home ]] || fail "unsafe_$label"
@@ -126,7 +125,7 @@ ensure_private_dir() {
     if [[ -L $cur ]]; then fail "unsafe_$label"; fi
     if [[ -e $cur ]]; then
       assert_private_dir "$cur" "$label"
-    elif [[ $dry_run == true ]]; then
+    elif [[ $action != create ]]; then
       return 0
     else
       mkdir -- "$cur" || fail "mkdir_$label"
@@ -167,7 +166,8 @@ unit_file_state() {
   fi
 }
 
-ensure_private_dir "$state_home" 'state_home'
+# Do not create a missing state tree until dependency preflight passes.
+ensure_private_dir "$state_home" 'state_home' check
 validate_private_path "$state_home" "$state_reports_dir" 'pending_reports'
 validate_private_path "$home" "$home_reports_dir" 'pending_reports'
 validate_private_path "$state_home" "$dream_dir" 'dream_state'
@@ -258,7 +258,8 @@ check_external_dependents() {
         fail "unexpected_dependent_unit: $name"
         ;;
     esac
-    if [[ -f $entry && ! -L $entry ]]; then
+    # Linked unit files can be consumers even when the manager hasn't loaded them.
+    if [[ -f $entry ]]; then
       if refs_retired_unit "$entry"; then fail "unexpected_dependent_unit: $name"; fi
     elif [[ -d $entry && ! -L $entry ]]; then
       while IFS= read -r -d '' sub; do
@@ -266,25 +267,23 @@ check_external_dependents() {
           rel=${sub#"$unit_dir"/}
           fail "unexpected_dependent_unit: $rel"
         fi
-      done < <(find "$entry" -type f -print0 2>/dev/null)
+      done < <(find "$entry" -xtype f -print0 2>/dev/null)
     fi
   done
 }
 check_external_dependents
 
-# Reverse dependencies of retired services reveal external callers (path or
-# socket triggers, units Requiring/Wanting a retired service) that removal
-# would break. Standard aggregate targets/slices are expected graph noise.
+# Both timers and services can have external consumers. Standard aggregate
+# targets/slices are expected graph noise.
 check_reverse_dependencies() {
-  local service output line
-  for service in "${services[@]}"; do
-    output=$(systemctl_user --user list-dependencies --reverse --plain --no-legend -- "$service") \
-      || fail "dependency_query_failed: $service"
+  local unit output line
+  for unit in "${units[@]}"; do
+    output=$(systemctl_user --user list-dependencies --reverse --plain --no-legend -- "$unit") \
+      || fail "dependency_query_failed: $unit"
     while IFS= read -r line; do
       line=${line#"${line%%[![:space:]]*}"}
       [[ -n $line ]] || continue
       line=${line%%[[:space:]]*}
-      [[ $line == "$service" ]] && continue
       case " ${units[*]} " in *" $line "*) continue ;; esac
       case $line in
         *.target|*.slice) continue ;;
@@ -295,7 +294,7 @@ check_reverse_dependencies() {
 }
 check_reverse_dependencies
 
-ensure_private_dir "$archive_root" 'archive_root'
+ensure_private_dir "$archive_root" 'archive_root' create
 stamp=$(date -u +%Y%m%dT%H%M%SZ) || fail 'clock_failed'
 run_dir=$(mktemp -d -- "$archive_root/retire-$stamp.XXXXXX") || fail 'archive_failed'
 chmod 700 -- "$run_dir" || fail 'archive_failed'
@@ -350,9 +349,8 @@ if [[ $unit_dir_exists == true ]]; then
 fi
 write_evidence_index
 
-# 2. Stop schedulers before services: disable+stop every timer first, then
-#    stop the oneshot services and drain them within a bounded timeout. A
-#    failure aborts before pending evidence or fragments are touched.
+# 2. Stop scheduling, drain all in-flight oneshots, then stop services.
+#    A failure aborts before pending evidence or fragments are touched.
 manager_unit_loaded() {
   local state rc=0
   state=$(systemctl_user --user show --property=LoadState --value "$1" 2>/dev/null) || rc=$?
@@ -365,20 +363,29 @@ for timer in "${timers[@]}"; do
     systemctl_user --user disable --now "$timer" || fail "stop_timer_failed: $timer"
   fi
 done
-for service in "${services[@]}"; do
-  if manager_unit_loaded "$service" || [[ $(unit_file_state "$service") == file ]]; then
-    systemctl_user --user stop "$service" || fail "stop_service_failed: $service"
-  fi
-done
+
+# is-active can report nonzero while a Type=oneshot job is still activating.
+# Read both properties in one snapshot, independent of their output order.
+unit_inactive() {
+  local unit=$1 output key value load= active_state=
+  output=$(systemctl_user --user show --property=LoadState,ActiveState "$unit" 2>/dev/null) \
+    || fail "show_failed: $unit"
+  while IFS='=' read -r key value; do
+    case $key in
+      LoadState) load=$value ;;
+      ActiveState) active_state=$value ;;
+    esac
+  done <<< "$output"
+  [[ -n $load && -n $active_state ]] || fail "show_empty: $unit"
+  case $active_state in
+    inactive|failed) return 0 ;;
+    activating|reloading|active|deactivating) return 1 ;;
+    *) [[ $load == not-found ]] ;;
+  esac
+}
 
 assert_unit_inactive() {
-  local unit=$1 rc=0
-  systemctl_user --user is-active --quiet "$unit" || rc=$?
-  case $rc in
-    0) fail "unit_still_active: $unit" ;;
-    3|4) ;;
-    *) fail "is_active_failed: $unit" ;;
-  esac
+  unit_inactive "$1" || fail "unit_still_active: $1"
 }
 
 drain_services() {
@@ -386,22 +393,18 @@ drain_services() {
   local poll_ms=${DF_RETIRE_POLL_MS:-500}
   [[ $drain_seconds =~ ^[0-9]+$ ]] || fail 'invalid_drain_seconds'
   [[ $poll_ms =~ ^[0-9]+$ ]] || fail 'invalid_poll_ms'
+  drain_seconds=$((10#$drain_seconds))
+  poll_ms=$((10#$poll_ms))
   (( poll_ms > 0 )) || fail 'invalid_poll_ms'
-  local deadline=$((SECONDS + drain_seconds)) service rc active sleep_s
+  local deadline=$((SECONDS + drain_seconds)) service active sleep_s
+  printf -v sleep_s '%d.%03d' "$((poll_ms / 1000))" "$((poll_ms % 1000))"
   while :; do
     active=false
     for service in "${services[@]}"; do
-      rc=0
-      systemctl_user --user is-active --quiet "$service" || rc=$?
-      case $rc in
-        0) active=true ;;
-        3|4) ;;
-        *) fail "is_active_failed: $service" ;;
-      esac
+      unit_inactive "$service" || active=true
     done
     if [[ $active == false ]]; then return 0; fi
     (( SECONDS < deadline )) || fail 'drain_timeout'
-    sleep_s=$(printf '%d.%03d' $((poll_ms / 1000)) $((poll_ms % 1000)))
     sleep "$sleep_s" || fail 'drain_sleep_failed'
   done
 }
@@ -412,6 +415,11 @@ for unit in ${masked_units[@]+"${masked_units[@]}"}; do
   assert_unit_inactive "$unit"
 done
 drain_services
+for service in "${services[@]}"; do
+  if manager_unit_loaded "$service" || [[ $(unit_file_state "$service") == file ]]; then
+    systemctl_user --user stop "$service" || fail "stop_service_failed: $service"
+  fi
+done
 for unit in "${units[@]}"; do
   assert_unit_inactive "$unit"
 done
@@ -476,6 +484,27 @@ if [[ $unit_dir_exists == true ]]; then
 fi
 
 # 5. Reload the user manager and verify inactive/disabled/absent fail-closed.
+assert_unit_disabled() {
+  local unit=$1 load=$2 file_state enabled rc=0
+  file_state=$(systemctl_user --user show --property=UnitFileState --value "$unit" 2>/dev/null) \
+    || fail "show_failed: $unit"
+  case $file_state in
+    disabled|static|indirect|masked) ;;
+    '') [[ $load == not-found ]] || fail "show_empty: $unit" ;;
+    *) fail "unit_still_enabled: $unit" ;;
+  esac
+
+  # Exit 1 alone also covers transport errors. Require a recognized state;
+  # only an independently confirmed missing unit may use LSB status 4.
+  enabled=$(systemctl_user --user is-enabled "$unit" 2>/dev/null) || rc=$?
+  case "$rc:$enabled" in
+    1:disabled|1:masked|[01]:static|[01]:indirect) ;;
+    4:|4:not-found) [[ $load == not-found ]] || fail "is_enabled_failed: $unit" ;;
+    0:*) fail "unit_still_enabled: $unit" ;;
+    *) fail "is_enabled_failed: $unit" ;;
+  esac
+}
+
 systemctl_user --user daemon-reload || fail 'daemon_reload_failed'
 for unit in "${units[@]}"; do
   loaded=
@@ -495,13 +524,7 @@ for unit in "${units[@]}"; do
     *) fail "unit_still_loaded: $unit" ;;
   esac
   assert_unit_inactive "$unit"
-  rc=0
-  systemctl_user --user is-enabled --quiet "$unit" || rc=$?
-  case $rc in
-    0) fail "unit_still_enabled: $unit" ;;
-    1|4) ;;
-    *) fail "is_enabled_failed: $unit" ;;
-  esac
+  assert_unit_disabled "$unit" "$loaded"
   remaining=$(unit_file_state "$unit")
   [[ $remaining == none || $remaining == mask ]] || fail "unit_file_present: $unit"
 done
