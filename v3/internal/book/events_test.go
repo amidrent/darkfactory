@@ -3023,6 +3023,8 @@ func TestFstatFailurePreservesPOSIXLockAndDrains(t *testing.T) {
 	}
 	runPOSIXHelper := func(t *testing.T, mode, path string) {
 		t.Helper()
+		// Each helper owns a separate Book and injects faults only in its child process.
+		t.Parallel()
 		if _, err := os.ReadFile("/proc/locks"); err != nil {
 			t.Skipf("/proc/locks unavailable: %v", err)
 		}
@@ -4748,7 +4750,10 @@ assert n == int(sys.argv[2]), f"count={n} want={sys.argv[2]}"`,
 		assertThreeEventsSurvive(t, path)
 	})
 
+	// Only parallelize suites with isolated helper processes and private paths.
+	// Keep tests that modify this process's FD hooks or locks serial.
 	t.Run("posix_lock_mode_preserves_locks_and_drains_deferred_fds", func(t *testing.T) {
+		t.Parallel()
 		path := newEmptyInitializedBook(t)
 		cmd := exec.Command(os.Args[0], "-test.run=^TestOpenExistingCrossProcessHelper$", "-test.v")
 		env := make([]string, 0, len(os.Environ())+3)
@@ -4770,6 +4775,7 @@ assert n == int(sys.argv[2]), f"count={n} want={sys.argv[2]}"`,
 	})
 
 	t.Run("posix_last_close_concurrent_reopen_and_bounded_fds", func(t *testing.T) {
+		t.Parallel()
 		path := newEmptyInitializedBook(t)
 		cmd := exec.Command(os.Args[0], "-test.run=^TestOpenExistingCrossProcessHelper$", "-test.v")
 		env := make([]string, 0, len(os.Environ())+3)
@@ -4923,6 +4929,7 @@ assert n == int(sys.argv[2]), f"count={n} want={sys.argv[2]}"`,
 	})
 
 	t.Run("manual_posix_lock_survives_open_existing_identity_failure", func(t *testing.T) {
+		t.Parallel()
 		if _, err := os.ReadFile("/proc/locks"); err != nil {
 			t.Skipf("/proc/locks unavailable: %v", err)
 		}
@@ -4955,6 +4962,7 @@ assert n == int(sys.argv[2]), f"count={n} want={sys.argv[2]}"`,
 	})
 
 	t.Run("unreadable_proc_locks_fails_safe_and_preserves_posix_lock", func(t *testing.T) {
+		t.Parallel()
 		if _, err := os.ReadFile("/proc/locks"); err != nil {
 			t.Skipf("/proc/locks unavailable: %v", err)
 		}
@@ -4987,6 +4995,7 @@ assert n == int(sys.argv[2]), f"count={n} want={sys.argv[2]}"`,
 	})
 
 	t.Run("hard_link_alias_cannot_accept_divergent_write_cross_process", func(t *testing.T) {
+		t.Parallel()
 		for _, ofdMode := range []string{"1", "0"} {
 			t.Run("ofd_"+ofdMode, func(t *testing.T) {
 				if ofdMode == "1" && !sqlite.OFDLockingEnabled() {
