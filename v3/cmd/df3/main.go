@@ -151,6 +151,7 @@ func runWithOut(ctx context.Context, args []string, out io.Writer) error {
   dfc bridge --book DB [--addr 127.0.0.1:18741] --token-file FILE [--write] [--notify-webhook URL [--notify-webhook-token-file FILE]]
   dfc import-fleet [--config FLEET] [--registry DOCS] [--board] (--dry-run | --write --book DB)
   dfc hygiene-check --repo DIR [--range BASE..HEAD] [--worktree-delta] [--full-tree --allow-baseline-file PATH] [--json]
+  dfc book verify --book DB [--legacy] [--json]
   dfc snapshot (--demo | --book DB)
   dfc (run | tick | telegram | preference) --write --config CONFIG --book DB
   dfc agent --help
@@ -171,6 +172,8 @@ From the assigned Herdr worktree
 		return runDecide(ctx, args[1:], out)
 	case "spec-review":
 		return runSpecReview(ctx, args[1:], out)
+	case "book":
+		return runBook(ctx, args[1:], out)
 	case "enqueue":
 		return runEnqueue(ctx, args[1:], out)
 	case "scorecard":
@@ -521,6 +524,9 @@ From the assigned Herdr worktree
 		if e == http.ErrServerClosed {
 			return nil
 		}
+		if code, _, known := bookVerifyCode(e); known {
+			return fault.New(code, "Validate the Book before serving")
+		}
 		return fault.Wrap("SERVE_LISTEN", "Check the loopback address and port availability", e)
 	default:
 		if !*write || *seed || *config == "" {
@@ -538,6 +544,13 @@ type serveProjections interface {
 // Warm the independent projections without waiting for a first HTTP request,
 // whose deadline can be shorter than a cold replay.
 func serveWithWarmup(ctx context.Context, srv *http.Server, live serveProjections) error {
+	if live != nil {
+		if validator, ok := live.(interface{ ValidateCurrent(context.Context) error }); ok {
+			if err := validator.ValidateCurrent(ctx); err != nil {
+				return err
+			}
+		}
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	var background sync.WaitGroup
 	defer background.Wait() // View has no context variant; drain it before Book.Close
