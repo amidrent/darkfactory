@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"math/big"
 	"strings"
 	"sync"
 	"testing"
@@ -238,6 +239,8 @@ func TestCostChargeValidationAndSeparation(t *testing.T) {
 		{"exact integer den", Cost{Known: true, Micro: 0, Source: SourceProvider, ExactNum: "0", ExactDen: "1"}, ErrMalformed},
 		{"exact negative sign", Cost{Known: true, Micro: 0, Source: SourceProvider, ExactNum: "-1", ExactDen: "2"}, ErrMalformed},
 		{"exact rounds to other micro", Cost{Known: true, Micro: 0, Source: SourceProvider, ExactNum: "1", ExactDen: "2"}, ErrMalformed},
+		{"exact numerator too long", Cost{Known: true, Micro: 0, Source: SourceProvider, ExactNum: strings.Repeat("9", maxExactDigits+1), ExactDen: "2"}, ErrMalformed},
+		{"exact denominator too long", Cost{Known: true, Micro: 0, Source: SourceProvider, ExactNum: "1", ExactDen: strings.Repeat("9", maxExactDigits+1)}, ErrMalformed},
 	}
 	for _, tc := range invalidCosts {
 		if err := tc.cost.Validate(); !errors.Is(err, tc.want) {
@@ -545,6 +548,22 @@ func TestSignerAttestationScopeAndTamper(t *testing.T) {
 		}
 	}
 
+	// Attestation checks run before accounting validation, so untrusted input
+	// never triggers exact-rational GCD work.
+	unauthenticated := record
+	unauthenticated.ID = "record-unauthenticated"
+	unauthenticated.Attestation.MAC = strings.Repeat("0", 64)
+	unauthenticated.Accounting.Cost = Cost{
+		Known:    true,
+		Micro:    0,
+		Source:   SourceProvider,
+		ExactNum: strings.Repeat("9", maxExactDigits+1),
+		ExactDen: "2",
+	}
+	if err := signer.VerifyRecord(unauthenticated); !errors.Is(err, ErrAttestation) {
+		t.Fatalf("unauthenticated malformed accounting: got %v, want ErrAttestation", err)
+	}
+
 	other, err := NewSigner("host-key-1", bytes.Repeat([]byte{0x22}, 32))
 	if err != nil {
 		t.Fatalf("NewSigner other: %v", err)
@@ -831,6 +850,14 @@ func TestLedgerLaunchScopePinningAndOverlappingSessions(t *testing.T) {
 		t.Fatalf("totals after same-launch records = %+v", got)
 	}
 
+	// Same launch nonce with a mismatched end time is rejected.
+	wrongEnd := baseScope
+	wrongEnd.EndMS = 4_000
+	wrongEndRec := signedTestRecord(t, signer, "seg-endms", wrongEnd, acct)
+	if _, err := ledger.Apply(wrongEndRec); !errors.Is(err, ErrScope) || !errors.Is(err, ErrUntrusted) {
+		t.Fatalf("mismatched end_ms: got %v, want ErrScope wrapping ErrUntrusted", err)
+	}
+
 	// Same launch nonce with a rebound pinned scope identity is rejected.
 	rebound := baseScope
 	rebound.RunID = "run-0002"
@@ -890,6 +917,207 @@ func TestLedgerLaunchScopePinningAndOverlappingSessions(t *testing.T) {
 	otherBackendRec := signedTestRecord(t, signer, "seg-other-backend", otherBackend, acct)
 	if _, err := ledger.Apply(otherBackendRec); err != nil {
 		t.Fatalf("other backend same session name: %v", err)
+	}
+}
+
+func TestLedgerDisputedScopeRetention(t *testing.T) {
+	signer := testSigner(t)
+	if _, err := NewLedger(signer); err != nil {
+		t.Fatalf("NewLedger: %v", err)
+	}
+	ledger, err := NewLedger(signer)
+	if err != nil {
+		t.Fatalf("NewLedger: %v", err)
+	}
+	acct := Accounting{
+		Tokens: Tokens{Known: true, In: 10, Out: 5, CacheKnown: true},
+		Cost:   Cost{Known: true, Micro: 10, Source: SourceProvider},
+	}
+	base := Scope{
+		RunID:       "run-ret",
+		Attempt:     1,
+		LaunchNonce: "nonce-ret",
+		Backend:     "pi",
+		Model:       "model-alpha",
+		Session:     "session-ret",
+		StartOffset: 100,
+		StartMS:     1_000,
+		EndMS:       3_000,
+	}
+	first := signedTestRecord(t, signer, "ret-1", base, acct)
+	if _, err := ledger.Apply(first); err != nil {
+		t.Fatalf("first apply: %v", err)
+	}
+	conflictAcct := acct
+	conflictAcct.Cost.Micro = 11
+	conflict := signedTestRecord(t, signer, "ret-1", base, conflictAcct)
+	if _, err := ledger.Apply(conflict); !errors.Is(err, ErrDuplicateConflict) {
+		t.Fatalf("conflicting duplicate: got %v, want ErrDuplicateConflict", err)
+	}
+
+	// After the accepted entry is removed from seen, its launch/session scope
+	// binding remains enforced against all future records.
+	overlap := base
+	overlap.RunID = "run-ret-2"
+	overlap.LaunchNonce = "nonce-ret-2"
+	overlap.StartOffset = 200
+	overlap.StartMS = 2_000
+	overlap.EndMS = 4_000
+	overlapRec := signedTestRecord(t, signer, "ret-overlap", overlap, acct)
+	if _, err := ledger.Apply(overlapRec); !errors.Is(err, ErrScope) || !errors.Is(err, ErrUntrusted) {
+		t.Fatalf("post-dispute overlapping segment: got %v, want ErrScope wrapping ErrUntrusted", err)
+	}
+	rebound := base
+	rebound.RunID = "run-ret-rebound"
+	reboundRec := signedTestRecord(t, signer, "ret-rebound", rebound, acct)
+	if _, err := ledger.Apply(reboundRec); !errors.Is(err, ErrScope) || !errors.Is(err, ErrUntrusted) {
+		t.Fatalf("post-dispute rebound launch: got %v, want ErrScope wrapping ErrUntrusted", err)
+	}
+	wrongEnd := base
+	wrongEnd.EndMS = 3_500
+	wrongEndRec := signedTestRecord(t, signer, "ret-endms", wrongEnd, acct)
+	if _, err := ledger.Apply(wrongEndRec); !errors.Is(err, ErrScope) {
+		t.Fatalf("post-dispute mismatched end_ms: got %v, want ErrScope", err)
+	}
+	want := Totals{
+		DisputedRecords: 1,
+		TokensUntrusted: true,
+		CostUntrusted:   true,
+	}
+	if got := ledger.Totals(); got != want {
+		t.Fatalf("post-dispute totals = %+v, want %+v", got, want)
+	}
+
+	// Scope-only conflict on UnknownAccounting retains the accepted scope cleanly.
+	unknownLedger, err := NewLedger(signer)
+	if err != nil {
+		t.Fatalf("NewLedger unknown: %v", err)
+	}
+	unknownScope := base
+	unknownScope.RunID = "run-unk"
+	unknownScope.LaunchNonce = "nonce-unk"
+	unknownScope.Session = "session-unk"
+	unknownScope.StartOffset = 500
+	unknownScope.StartMS = 10_000
+	unknownScope.EndMS = 12_000
+	unknown := signedTestRecord(t, signer, "unk-1", unknownScope, UnknownAccounting())
+	if _, err := unknownLedger.Apply(unknown); err != nil {
+		t.Fatalf("unknown apply: %v", err)
+	}
+	changedScope := unknownScope
+	changedScope.Model = "model-beta"
+	unknownConflict := signedTestRecord(t, signer, "unk-1", changedScope, UnknownAccounting())
+	if _, err := unknownLedger.Apply(unknownConflict); !errors.Is(err, ErrDuplicateConflict) {
+		t.Fatalf("scope-only unknown conflict: got %v, want ErrDuplicateConflict", err)
+	}
+	if got := unknownLedger.Totals(); got != (Totals{DisputedRecords: 1}) {
+		t.Fatalf("unknown scope-conflict totals = %+v, want only DisputedRecords=1", got)
+	}
+	unknownOverlap := unknownScope
+	unknownOverlap.RunID = "run-unk-2"
+	unknownOverlap.LaunchNonce = "nonce-unk-2"
+	unknownOverlap.StartOffset = 600
+	unknownOverlap.StartMS = 11_000
+	unknownOverlap.EndMS = 13_000
+	if _, err := unknownLedger.Apply(signedTestRecord(t, signer, "unk-overlap", unknownOverlap, UnknownAccounting())); !errors.Is(err, ErrScope) {
+		t.Fatalf("post-dispute unknown overlap: got %v, want ErrScope", err)
+	}
+	unknownRebound := unknownScope
+	unknownRebound.Model = "model-gamma"
+	if _, err := unknownLedger.Apply(signedTestRecord(t, signer, "unk-rebound", unknownRebound, UnknownAccounting())); !errors.Is(err, ErrScope) {
+		t.Fatalf("post-dispute unknown rebound: got %v, want ErrScope", err)
+	}
+	if got := unknownLedger.Totals(); got != (Totals{DisputedRecords: 1}) {
+		t.Fatalf("rejected unknown records mutated totals: %+v", got)
+	}
+}
+
+func TestAggregateAddExactProvenanceAndAtomicity(t *testing.T) {
+	agg := &Aggregate{}
+	valid, err := ProviderCostExact(mustUSD(t, "0.000002"))
+	if err != nil {
+		t.Fatalf("ProviderCostExact: %v", err)
+	}
+	if err := agg.Add(valid); err != nil {
+		t.Fatalf("Aggregate.Add valid: %v", err)
+	}
+	beforeKnown := agg.KnownCostRecords()
+	beforeMicro, err := agg.MicroUSD()
+	if err != nil || beforeKnown != 1 || beforeMicro != 2 {
+		t.Fatalf("aggregate before rejections: known=%d micro=%d err=%v", beforeKnown, beforeMicro, err)
+	}
+
+	digest := strings.Repeat("a", 64)
+	invalid := []struct {
+		name string
+		cost ExactCost
+		want error
+	}{
+		{"tariff missing version", ExactCost{Known: true, MicroUSD: big.NewRat(10, 1), Source: SourceTariff}, ErrIncomplete},
+		{"tariff missing digest", ExactCost{Known: true, MicroUSD: big.NewRat(10, 1), Source: SourceTariff, RateVersion: "v1"}, ErrMalformed},
+		{"tariff short digest", ExactCost{Known: true, MicroUSD: big.NewRat(10, 1), Source: SourceTariff, RateVersion: "v1", TariffDigest: "abc"}, ErrMalformed},
+		{"invalid source", ExactCost{Known: true, MicroUSD: big.NewRat(10, 1), Source: Source("browser")}, ErrMalformed},
+		{"empty source", ExactCost{Known: true, MicroUSD: big.NewRat(10, 1)}, ErrMalformed},
+		{"known unknown source", ExactCost{Known: true, MicroUSD: big.NewRat(10, 1), Source: SourceUnknown}, ErrIncomplete},
+		{"provider with digest", ExactCost{Known: true, MicroUSD: big.NewRat(10, 1), Source: SourceProvider, TariffDigest: digest}, ErrMalformed},
+		{"provider bad rate version", ExactCost{Known: true, MicroUSD: big.NewRat(10, 1), Source: SourceProvider, RateVersion: "bad version"}, ErrMalformed},
+	}
+	for _, tc := range invalid {
+		if err := agg.Add(tc.cost); !errors.Is(err, tc.want) {
+			t.Fatalf("Aggregate.Add %s: got %v, want %v", tc.name, err, tc.want)
+		}
+		if _, err := tc.cost.Cost(); !errors.Is(err, tc.want) {
+			t.Fatalf("ExactCost.Cost %s: got %v, want %v", tc.name, err, tc.want)
+		}
+		if gotKnown := agg.KnownCostRecords(); gotKnown != beforeKnown {
+			t.Fatalf("Aggregate.Add %s mutated known count to %d", tc.name, gotKnown)
+		}
+		if gotMicro, err := agg.MicroUSD(); err != nil || gotMicro != beforeMicro {
+			t.Fatalf("Aggregate.Add %s mutated total to %d, err=%v", tc.name, gotMicro, err)
+		}
+	}
+
+	// Valid tariff provenance is accepted by both ExactCost.Cost and Aggregate.Add.
+	validTariff := ExactCost{
+		Known:        true,
+		MicroUSD:     big.NewRat(1, 1),
+		Source:       SourceTariff,
+		RateVersion:  "v1",
+		TariffDigest: digest,
+	}
+	cost, err := validTariff.Cost()
+	if err != nil || cost.Micro != 1 || cost.Source != SourceTariff {
+		t.Fatalf("ExactCost.Cost valid tariff = %+v, err=%v", cost, err)
+	}
+	if err := agg.Add(validTariff); err != nil {
+		t.Fatalf("Aggregate.Add valid tariff: %v", err)
+	}
+	if gotKnown := agg.KnownCostRecords(); gotKnown != 2 {
+		t.Fatalf("aggregate known after valid tariff = %d, want 2", gotKnown)
+	}
+	if gotMicro, err := agg.MicroUSD(); err != nil || gotMicro != 3 {
+		t.Fatalf("aggregate micro after valid tariff = %d, err=%v; want 3", gotMicro, err)
+	}
+
+	// Count overflow and provenance rejection leave aggregate state unchanged.
+	maxAgg := &Aggregate{known: platformMaxInt(), sum: big.NewRat(5, 1)}
+	if err := maxAgg.Add(ExactCost{Known: true, MicroUSD: big.NewRat(7, 1), Source: SourceProvider}); !errors.Is(err, ErrOverflow) {
+		t.Fatalf("Aggregate.Add count overflow: got %v, want ErrOverflow", err)
+	}
+	if maxAgg.known != platformMaxInt() || maxAgg.sum.RatString() != "5" {
+		t.Fatalf("overflow mutated aggregate: known=%d sum=%s", maxAgg.known, maxAgg.sum.RatString())
+	}
+	if err := maxAgg.Add(ExactCost{Known: true, MicroUSD: big.NewRat(7, 1), Source: SourceTariff}); !errors.Is(err, ErrIncomplete) {
+		t.Fatalf("Aggregate.Add invalid provenance at max: got %v, want ErrIncomplete", err)
+	}
+	if maxAgg.known != platformMaxInt() || maxAgg.sum.RatString() != "5" {
+		t.Fatalf("rejected provenance mutated aggregate: known=%d sum=%s", maxAgg.known, maxAgg.sum.RatString())
+	}
+	if err := maxAgg.AddCost(Cost{Known: true, Micro: 7, Source: SourceProvider}); !errors.Is(err, ErrOverflow) {
+		t.Fatalf("Aggregate.AddCost count overflow: got %v, want ErrOverflow", err)
+	}
+	if maxAgg.known != platformMaxInt() || maxAgg.sum.RatString() != "5" {
+		t.Fatalf("AddCost overflow mutated aggregate: known=%d sum=%s", maxAgg.known, maxAgg.sum.RatString())
 	}
 }
 

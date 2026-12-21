@@ -450,10 +450,15 @@ func roundRatHalfUp(value *big.Rat) (int64, error) {
 	return micro, nil
 }
 
+// maxExactDigits bounds ExactNum/ExactDen so untrusted input cannot drive
+// unbounded big.Int parsing or GCD work. Four int64 rate denominators plus
+// int64 token counters cannot legitimately exceed this many decimal digits.
+const maxExactDigits = 128
+
 // parseCanonicalUint parses a canonical nonnegative base-10 integer string with
-// no sign and no leading zeros.
+// no sign, no leading zeros and a bounded digit length.
 func parseCanonicalUint(s string) (*big.Int, error) {
-	if s == "" || (len(s) > 1 && s[0] == '0') {
+	if s == "" || len(s) > maxExactDigits || (len(s) > 1 && s[0] == '0') {
 		return nil, fmt.Errorf("%w: non-canonical integer %q", ErrMalformed, s)
 	}
 	for i := 0; i < len(s); i++ {
@@ -540,6 +545,9 @@ func (e ExactCost) Cost() (Cost, error) {
 	if err != nil {
 		return Cost{}, err
 	}
+	if err := validateKnownCostProvenance(e.Source, e.RateVersion, e.TariffDigest); err != nil {
+		return Cost{}, err
+	}
 	micro, err := roundRatHalfUp(rat)
 	if err != nil {
 		return Cost{}, err
@@ -582,13 +590,16 @@ func (a *Aggregate) Add(cost ExactCost) error {
 	if err != nil {
 		return err
 	}
+	if err := validateKnownCostProvenance(cost.Source, cost.RateVersion, cost.TariffDigest); err != nil {
+		return err
+	}
+	if a.known == math.MaxInt64 || a.known+1 > platformMaxInt() {
+		return fmt.Errorf("%w: aggregate record count overflow", ErrOverflow)
+	}
 	if a.sum == nil {
 		a.sum = new(big.Rat)
 	}
 	a.sum.Add(a.sum, rat)
-	if a.known == math.MaxInt64 || a.known+1 > platformMaxInt() {
-		return fmt.Errorf("%w: aggregate record count overflow", ErrOverflow)
-	}
 	a.known++
 	return nil
 }
@@ -608,13 +619,13 @@ func (a *Aggregate) AddCost(cost Cost) error {
 	if err != nil {
 		return err
 	}
+	if a.known == math.MaxInt64 || a.known+1 > platformMaxInt() {
+		return fmt.Errorf("%w: aggregate record count overflow", ErrOverflow)
+	}
 	if a.sum == nil {
 		a.sum = new(big.Rat)
 	}
 	a.sum.Add(a.sum, rat)
-	if a.known == math.MaxInt64 || a.known+1 > platformMaxInt() {
-		return fmt.Errorf("%w: aggregate record count overflow", ErrOverflow)
-	}
 	a.known++
 	return nil
 }

@@ -261,6 +261,38 @@ type Cost struct {
 	ExactDen string `json:"exact_micro_den,omitempty"`
 }
 
+// validateKnownCostProvenance validates source and tariff provenance shared by
+// Cost.Validate, ExactCost.Cost and Aggregate.Add.
+func validateKnownCostProvenance(source Source, rateVersion, tariffDigest string) error {
+	if !source.Valid() {
+		return fmt.Errorf("%w: invalid usage source %q", ErrMalformed, source)
+	}
+	switch source {
+	case SourceUnknown:
+		return fmt.Errorf("%w: known cost requires provider or tariff source", ErrIncomplete)
+	case SourceProvider:
+		if tariffDigest != "" {
+			return fmt.Errorf("%w: provider cost must not carry a tariff digest", ErrMalformed)
+		}
+		if rateVersion != "" {
+			if err := validateIdentifier("rate version", rateVersion, maxIdentifierLen); err != nil {
+				return err
+			}
+		}
+	case SourceTariff:
+		if rateVersion == "" {
+			return fmt.Errorf("%w: tariff cost requires rate version", ErrIncomplete)
+		}
+		if err := validateIdentifier("rate version", rateVersion, maxIdentifierLen); err != nil {
+			return err
+		}
+		if !isLowerHex64(tariffDigest) {
+			return fmt.Errorf("%w: tariff cost requires lowercase sha256 tariff digest", ErrMalformed)
+		}
+	}
+	return nil
+}
+
 // Validate rejects inconsistent source/presence combinations and malformed
 // tariff provenance.
 func (c Cost) Validate() error {
@@ -288,28 +320,8 @@ func (c Cost) Validate() error {
 		}
 		return nil
 	}
-	switch c.Source {
-	case SourceUnknown:
-		return fmt.Errorf("%w: known cost requires provider or tariff source", ErrIncomplete)
-	case SourceProvider:
-		if c.TariffDigest != "" {
-			return fmt.Errorf("%w: provider cost must not carry a tariff digest", ErrMalformed)
-		}
-		if c.RateVersion != "" {
-			if err := validateIdentifier("rate version", c.RateVersion, maxIdentifierLen); err != nil {
-				return err
-			}
-		}
-	case SourceTariff:
-		if c.RateVersion == "" {
-			return fmt.Errorf("%w: tariff cost requires rate version", ErrIncomplete)
-		}
-		if err := validateIdentifier("rate version", c.RateVersion, maxIdentifierLen); err != nil {
-			return err
-		}
-		if !isLowerHex64(c.TariffDigest) {
-			return fmt.Errorf("%w: tariff cost requires lowercase sha256 tariff digest", ErrMalformed)
-		}
+	if err := validateKnownCostProvenance(c.Source, c.RateVersion, c.TariffDigest); err != nil {
+		return err
 	}
 	if (c.ExactNum == "") != (c.ExactDen == "") {
 		return fmt.Errorf("%w: exact cost requires both numerator and denominator", ErrMalformed)
@@ -555,9 +567,8 @@ func (s *Signer) VerifyRecord(record Record) error {
 	if err := record.Scope.Validate(); err != nil {
 		return err
 	}
-	if err := record.Accounting.Validate(); err != nil {
-		return err
-	}
+	// Authenticate before running potentially expensive accounting validation
+	// (for example big.Int GCD on ExactNum/ExactDen) on untrusted input.
 	if record.Attestation.Version != AttestationVersion {
 		return fmt.Errorf("%w: unsupported attestation version %q", ErrAttestation, record.Attestation.Version)
 	}
@@ -576,6 +587,9 @@ func (s *Signer) VerifyRecord(record Record) error {
 	expected := mac.Sum(nil)
 	if !hmac.Equal(provided, expected) {
 		return fmt.Errorf("%w: signature mismatch", ErrAttestation)
+	}
+	if err := record.Accounting.Validate(); err != nil {
+		return err
 	}
 	return nil
 }
@@ -731,7 +745,23 @@ func pinnedLaunchMatches(existing, candidate Scope) bool {
 		existing.Model == candidate.Model &&
 		existing.Session == candidate.Session &&
 		existing.StartOffset == candidate.StartOffset &&
-		existing.StartMS == candidate.StartMS
+		existing.StartMS == candidate.StartMS &&
+		existing.EndMS == candidate.EndMS
+}
+
+func validateScopeBinding(existing, candidate Scope) error {
+	if existing.LaunchNonce == candidate.LaunchNonce {
+		if !pinnedLaunchMatches(existing, candidate) {
+			return fmt.Errorf("%w: launch nonce %q scope mismatch", ErrScope, candidate.LaunchNonce)
+		}
+		return nil
+	}
+	if existing.Backend == candidate.Backend && existing.Session == candidate.Session {
+		if existing.StartOffset == candidate.StartOffset || scopesOverlap(existing, candidate) {
+			return fmt.Errorf("%w: overlapping launch session for backend %q session %q", ErrScope, candidate.Backend, candidate.Session)
+		}
+	}
+	return nil
 }
 
 func scopesOverlap(a, b Scope) bool {
@@ -750,10 +780,12 @@ type ledgerEntry struct {
 // permanently invalidates that record ID, removes its contribution and marks
 // affected measurement dimensions untrusted.
 type Ledger struct {
-	mu        sync.Mutex
-	signer    *Signer
-	seen      map[string]ledgerEntry
-	disputed  map[string]struct{}
+	mu     sync.Mutex
+	signer *Signer
+	seen   map[string]ledgerEntry
+	// disputed retains the immutable scope binding of invalidated record IDs
+	// even after their accepted entry is removed from seen.
+	disputed  map[string]Scope
 	costExact *big.Rat
 	totals    Totals
 }
@@ -766,7 +798,7 @@ func NewLedger(signer *Signer) (*Ledger, error) {
 	return &Ledger{
 		signer:    signer,
 		seen:      make(map[string]ledgerEntry),
-		disputed:  make(map[string]struct{}),
+		disputed:  make(map[string]Scope),
 		costExact: new(big.Rat),
 	}, nil
 }
@@ -793,7 +825,7 @@ func (l *Ledger) Apply(record Record) (duplicate bool, err error) {
 		l.seen = make(map[string]ledgerEntry)
 	}
 	if l.disputed == nil {
-		l.disputed = make(map[string]struct{})
+		l.disputed = make(map[string]Scope)
 	}
 	if l.costExact == nil {
 		l.costExact = new(big.Rat)
@@ -824,23 +856,20 @@ func (l *Ledger) Apply(record Record) (duplicate bool, err error) {
 			nextTotals.ChargeUntrusted = true
 		}
 		delete(l.seen, record.ID)
-		l.disputed[record.ID] = struct{}{}
+		l.disputed[record.ID] = existing.scope
 		l.totals = nextTotals
 		l.costExact = nextCost
 		return false, fmt.Errorf("%w: record %q", ErrDuplicateConflict, record.ID)
 	}
 
 	for _, existing := range l.seen {
-		if existing.scope.LaunchNonce == record.Scope.LaunchNonce {
-			if !pinnedLaunchMatches(existing.scope, record.Scope) {
-				return false, fmt.Errorf("%w: launch nonce %q scope mismatch", ErrScope, record.Scope.LaunchNonce)
-			}
-			continue
+		if err := validateScopeBinding(existing.scope, record.Scope); err != nil {
+			return false, err
 		}
-		if existing.scope.Backend == record.Scope.Backend && existing.scope.Session == record.Scope.Session {
-			if existing.scope.StartOffset == record.Scope.StartOffset || scopesOverlap(existing.scope, record.Scope) {
-				return false, fmt.Errorf("%w: overlapping launch session for backend %q session %q", ErrScope, record.Scope.Backend, record.Scope.Session)
-			}
+	}
+	for _, retainedScope := range l.disputed {
+		if err := validateScopeBinding(retainedScope, record.Scope); err != nil {
+			return false, err
 		}
 	}
 
