@@ -24,9 +24,58 @@ const LeaseDuration = 30 * time.Second
 type grant struct {
 	lease book.Lease
 	at    time.Time
+	timer *time.Timer
 }
 
 var grants sync.Map // token -> *grant; consumed once, never a renewal cache
+
+// In-process attempt holds prevent the scheduler from minting a fresh lease
+// for a task whose writer pin or work goroutine has not finished unwinding.
+// Both Engine and Portfolio share this process-wide projection.
+type taskHold struct {
+	Project, ID string
+}
+
+var taskHolds struct {
+	sync.Mutex
+	m map[taskHold]int
+}
+
+func HoldTask(project, id string) {
+	if project == "" || id == "" {
+		return
+	}
+	taskHolds.Lock()
+	if taskHolds.m == nil {
+		taskHolds.m = make(map[taskHold]int)
+	}
+	taskHolds.m[taskHold{project, id}]++
+	taskHolds.Unlock()
+}
+
+func ReleaseTask(project, id string) {
+	if project == "" || id == "" {
+		return
+	}
+	taskHolds.Lock()
+	k := taskHold{project, id}
+	if taskHolds.m[k] <= 1 {
+		delete(taskHolds.m, k)
+	} else {
+		taskHolds.m[k]--
+	}
+	taskHolds.Unlock()
+}
+
+func taskBusy(project, id string) bool {
+	if project == "" || id == "" {
+		return false
+	}
+	taskHolds.Lock()
+	busy := taskHolds.m[taskHold{project, id}] > 0
+	taskHolds.Unlock()
+	return busy
+}
 
 func TakeGrant(l book.Lease) (time.Time, error) {
 	value, ok := grants.Load(l.Token)
@@ -38,9 +87,12 @@ func TakeGrant(l book.Lease) (time.Time, error) {
 		l.Run != "" || len(l.Runs) != 0 || !grants.CompareAndDelete(l.Token, g) {
 		return time.Time{}, book.ErrDenied
 	}
+	if g.timer != nil {
+		g.timer.Stop()
+	}
 	now := time.Now()
 	deadline := g.at.Add(min(LeaseDuration, time.UnixMilli(l.Until).Sub(g.at)))
-	if now.UnixMilli() < g.at.UnixMilli() || now.UnixMilli() >= l.Until || !now.Before(deadline) {
+	if now.Before(g.at) || now.UnixMilli() >= l.Until || !now.Before(deadline) {
 		return time.Time{}, book.ErrDenied
 	}
 	return deadline, nil
@@ -49,7 +101,9 @@ func TakeGrant(l book.Lease) (time.Time, error) {
 // FenceGrant discards an unclaimed handoff on controller takeover.
 func FenceGrant(l book.Lease) {
 	if g, ok := grants.Load(l.Token); ok && g.(*grant).lease.ID == l.ID {
-		grants.CompareAndDelete(l.Token, g)
+		if grants.CompareAndDelete(l.Token, g) && g.(*grant).timer != nil {
+			g.(*grant).timer.Stop()
+		}
 	}
 }
 
@@ -143,7 +197,7 @@ func Rank(s book.State, l Limits) []book.Candidate {
 			r.Blocked = "ram"
 		case n >= l.Slots || used[t.Project] >= s.Projects[t.Project].Slots:
 			r.Blocked = "slots"
-		case t.Branch == "" || locked[[2]string{t.Project, t.Branch}] || s.Leases[id].Token != "":
+		case t.Branch == "" || locked[[2]string{t.Project, t.Branch}] || s.Leases[id].Token != "" || taskBusy(t.Project, t.ID):
 			r.Blocked = "writer"
 		case l.QuotaReady != nil && !l.QuotaReady(t):
 			r.Blocked = "quota"
@@ -293,8 +347,8 @@ func tick(x *book.Tx, l Limits, actual, project string) (book.Lease, error) {
 		x.Put(task)
 		x.Put(lease)
 		g := &grant{lease: lease, at: time.Now()}
+		g.timer = time.AfterFunc(LeaseDuration, func() { grants.CompareAndDelete(lease.Token, g) })
 		grants.Store(lease.Token, g)
-		time.AfterFunc(LeaseDuration, func() { grants.CompareAndDelete(lease.Token, g) })
 	}
 	return lease, nil
 }

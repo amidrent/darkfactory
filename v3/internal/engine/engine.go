@@ -406,7 +406,10 @@ func (a *attempt) change(kind string, finish bool, fn func(*book.Tx) error) erro
 	if err == nil {
 		g.bound = next
 		if finish {
+			// Release the writer pin as soon as the durable release commits;
+			// teardown may still be waiting on the renewer goroutine.
 			g.lose(context.Canceled)
+			a.closePinLocked()
 		}
 	}
 	return err
@@ -445,6 +448,15 @@ func (a *attempt) retry(text string) error {
 	})
 }
 func (e *Engine) work(ctx context.Context, l book.Lease) error {
+	project := l.Project
+	if project == "" {
+		project = e.Project
+	}
+	// Keep dispatch from minting another grant for this task until work and
+	// its writer pin have fully unwound. Reconcile and the scheduler see the
+	// same in-process guard.
+	scheduler.HoldTask(project, l.ID)
+	defer scheduler.ReleaseTask(project, l.ID)
 	s, err := e.B.View(0)
 	if err != nil {
 		return err

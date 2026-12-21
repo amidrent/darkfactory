@@ -115,6 +115,28 @@ func TestGrantLocalHandoff(t *testing.T) {
 	}
 }
 
+func TestTaskHoldBlocksWriter(t *testing.T) {
+	l := Limits{Slots: 2, SlotMiB: 1, FreeMiB: 10}
+	x := &book.Tx{At: 100}
+	x.Put(book.Project{ID: "p", Slots: 2})
+	x.Put(book.Task{ID: "a", Project: "p", Branch: "b", Status: "queued"})
+	HoldTask("p", "a")
+	if rows := Rank(x.State, l); len(rows) != 1 || rows[0].Blocked != "writer" {
+		t.Fatal("held task pin did not block writer", rows)
+	}
+	if lease, err := Tick(x, l, ""); err != nil || lease.Token != "" || x.Tasks["a"].Status != "queued" {
+		t.Fatal("held task pin minted a lease", lease, err)
+	}
+	ReleaseTask("p", "a")
+	if rows := Rank(x.State, l); len(rows) != 1 || rows[0].Blocked != "" {
+		t.Fatal("released task pin stayed blocked", rows)
+	}
+	x.At = 101
+	if lease, err := Tick(x, l, ""); err != nil || lease.ID != "a" || lease.Token == "" || x.Tasks["a"].Status != "running" {
+		t.Fatal("released task pin was not dispatched", lease, err)
+	}
+}
+
 func TestRenewDoesNotWriteOrExtend(t *testing.T) {
 	b, err := book.Open(filepath.Join(t.TempDir(), "private", "book.db"))
 	if err != nil {

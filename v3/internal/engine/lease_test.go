@@ -67,9 +67,9 @@ func leaseAttempt(t *testing.T, b *book.Book, tree, sha string) *attempt {
 	t.Cleanup(func() {
 		a.lease.mu.Lock()
 		a.lease.lose(context.Canceled)
+		a.closePinLocked()
 		a.lease.mu.Unlock()
 		a.active.CompareAndDelete(l.Token, &a.lease)
-		a.lease.pin.Close()
 	})
 	return a
 }
@@ -278,6 +278,155 @@ func TestLeaseCallPreventsEarlyFinish(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("call survived token loss")
+	}
+}
+
+func TestLeaseFinishClosesPinBeforeRedispatch(t *testing.T) {
+	for _, kind := range []string{"rework", "simplify_recovery"} {
+		t.Run(kind, func(t *testing.T) {
+			b := leaseBook(t, t.TempDir())
+			e := &Engine{B: b, Policy: Policy{Project: "demo", Machine: "lab", Seats: []runtime.Seat{agentB, agentA},
+				Limits: scheduler.Limits{Slots: 2, SlotMiB: 1, FreeMiB: 8, Quota: map[string]int{key(agentB): 90, key(agentA): 80}}}}
+			leaseChange(t, b, func(x *book.Tx) {
+				x.Put(book.Project{ID: e.Project, Slots: 2})
+				x.Put(book.Task{ID: "T01", Role: "worker", Branch: "branch", Project: e.Project, Status: "queued", SHA: strings.Repeat("a", 40)})
+			})
+			var l1 book.Lease
+			if err := b.Change(0, "dispatch", func(x *book.Tx) error {
+				var err error
+				l1, err = scheduler.TickProject(x, e.Limits, e.Project)
+				return err
+			}); err != nil || l1.Token == "" {
+				t.Fatal("initial dispatch", l1, err)
+			}
+			s := dispatchState(t, b)
+			a1 := &attempt{Engine: e, l: l1, ctx: t.Context(), t: s.Tasks["T01"]}
+			if err := a1.own(s); err != nil {
+				t.Fatal("own first attempt", err)
+			}
+			stop1 := a1.keepAlive()
+			defer stop1()
+			// Finish releases the durable token, while teardown (stop1 and the
+			// renewer goroutine) deliberately has not run yet.
+			if err := a1.change(kind, true, func(x *book.Tx) error {
+				task := x.Tasks["T01"]
+				task.Status = "rework"
+				if kind == "simplify_recovery" {
+					task.Status = "queued"
+				}
+				x.Put(task)
+				return nil
+			}); err != nil {
+				t.Fatal("finish first attempt", err)
+			}
+			if a1.lease.pin != nil {
+				t.Fatal("writer pin stayed open after durable finish")
+			}
+
+			var l2 book.Lease
+			if err := b.Change(0, "dispatch", func(x *book.Tx) error {
+				var err error
+				l2, err = scheduler.TickProject(x, e.Limits, e.Project)
+				return err
+			}); err != nil {
+				t.Fatal("redispatch", err)
+			}
+			if l2.ID != "T01" || l2.Token == "" {
+				t.Fatalf("task was not cleanly re-dispatched: %+v", l2)
+			}
+			s2 := dispatchState(t, b)
+			a2 := &attempt{Engine: e, l: l2, ctx: t.Context(), t: s2.Tasks["T01"]}
+			if err := a2.own(s2); err != nil {
+				t.Fatalf("redispatch self-contended on the prior writer pin: %v", err)
+			}
+			stop2 := a2.keepAlive()
+			if err := a2.change("done", true, func(x *book.Tx) error {
+				task := x.Tasks["T01"]
+				task.Status = "done"
+				x.Put(task)
+				return nil
+			}); err != nil {
+				t.Fatal("finish second attempt", err)
+			}
+			stop2()
+			stop1()
+			sf := dispatchState(t, b)
+			if sf.Leases["T01"].Token != "" || sf.Tasks["T01"].Status != "done" {
+				t.Fatalf("stranded lease or unfinished task: lease=%+v task=%+v", sf.Leases["T01"], sf.Tasks["T01"])
+			}
+		})
+	}
+}
+
+func TestLeaseDispatchSkipsHeldWriterPin(t *testing.T) {
+	b := leaseBook(t, t.TempDir())
+	e := &Engine{B: b, Policy: Policy{Project: "demo", Machine: "lab", Seats: []runtime.Seat{agentB, agentA},
+		Limits: scheduler.Limits{Slots: 2, SlotMiB: 1, FreeMiB: 8, Quota: map[string]int{key(agentB): 90, key(agentA): 80}}}}
+	leaseChange(t, b, func(x *book.Tx) {
+		x.Put(book.Project{ID: e.Project, Slots: 2})
+		x.Put(book.Task{ID: "T01", Role: "worker", Branch: "branch", Project: e.Project, Status: "queued", SHA: strings.Repeat("a", 40)})
+	})
+	var l1 book.Lease
+	if err := b.Change(0, "dispatch", func(x *book.Tx) error {
+		var err error
+		l1, err = scheduler.TickProject(x, e.Limits, e.Project)
+		return err
+	}); err != nil || l1.Token == "" {
+		t.Fatal("initial dispatch", l1, err)
+	}
+	s := dispatchState(t, b)
+	a1 := &attempt{Engine: e, l: l1, ctx: t.Context(), t: s.Tasks["T01"]}
+	if err := a1.own(s); err != nil {
+		t.Fatal("own first attempt", err)
+	}
+	stop1 := a1.keepAlive()
+	// Simulate another transaction making T01 runnable while a1 still holds
+	// its in-process writer pin.
+	leaseChange(t, b, func(x *book.Tx) {
+		l := x.Leases["T01"]
+		l.Token, l.Until = "", 0
+		x.Put(l)
+		task := x.Tasks["T01"]
+		task.Status = "rework"
+		x.Put(task)
+	})
+	var skipped book.Lease
+	if err := b.Change(0, "dispatch", func(x *book.Tx) error {
+		var err error
+		skipped, err = scheduler.TickProject(x, e.Limits, e.Project)
+		return err
+	}); err != nil {
+		t.Fatal("dispatch while held", err)
+	}
+	if skipped.Token != "" || dispatchState(t, b).Leases["T01"].Token != "" {
+		t.Fatalf("minted a lease while the prior writer pin was held: %+v", skipped)
+	}
+	stop1()
+	var l2 book.Lease
+	if err := b.Change(0, "dispatch", func(x *book.Tx) error {
+		var err error
+		l2, err = scheduler.TickProject(x, e.Limits, e.Project)
+		return err
+	}); err != nil || l2.ID != "T01" || l2.Token == "" {
+		t.Fatal("dispatch after pin release", l2, err)
+	}
+	s2 := dispatchState(t, b)
+	a2 := &attempt{Engine: e, l: l2, ctx: t.Context(), t: s2.Tasks["T01"]}
+	if err := a2.own(s2); err != nil {
+		t.Fatal("own after pin release", err)
+	}
+	stop2 := a2.keepAlive()
+	if err := a2.change("done", true, func(x *book.Tx) error {
+		task := x.Tasks["T01"]
+		task.Status = "done"
+		x.Put(task)
+		return nil
+	}); err != nil {
+		t.Fatal("finish second attempt", err)
+	}
+	stop2()
+	if sf := dispatchState(t, b); sf.Leases["T01"].Token != "" || sf.Tasks["T01"].Status != "done" {
+		t.Fatalf("stranded lease or unfinished task: lease=%+v task=%+v", sf.Leases["T01"], sf.Tasks["T01"])
 	}
 }
 

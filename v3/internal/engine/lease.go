@@ -96,17 +96,18 @@ func (a *attempt) own(s book.State) error {
 	if err != nil {
 		return err
 	}
+	scheduler.HoldTask(l.Project, l.ID)
 	// Run and Portfolio mark the grant active before launching the goroutine.
 	// Synchronous callers can also claim a just-committed dispatch directly.
 	if _, loaded := a.active.LoadOrStore(l.Token, g); loaded && !a.active.CompareAndSwap(l.Token, true, g) {
-		g.pin.Close()
+		a.closePin()
 		return book.ErrDenied
 	}
 	g.bound, g.deadline = l, deadline
 	a.ctx, g.cancel = context.WithCancelCause(a.ctx)
 	if err = a.local(); err != nil {
 		a.active.CompareAndDelete(l.Token, g)
-		g.pin.Close()
+		a.closePin()
 		return err
 	}
 	// Independent of the renewal goroutine and Book mutex: a stalled read or
@@ -127,6 +128,27 @@ func (g *leaseGuard) lose(err error) error {
 		}
 	}
 	return err
+}
+
+// closePinLocked closes the writer pin once and releases its task hold.
+// Caller holds lease.mu (or owns the guard before the renewer starts).
+func (a *attempt) closePinLocked() {
+	if a.lease.pin == nil {
+		return
+	}
+	a.lease.pin.Close()
+	a.lease.pin = nil
+	project := a.l.Project
+	if project == "" {
+		project = a.Project
+	}
+	scheduler.ReleaseTask(project, a.l.ID)
+}
+
+func (a *attempt) closePin() {
+	a.lease.mu.Lock()
+	a.closePinLocked()
+	a.lease.mu.Unlock()
 }
 
 // local runs both before and after waiting for the Book. Comparisons between
@@ -252,7 +274,9 @@ func (a *attempt) keepAlive() func() {
 		a.lease.mu.Unlock()
 		<-done
 		a.active.CompareAndDelete(a.l.Token, &a.lease)
-		a.lease.pin.Close()
+		a.lease.mu.Lock()
+		a.closePinLocked()
+		a.lease.mu.Unlock()
 	}
 }
 
