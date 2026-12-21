@@ -49,6 +49,8 @@ test.beforeEach(async ({ page }) => {
 });
 
 test.afterEach(async ({ page }) => {
+  // Reconnect and SSE can trigger a final refresh. Finish its handler before fixture teardown.
+  await page.unrouteAll({ behavior: "wait" });
   expect(failures.get(page), "console, page and CSP errors").toEqual([]);
 });
 
@@ -488,7 +490,10 @@ test("a replaced live mark or offline preview cannot fetch the wrong date", asyn
   await expect(confirm).toBeDisabled();
   await slider.press("Enter");
   await page.keyboard.press("Escape");
+  const refreshed = page.waitForResponse("**/api/state?mode=demo");
   await context.setOffline(false);
+  expect((await refreshed).ok()).toBe(true);
+  await expect(page.getByRole("button", { name: "Новая задача" })).toBeVisible();
   await expect(page).not.toHaveURL(/[?&]at=/);
   expect(reads).toEqual([]);
 });
