@@ -8,6 +8,7 @@ import {
   type State,
 } from "./model";
 import { postOwnerAction, specDecisionPayload } from "./owner";
+import { ActionInbox, inboxItems } from "./components/ActionInbox";
 import { SpecReviewActions } from "./components/SpecReviewActions";
 
 const finding: SpecFinding = {
@@ -174,6 +175,123 @@ test("only active matching owner decisions suppress their own actions", () => {
       Signals: { "decision_revoked:D1": { ID: "decision_revoked:D1", Kind: "decision_revoked", At: 85 } },
     }),
   ).toEqual([]);
+});
+
+const panel: SpecReview = {
+  ...review,
+  ID: "SR8",
+  CaseID: "case-b",
+  SpecPath: "docs/next.md",
+  Round: 1,
+  PreviousID: "",
+  PanelSize: 1,
+  PanelDegraded: true,
+  Members: [{ RunID: "run-a" }],
+  At: 1,
+};
+
+test("classification follows pre-panel Book format, not age, review ID, round or degraded status", () => {
+  const legacy = { ...review, At: state.At };
+  const snapshot = { ...state, SpecReviews: { SR5: legacy, SR8: panel } };
+  for (const At of [state.At, state.At + 1000 * 86400000]) {
+    const items = inboxItems({ ...snapshot, At });
+    expect(items).toMatchObject({ count: 1, archiveCount: 2 });
+    expect(items.reviews.map((r) => r.review)).toEqual([panel]);
+    expect(items.archive.map((r) => r.review)).toEqual([legacy]);
+    expect([...items.archive, ...items.reviews]).toEqual(actionableSpecReviews(snapshot));
+  }
+  const reversed = {
+    SR5: { ...panel, ID: "SR5", PanelSize: 2, PanelDegraded: false, Members: [{ RunID: "a" }, { RunID: "b" }] },
+    SR8: { ...legacy, ID: "SR8", PanelSize: 0 },
+  };
+  expect(inboxItems({ ...state, SpecReviews: reversed }).archive[0].review.ID).toBe("SR8");
+  expect(inboxItems({ ...snapshot, MaxSpecReviewRounds: 1 })).toMatchObject({ count: 2, archiveCount: 2 });
+  expect(inboxItems({ ...snapshot, MaxSpecReviewRounds: 6 })).toMatchObject({ count: 1, archiveCount: 1 });
+});
+
+test("partial panel projections cannot silently bury a current owner action", () => {
+  for (const metadata of [
+    { PanelSize: 1 },
+    { PanelDegraded: true },
+    { Members: [{ RunID: "run-a" }] },
+    { OpenFindings: 0 },
+  ]) {
+    const snapshot = { ...state, SpecReviews: { SR5: { ...review, ...metadata } } };
+    expect(inboxItems(snapshot)).toMatchObject({ count: 2, archiveCount: 0 });
+  }
+});
+
+test("neither fold nor refresh resurrects answered, passed, older or superseded actions", () => {
+  expect(inboxItems(decided)).toMatchObject({ count: 0, archiveCount: 0, archive: [], reviews: [] });
+  for (const kind of ["decision_revoked", "decision_consumed"]) {
+    const ID = `${kind}:D1`;
+    const items = inboxItems({ ...decided, Signals: { [ID]: { ID, Kind: kind, At: 99 } } });
+    expect(items).toMatchObject({ count: 0, archiveCount: 1 });
+    expect(items.archive[0]).toMatchObject({ needsRoundCapReset: true, pendingDecisions: [] });
+  }
+  expect(inboxItems({ ...decided, Decisions: { D1: reset, D2: { ...choice, ExpiresAt: state.At } } }))
+    .toMatchObject({ count: 0, archiveCount: 1, archive: [{ pendingDecisions: [finding] }] });
+  const successor: SpecReview = { ...panel, SpecPath: review.SpecPath, At: 80 };
+  for (const next of [successor, { ...successor, CaseID: review.CaseID, Round: 6 }]) {
+    const snapshot = { ...state, MaxSpecReviewRounds: 6, SpecReviews: { SR5: review, SR8: next } };
+    if (next.Round === 1) snapshot.MaxSpecReviewRounds = 5;
+    expect(inboxItems(snapshot).archive).toEqual([]);
+    expect(inboxItems(snapshot).reviews.map((r) => r.review.ID)).toEqual([next.ID]);
+    const passed = { ...next, Status: "pass" as const, Findings: [], OpenFindings: 0 };
+    expect(inboxItems({ ...snapshot, SpecReviews: { SR5: review, SR8: passed } }))
+      .toMatchObject({ count: 0, archiveCount: 0 });
+  }
+});
+
+test("folded archive keeps an accessible answer and history path, not another current decision", () => {
+  const earlier: SpecReview = { ...review, ID: "SR4", Round: 4, Summary: "Прошлый раунд", At: 25 };
+  const current: SpecReview = {
+    ...review,
+    Summary: "Исходная сводка\nс переносом",
+    Findings: [{ ...finding, FoundBy: ["reviewer-a"], RunIDs: ["run-a", "run-b"] }],
+  };
+  const snapshot: State = {
+    ...decided,
+    SpecReviews: { SR4: earlier, SR5: current },
+    Signals: { "decision_revoked:D2": { ID: "decision_revoked:D2", Kind: "decision_revoked", At: 91 } },
+  };
+  const items = inboxItems(snapshot);
+  const submit = vi.fn();
+  const html = render(<ActionInbox state={snapshot} items={items} submit={submit} />);
+  expect(items).toMatchObject({ count: 0, archiveCount: 1 });
+  const archiveID = html.match(/aria-controls="([^"]+)" aria-expanded="false"/)?.[1];
+  expect(archiveID).toBeTruthy();
+  expect(html).toContain(`<div hidden="" id="${archiveID}">`);
+  for (const text of [
+    "Архив прошлых (1)", "Суть", "Контекст и файлы", "Что сделает кнопка", "Материалы и история",
+    "Прошлый раунд", current.Summary, "Section 3 &lt;choice&gt;", "reviewer-a", "run-a", "run-b",
+    "Отозвано", "option B", "Одобрить", "Выбрать вариант", "не разрешение на выпуск", "можно отозвать",
+  ]) expect(html).toContain(text);
+  expect(html.indexOf("Что сделает кнопка")).toBeLessThan(html.indexOf("Одобрить"));
+  expect(html).not.toMatch(/Всё разобрано|Отклонить|Снять лимит раундов|<choice>|autofocus/);
+  for (const readOnly of [
+    render(<ActionInbox state={snapshot} items={items} />),
+    render(<ActionInbox state={{ ...snapshot, Writable: false }} items={items} submit={submit} />),
+  ]) {
+    expect(readOnly).toContain("Архив прошлых (1)");
+    expect(readOnly).toContain("Материалы и история");
+    expect(readOnly).not.toMatch(/Одобрить|Выбрать вариант|Отозвать|Комментарий/);
+  }
+  expect(submit).not.toHaveBeenCalled();
+});
+
+test("each current action has separate consequences; the API cap hides rejection even on a degraded panel", () => {
+  const capped = { ...state, MaxSpecReviewRounds: 1, SpecReviews: { SR8: panel } };
+  const html = render(<ActionInbox state={capped} items={inboxItems(capped)} submit={vi.fn()} />);
+  expect(html).not.toMatch(/Архив прошлых|Отклонить/);
+  for (const heading of ["Суть", "Контекст и файлы", "Что сделает кнопка"]) {
+    expect(html.split(`<h3>${heading}</h3>`)).toHaveLength(3);
+  }
+  for (const text of ["Неполная панель", "1/1", "новый цикл ревью", "Снять лимит раундов", "Выбрать вариант"])
+    expect(html).toContain(text);
+  const below = actions({ ...capped, MaxSpecReviewRounds: 2 });
+  expect(below).toContain("Отклонить");
+  expect(below).not.toContain("Снять лимит раундов");
 });
 
 test("owner actions render without a key; read-only snapshots cannot submit", () => {

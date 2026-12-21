@@ -1,0 +1,215 @@
+/* Focus: the request list occupies its own track; history follows the
+   decisions on desktop and the requests in the phone's reading order. */
+.inbox-actions,
+.inbox .inbox-action {
+  display: grid;
+  gap: 12px;
+  align-content: start;
+}
+.inbox .inbox-action {
+  font-size: 0.9375rem;
+  line-height: 1.4;
+}
+.inbox .inbox-action h2 {
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  font-size: 1.125rem;
+  font-weight: 600;
+}
+.inbox .inbox-action h2 code,
+.request-row time {
+  margin-inline-start: auto;
+}
+.inbox .question .red .lucide {
+  color: currentColor;
+}
+.inbox .inbox-action h3,
+.revoke-effect h3 {
+  font-size: 0.9375rem;
+  margin-bottom: 3px;
+}
+.inbox .inbox-action button {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.inbox .decision-comment {
+  flex-basis: 100%;
+}
+.inbox .archive-toggle {
+  width: 100%;
+  justify-content: start;
+  padding-inline: 12px;
+  color: var(--muted);
+}
+.inbox .archive-toggle + div > * + * {
+  margin-top: 12px;
+}
+.archive-toggle .lucide-chevron-down {
+  margin-inline-start: auto;
+}
+.inbox summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  list-style: none;
+}
+.inbox summary::-webkit-details-marker {
+  display: none;
+}
+.inbox details[open] > summary > .lucide-chevron-down,
+.archive-toggle[aria-expanded="true"] .lucide-chevron-down {
+  transform: rotate(180deg);
+}
+.decision-evidence[open] {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.decision-evidence p + p,
+.revoke-effect h3,
+.decision-row,
+.request-detail h3 + *,
+.request-detail p + p,
+.request-detail .context + p {
+  margin-top: 8px;
+}
+.inbox .decision-row > .spread {
+  gap: 4px;
+}
+.inbox .decision-row button.plain {
+  margin-inline-start: auto;
+  color: var(--accent);
+}
+.inbox .requests {
+  padding-bottom: 8px;
+}
+.inbox .requests li + li {
+  border-top: 1px solid var(--line);
+}
+.inbox .request-row {
+  display: grid;
+  width: 100%;
+  text-align: start;
+  padding: 16px 4px;
+  background: transparent;
+  grid-template-columns: minmax(0, 1fr) auto 18px;
+  gap: 6px 12px;
+  line-height: 1.4;
+  font-weight: 400;
+}
+.request-row .context,
+.request-row .request-outcome {
+  grid-column: 1 / 3;
+}
+.request-row .context {
+  font-size: var(--meta);
+}
+.request-row strong {
+  font-size: 1rem;
+}
+.request-row .lucide {
+  grid-area: 1 / 3 / 4 / 4;
+  color: var(--accent);
+}
+.request-row .request-outcome {
+  color: var(--muted);
+  font-size: 0.9375rem;
+}
+.inbox .requests .pager {
+  margin-top: 0;
+}
+
+/* Keep the title and close control in view, even with a tall original or
+   hundreds of linked tickets. The modal top layer covers the tab bar. */
+dialog[open]:has(> .request-detail) {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  overflow: hidden;
+  padding: 0;
+}
+.inbox dialog:has(> .request-detail) > header {
+  padding-inline: max(var(--padding), var(--left)) max(var(--padding), var(--right));
+  border-bottom: 1px solid var(--line);
+}
+.inbox .request-detail {
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scroll-padding-block: 12px calc(12px + var(--bottom));
+  padding: var(--padding) max(var(--padding), var(--right)) calc(var(--padding) + var(--bottom))
+    max(var(--padding), var(--left));
+  outline-offset: -4px;
+}
+.request-ticket {
+  padding-block: 16px;
+  font-size: var(--small);
+}
+.receipt-facts > div {
+  display: grid;
+  grid-template-columns: minmax(0, 6rem) 1fr;
+  gap: 8px;
+  padding-block: 4px;
+}
+.receipt-facts dt {
+  color: var(--muted);
+}
+@media (min-width: 768px) {
+  dialog[open]:has(> .request-detail) {
+    margin: var(--top) 0 0 auto;
+    width: min(36rem, 94%);
+    height: calc(100dvh - var(--top));
+    max-height: none;
+    border-radius: 24px 0 0 24px;
+    animation-name: request-enter;
+  }
+  @keyframes request-enter {
+    from {
+      transform: translateX(36px);
+      opacity: 0;
+    }
+  }
+}
+@media (max-width: 767px) {
+  .inbox-actions,
+  .inbox .inbox-action {
+    gap: 8px;
+  }
+  .inbox .inbox-action,
+  .inbox .inbox-action h3 {
+    font-size: var(--small);
+  }
+  .inbox .inbox-action h2 {
+    font-size: 1rem;
+  }
+  .inbox .inbox-action .actions {
+    gap: 4px;
+    margin-top: 0;
+  }
+  .inbox .inbox-action .actions button {
+    padding-inline: 10px;
+  }
+  .inbox .question .actions:not(.confirm) button:not(.plain) {
+    flex: 1 1 auto;
+  }
+  .inbox .requests h2 + ul {
+    margin-top: 0;
+  }
+  .inbox .request-row {
+    grid-template-columns: minmax(0, 1fr) fit-content(40%) 18px;
+    padding: 8px 0;
+    gap: 4px 8px;
+  }
+  .request-row .context {
+    grid-column: 1;
+    gap: 4px 8px;
+  }
+  .request-row strong {
+    grid-column: 1 / 3;
+  }
+  .inbox .request-row .badge {
+    grid-area: 1 / 2;
+  }
+  .request-row .lucide {
+    grid-area: 2 / 3;
+  }
+}
