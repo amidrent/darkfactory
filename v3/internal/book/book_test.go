@@ -3,10 +3,49 @@ package book
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
+
+func TestPOSIXLockSurvivesIncompleteProcSnapshot(t *testing.T) {
+	b, path := openTestBook(t)
+	b.Close()
+	owner, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	lock := unix.Flock_t{Type: unix.F_WRLCK, Start: 0x50000000, Len: 1}
+	if err := unix.FcntlFlock(owner.Fd(), unix.F_SETLK, &lock); err != nil {
+		t.Fatal(err)
+	}
+	// A moving system-wide /proc/locks listing omitted this process's entry.
+	read := readProcLocks
+	defer func() { readProcLocks = read }()
+	readProcLocks = func() ([]byte, error) { return nil, nil }
+	pin, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retirePinnedBookFile(pin, b.fileID)
+	if _, err := pin.Stat(); err != nil {
+		t.Fatalf("closed the pin while a local record lock was held: %v", err)
+	}
+	if held, known := processHoldsPOSIXLock(b.fileID); !known || !held {
+		t.Fatal("missed a lock visible in the owning descriptor's fdinfo")
+	}
+	if err := owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	bookFDState.mu.Lock()
+	drainAndCloseDeferredBookFDsLocked(b.fileID)
+	bookFDState.mu.Unlock()
+	assertNoEventsBookFD(t, b.fileID)
+}
 
 func TestPrefix(t *testing.T) {
 	b, err := Open(filepath.Join(t.TempDir(), "store", "book.db"))

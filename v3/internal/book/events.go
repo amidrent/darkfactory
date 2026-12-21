@@ -13,6 +13,7 @@ import (
 	"slices"
 	"sort"
 
+	"golang.org/x/sys/unix"
 	"modernc.org/sqlite"
 )
 
@@ -89,7 +90,7 @@ func EventsSinceFile(ctx context.Context, path string, afterSeq int64, afterIdx 
 	if err != nil {
 		return notify.Response{}, errors.New("unsafe database")
 	}
-	db, err := openEventsDB(abs, id)
+	db, _, err := openFileReader(abs, id)
 	if err != nil {
 		return notify.Response{}, err
 	}
@@ -118,6 +119,17 @@ type retiredEventsConn struct {
 	eventsSQLiteConn
 	reusePath string // only after the last checkout committed successfully
 	euid      int
+	fence     *bookFence
+	sealed    bool
+}
+
+// A parked POSIX reader still owns a live SQLite file description. Release
+// its maintenance guard only after the physical reader has actually closed.
+func (c retiredEventsConn) Close() error {
+	if c.fence != nil {
+		defer c.fence.Close()
+	}
+	return c.eventsSQLiteConn.Close()
 }
 
 type eventsDriverConn struct {
@@ -137,7 +149,7 @@ func markEventsReaderIdle(conn *sql.Conn, path string) {
 		return
 	}
 	_ = conn.Raw(func(raw any) error {
-		if dc, ok := raw.(*eventsDriverConn); ok {
+		if dc, ok := raw.(*eventsDriverConn); ok && !dc.sealed {
 			dc.reusePath = path
 		}
 		return nil
@@ -157,8 +169,10 @@ func (c *eventsDriverConn) Close() error {
 
 type eventsConnector struct {
 	driver.Connector
-	path string
-	id   fileIdentity
+	path   string
+	id     fileIdentity
+	dirID  fileIdentity
+	sealed bool
 }
 
 // Repeated file polls alongside a long-lived POSIX Book must not park a
@@ -170,7 +184,7 @@ func (c eventsConnector) takeParkedReader() *eventsDriverConn {
 	closers := bookFDState.deferredClosers[c.id]
 	for i, closer := range closers {
 		r, ok := closer.(retiredEventsConn)
-		if !ok || r.reusePath == "" || r.reusePath != c.path || r.euid != os.Geteuid() || !r.IsValid() {
+		if !ok || r.reusePath == "" || r.reusePath != c.path || r.euid != os.Geteuid() || r.fence.id != c.dirID || !r.IsValid() {
 			continue
 		}
 		if len(closers) == 1 {
@@ -189,7 +203,31 @@ func (c eventsConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if dc := c.takeParkedReader(); dc != nil {
+	// This also covers standalone event, current and offline legacy reads.
+	how := unix.LOCK_SH
+	if c.sealed {
+		how = unix.LOCK_EX // exclude all cooperating writers for immutable reads
+	}
+	fence, err := lockBookDir(c.path, false, how)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if fence != nil {
+			_ = fence.Close()
+		}
+	}()
+	if fence.id != c.dirID {
+		return nil, ErrDenied
+	}
+	if c.sealed {
+		if err := fence.checkJournal(c.path); err != nil {
+			return nil, err
+		}
+		if sealed, err := closedBook(c.path); err != nil || !sealed {
+			return nil, ErrDenied
+		}
+	} else if dc := c.takeParkedReader(); dc != nil {
 		_, _, err := verifyEventsConn(dc, c.id)
 		if _, pathErr := validateExistingFilePath(c.path, &c.id); err != nil || pathErr != nil {
 			_ = dc.Close()
@@ -219,10 +257,22 @@ func (c eventsConnector) Connect(ctx context.Context) (driver.Conn, error) {
 		retireBookCloserWithSlot(conn, actual, c.id)
 		return nil, ErrDenied
 	}
+	reader := retiredEventsConn{eventsSQLiteConn: dc, euid: os.Geteuid(), fence: fence, sealed: c.sealed}
+	fence = nil // transferred to the physical reader, including deferred close
+	if _, err := validateExistingDirPath(filepath.Dir(c.path), &c.dirID); err != nil {
+		retireBookCloserWithSlot(reader, actual, c.id)
+		return nil, ErrDenied
+	}
+	if c.sealed {
+		if err := checkWALHeader(dc); err != nil {
+			retireBookCloserWithSlot(reader, actual, c.id)
+			return nil, err
+		}
+	}
 	// DSN pragmas would run before we know which file SQLite opened.
 	for _, pragma := range []string{`PRAGMA query_only=1`, `PRAGMA busy_timeout=5000`} {
 		if _, err := dc.ExecContext(ctx, pragma, nil); err != nil {
-			retireBookCloserWithSlot(retiredEventsConn{eventsSQLiteConn: dc}, actual, c.id)
+			retireBookCloserWithSlot(reader, actual, c.id)
 			return nil, err
 		}
 	}
@@ -232,16 +282,27 @@ func (c eventsConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	releaseBookOpenSlotLocked(c.id)
 	bookFDState.eventsReaders[actual]++
 	bookFDState.mu.Unlock()
-	return &eventsDriverConn{retiredEventsConn{eventsSQLiteConn: dc, euid: os.Geteuid()}, actual}, nil
+	return &eventsDriverConn{reader, actual}, nil
 }
 
 func openEventsDB(path string, id fileIdentity) (*sql.DB, error) {
+	return openReadDB(path, id, false)
+}
+
+func openReadDB(path string, id fileIdentity, sealed bool) (*sql.DB, error) {
 	uri := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&vfs=unix"}
+	if sealed {
+		uri.RawQuery += "&immutable=1"
+	}
 	base, err := sqlite.NewConnector(uri.String())
 	if err != nil {
 		return nil, err
 	}
-	db := sql.OpenDB(eventsConnector{base, path, id})
+	dirID, err := validateExistingDirPath(filepath.Dir(path), nil)
+	if err != nil {
+		return nil, err
+	}
+	db := sql.OpenDB(eventsConnector{base, path, id, dirID, sealed})
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxIdleTime(0)
@@ -302,7 +363,7 @@ func (b *Book) eventsConn(ctx context.Context) (*sql.Conn, error) {
 		return nil, err
 	}
 	if b.tracked {
-		if _, err := validateExistingFilePath(b.path, &b.fileID); err != nil {
+		if err := b.checkProjectionPath(); err != nil {
 			return nil, ErrDenied
 		}
 	}
@@ -469,6 +530,11 @@ func (b *Book) syncEventsIndex(ctx context.Context) error {
 	}
 	if err := rows.Err(); err != nil {
 		return err
+	}
+	if b.tracked {
+		if err := b.checkProjectionPath(); err != nil {
+			return ErrDenied
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err
@@ -638,6 +704,19 @@ func eventsSinceQuery(ctx context.Context, db *sql.DB, path string, afterSeq int
 		}
 	}
 	if err := rows.Err(); err != nil {
+		return notify.Response{}, err
+	}
+	if err := conn.Raw(func(raw any) error {
+		dc, ok := raw.(*eventsDriverConn)
+		if !ok {
+			return ErrDenied
+		}
+		if _, err := validateExistingDirPath(filepath.Dir(path), &dc.fence.id); err != nil {
+			return ErrDenied
+		}
+		_, err := validateExistingFilePath(path, &dc.id)
+		return err
+	}); err != nil {
 		return notify.Response{}, err
 	}
 	if err := tx.Commit(); err != nil {

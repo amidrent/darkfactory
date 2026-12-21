@@ -1296,6 +1296,7 @@ func TestEventsSinceScanIsolationAndCancellation(t *testing.T) {
 }
 
 func TestEventsSinceCanceledHTTPRequests(t *testing.T) {
+	t.Parallel() // independent Go subprocess, no parent Book or FD hooks
 	// Both HTTP packages import book. Compile the probe as an external test
 	// via an overlay, without introducing an import cycle in this package.
 	const probe = `package book_test
@@ -1411,12 +1412,16 @@ func BenchmarkEventsSinceLive(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
+	dirID, err := validateExistingDirPath(filepath.Dir(path), nil)
+	if err != nil {
+		b.Fatal(err)
+	}
 	db, err := openEventsDB(path, id)
 	if err != nil {
 		b.Fatal(err)
 	}
 	acquireBookFDRef(id)
-	live := &Book{db: db, path: path, fileID: id, tracked: true}
+	live := &Book{db: db, path: path, dirID: dirID, fileID: id, tracked: true}
 	defer live.Close()
 	start := time.Now()
 	resp, err := live.EventsSince(0, 0, notify.DefaultLimit)
@@ -3011,6 +3016,7 @@ func TestOpenCloses0644CreationRace(t *testing.T) {
 }
 
 func TestFstatFailurePreservesPOSIXLockAndDrains(t *testing.T) {
+	t.Parallel() // every injected failure is in a child with a private Book
 	newEmptyInitializedBook := func(t *testing.T) string {
 		t.Helper()
 		path := filepath.Join(t.TempDir(), "df-live", "book.db")
@@ -4583,6 +4589,7 @@ assert n == int(sys.argv[2]), f"count={n} want={sys.argv[2]}"`,
 	}
 
 	t.Run("single_open_existing_preserves_wal_across_external_reader_and_writer", func(t *testing.T) {
+		t.Parallel()
 		path := newEmptyInitializedBook(t)
 
 		a, err := OpenExisting(path)
@@ -4697,6 +4704,7 @@ assert n == int(sys.argv[2]), f"count={n} want={sys.argv[2]}"`,
 	})
 
 	t.Run("reconnect_on_open_existing_preserves_locks", func(t *testing.T) {
+		t.Parallel()
 		path := newEmptyInitializedBook(t)
 
 		a, err := OpenExisting(path)
@@ -4928,6 +4936,9 @@ assert n == int(sys.argv[2]), f"count={n} want={sys.argv[2]}"`,
 		}
 	})
 
+	// All parent-process hooks and manual locks above have been restored.
+	// The queued private Book/child probes can now overlap other isolated tests.
+	t.Parallel()
 	t.Run("manual_posix_lock_survives_open_existing_identity_failure", func(t *testing.T) {
 		t.Parallel()
 		if _, err := os.ReadFile("/proc/locks"); err != nil {

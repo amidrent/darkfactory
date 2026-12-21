@@ -167,6 +167,7 @@ type Book struct {
 	projectionCache
 	dirID     fileIdentity
 	fileID    fileIdentity
+	fence     *bookFence
 	tracked   bool
 	closeOnce sync.Once
 
@@ -457,15 +458,60 @@ const (
 	otherPOSIXLock
 )
 
+// /proc/locks is a system-wide seq_file, not an atomic snapshot. Unrelated
+// lock churn between pages can skip an entry. Also consult the owning open
+// descriptions; overlooking even one process lock makes close(2) unsafe.
+// Reading fdinfo does not itself open another descriptor on the Book.
+func localPOSIXLocks() ([]string, error) {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return nil, err
+	}
+	var locks []string
+	for _, e := range entries {
+		fd, err := strconv.Atoi(e.Name())
+		if err != nil {
+			return nil, err
+		}
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			if errors.Is(err, unix.EBADF) { // descriptor already closed
+				continue
+			}
+			return nil, err
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFREG {
+			continue
+		}
+		info, err := os.ReadFile("/proc/self/fdinfo/" + e.Name())
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		for line := range strings.SplitSeq(string(info), "\n") {
+			if value, ok := strings.CutPrefix(line, "lock:"); ok {
+				locks = append(locks, value)
+			}
+		}
+	}
+	return locks, nil
+}
+
 func readProcessPOSIXLockKeys() (map[string]bookPOSIXLock, bool) {
 	raw, err := readProcLocks()
+	if err != nil {
+		return nil, false
+	}
+	local, err := localPOSIXLocks()
 	if err != nil {
 		return nil, false
 	}
 	pidStr := strconv.Itoa(os.Getpid())
 	var held map[string]bookPOSIXLock
 	const sharedFirst = 0x40000000 + 2 // SQLite PENDING_BYTE + 2
-	for _, line := range strings.Split(string(raw), "\n") {
+	for _, line := range append(local, strings.Split(string(raw), "\n")...) {
 		fields := strings.Fields(line)
 		if len(fields) < 6 {
 			continue
@@ -717,22 +763,35 @@ func drainAndCloseDeferredBookFDsLocked(id fileIdentity) {
 	}
 }
 
+// A verified pool may already own a WAL read lock when projection validation
+// fails. It is distinct from an identity-rejected pool that never ran SQL.
+type retiredProjectionDB struct {
+	*sql.DB
+	fence *bookFence
+}
+
+func (r retiredProjectionDB) Close() error {
+	defer r.fence.Close()
+	return r.DB.Close()
+}
+
 func drainBookResourcesLocked(id fileIdentity, lock bookPOSIXLock) {
 	if lock != noPOSIXLock {
 		// Idle WAL readers retain SQLite's SHARED lock until sqlite3_close.
 		// Waiting for that lock before closing its owners would leak the whole
-		// inode. After the last Book, let only verified readers release it via
-		// the unix VFS, then recheck before touching pins or rejected handles.
+		// inode. After the last Book, let only verified connections release it
+		// via the unix VFS, then recheck before touching pins or rejected handles.
 		if lock != sqliteSharedLock || sqlite.OFDLockingEnabled() || bookFDState.active[id] != 0 {
 			return
 		}
 		closers := bookFDState.deferredClosers[id]
 		rest := slices.DeleteFunc(closers, func(c io.Closer) bool {
-			if _, ok := c.(retiredEventsConn); !ok {
-				return false
+			switch c.(type) {
+			case retiredEventsConn, retiredProjectionDB:
+				_ = c.Close()
+				return true
 			}
-			_ = c.Close()
-			return true
+			return false
 		})
 		if len(rest) == len(closers) {
 			return
@@ -1715,13 +1774,16 @@ func Open(path string) (*Book, error) {
 		return nil, e
 	}
 	dir := filepath.Dir(abs)
-	if e = os.MkdirAll(dir, 0700); e != nil {
-		return nil, e
-	}
-	dirID, e := validateExistingDirPath(dir, nil)
+	fence, e := lockBookDir(abs, true, unix.LOCK_SH)
 	if e != nil {
 		return nil, e
 	}
+	defer func() {
+		if fence != nil {
+			_ = fence.Close()
+		}
+	}()
+	dirID := fence.id
 
 	var fileID fileIdentity
 	var createdFile *os.File
@@ -1736,8 +1798,12 @@ func Open(path string) (*Book, error) {
 		}
 		fileID = id
 	} else if errors.Is(err, os.ErrNotExist) {
-		cf, ce := os.OpenFile(abs, os.O_CREATE|os.O_EXCL|os.O_RDWR|unix.O_CLOEXEC, 0600)
+		if closed, err := closedBook(abs); err != nil || !closed {
+			return nil, ErrDenied // never initialize over an orphaned generation
+		}
+		fd, ce := unix.Openat(int(fence.dir.Fd()), filepath.Base(abs), unix.O_CREAT|unix.O_EXCL|unix.O_RDWR|unix.O_CLOEXEC, 0600)
 		if ce == nil {
+			cf := os.NewFile(uintptr(fd), abs)
 			var fst unix.Stat_t
 			if fstatBookFD(int(cf.Fd()), &fst) != nil {
 				retireUnknownBookFDDirect(cf)
@@ -1777,7 +1843,8 @@ func Open(path string) (*Book, error) {
 		if tracked {
 			if db != nil {
 				if dbOpenedConn {
-					retireBookCloser(db, fileID)
+					retireBookCloser(retiredProjectionDB{db, fence}, fileID)
+					fence = nil
 				} else {
 					_ = db.Close()
 				}
@@ -1789,6 +1856,25 @@ func Open(path string) (*Book, error) {
 		}
 	}()
 
+	excludeFD := -1
+	if createdFile != nil {
+		excludeFD = int(createdFile.Fd())
+	} else {
+		// Exclude unlink plus inode reuse across SQLite open. Linux O_PATH
+		// pins the inode without opening it for I/O; unlike a second data
+		// FD its close cannot release this process's POSIX record locks.
+		fd, err := unix.Openat(int(fence.dir.Fd()), filepath.Base(abs), unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return nil, err
+		}
+		defer unix.Close(fd)
+		var st unix.Stat_t
+		if unix.Fstat(fd, &st) != nil || st.Mode != unix.S_IFREG|0600 || st.Nlink != 1 || st.Size <= 0 ||
+			(fileIdentity{uint64(st.Dev), st.Ino}) != fileID {
+			return nil, ErrDenied
+		}
+		excludeFD = fd
+	}
 	if hook := beforeOpenSQLite; hook != nil {
 		hook(abs)
 	}
@@ -1802,10 +1888,6 @@ func Open(path string) (*Book, error) {
 	db.SetConnMaxIdleTime(0)
 	db.SetConnMaxLifetime(0)
 
-	excludeFD := -1
-	if createdFile != nil {
-		excludeFD = int(createdFile.Fd())
-	}
 	connOpened, connID, connIDKnown, e := verifyOpenBookConn(db, dir, abs, dirID, fileID, excludeFD)
 	if e != nil {
 		if connOpened {
@@ -1826,6 +1908,7 @@ func Open(path string) (*Book, error) {
 	if e = b.openProjection(create); e != nil {
 		return nil, e
 	}
+	b.fence, fence = fence, nil
 	tracked = false
 	return b, nil
 }
@@ -1840,7 +1923,16 @@ func OpenExisting(path string) (*Book, error) {
 	if e != nil {
 		return nil, e
 	}
-	dirFile, pinnedHandle, dirID, fileID, e := openPinnedExisting(abs, nil, nil)
+	fence, e := lockBookDir(abs, false, unix.LOCK_SH)
+	if e != nil {
+		return nil, e
+	}
+	defer func() {
+		if fence != nil {
+			_ = fence.Close()
+		}
+	}()
+	dirFile, pinnedHandle, dirID, fileID, e := openPinnedExisting(abs, &fence.id, nil)
 	if e != nil {
 		return nil, e
 	}
@@ -1863,7 +1955,8 @@ func OpenExisting(path string) (*Book, error) {
 		if tracked {
 			if db != nil {
 				if dbOpenedConn {
-					retireBookCloser(db, fileID)
+					retireBookCloser(retiredProjectionDB{db, fence}, fileID)
+					fence = nil
 				} else {
 					_ = db.Close()
 				}
@@ -1917,6 +2010,7 @@ func OpenExisting(path string) (*Book, error) {
 	if e = b.openProjection(false); e != nil {
 		return nil, e
 	}
+	b.fence, fence = fence, nil
 	tracked = false
 	return b, nil
 }
@@ -1937,6 +2031,10 @@ func (b *Book) Close() {
 		// No new Add is possible. Wait for rollback and Conn.Close before
 		// shutting either pool or surrendering the inode reference.
 		b.eventsWG.Wait()
+		// DB.Close alone does not wait for a checked-out writer. Keep the
+		// generation fenced through commit/rollback and connection return.
+		b.mu.Lock()
+		defer b.mu.Unlock()
 		if b.db != nil {
 			_ = b.db.Close()
 		}
@@ -1945,6 +2043,9 @@ func (b *Book) Close() {
 		}
 		if b.tracked {
 			releaseBookFDRef(b.fileID)
+		}
+		if b.fence != nil {
+			_ = b.fence.Close()
 		}
 	})
 }
@@ -1987,8 +2088,8 @@ func replayFrom(db query, s State, head string, at int64) (State, string, error)
 		if e = rows.Scan(&seq, &m.At, &typ, &m.ID, &m.Kind, &p, &prev, &hash); e != nil {
 			return State{}, "", e
 		}
-		if prev != head || digest(seq, m, typ, prev, p) != hash {
-			return State{}, "", errors.New("broken book chain")
+		if seq != s.Seq+1 || m.At <= s.Last || prev != head || digest(seq, m, typ, prev, p) != hash {
+			return State{}, "", errBookHead
 		}
 		if e = reduceEvent(&s, seq, m, typ, p, reduceReplay); e != nil {
 			return State{}, "", e
@@ -2002,19 +2103,41 @@ func replayFrom(db query, s State, head string, at int64) (State, string, error)
 }
 
 func (b *Book) Watermark() (int, error) {
-	var n int
-	err := b.db.QueryRow(`SELECT coalesce(max(seq),0) FROM book_events WHERE event_kind NOT IN ('dispatch','heartbeat','sample','cursor','delivery')`).Scan(&n)
-	return n, err
+	return b.readSequence(`SELECT coalesce(max(seq),0) FROM main.book_events WHERE event_kind NOT IN ('dispatch','heartbeat','sample','cursor','delivery')`)
 }
 func (b *Book) Count() (int, error) {
+	return b.readSequence(`SELECT coalesce(max(seq),0) FROM main.book_events`)
+}
+
+// Wake hints are not verified state, but must never come from another inode.
+func (b *Book) readSequence(stmt string) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	conn, err := b.projectionConn(false)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
 	var n int
-	e := b.db.QueryRow("SELECT coalesce(max(seq),0) FROM book_events").Scan(&n)
-	return n, e
+	if err := conn.QueryRowContext(context.Background(), stmt).Scan(&n); err != nil {
+		return 0, err
+	}
+	if err := b.checkProjectionPath(); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 func (b *Book) View(at int64) (State, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.viewProjection(at)
+	if at != 0 {
+		return b.viewProjection(at)
+	}
+	s, err := b.viewCurrent()
+	if err != nil {
+		b.dropProjectionCache()
+	}
+	return s, err
 }
 
 // Change invokes fn once, under the SQLite writer lock. Callbacks must not do
@@ -2039,10 +2162,7 @@ func (b *Book) Change(at int64, kind string, fn func(*Tx) error) error {
 		return err
 	}
 	defer tx.Rollback()
-	if err := checkBookSchema(tx, projectionFormat); err != nil {
-		return err
-	}
-	snapshot, err := b.readProjection(tx)
+	snapshot, err := b.checkedProjection(tx, false)
 	if err != nil {
 		return err
 	}
