@@ -1800,6 +1800,9 @@ func (b *Book) openProjectionWithUsageCheck(create bool) error {
 			return errBookState
 		}
 	}
+	if !validTrackContinuationGraph(b.live.TrackRuns) {
+		return errBookState
+	}
 	return nil
 }
 

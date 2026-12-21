@@ -172,17 +172,11 @@ func (r TrackRun) Terminal() bool {
 	}
 }
 
-func (r TrackRun) hasUsageDetails() bool {
-	return r.CacheKnown || r.CachedTokens != 0 || r.ChargeKnown || r.ChargeMicro != 0 ||
-		r.UsageSource != "" || r.RateVersion != "" || r.TariffDigest != ""
-}
-
 // ValidUsage checks the shape of a measurement, not its origin or spend
 // authority. Missing cache/charge provenance stays unknown, not zero.
+// TrackRun is a new fact with no pre-flag legacy records, so every record is
+// validated through the full accounting contract.
 func (r TrackRun) ValidUsage() bool {
-	if !r.hasUsageDetails() {
-		return r.TokensIn >= 0 && r.TokensOut >= 0 && r.CostMicro >= 0
-	}
 	source := usage.Source(r.UsageSource)
 	if source == "" {
 		source = usage.SourceUnknown
@@ -228,30 +222,63 @@ func validTrackPhaseDigests(r TrackRun, terminal bool) bool {
 	return len(r.PhaseDigests) == 1
 }
 
-func validTrackIdentity(s State, r TrackRun) bool {
+func validTrackIdentityBase(s State, r TrackRun) bool {
 	if !trackIDPattern.MatchString(r.ID) {
 		return false
 	}
 	if r.Project == "" || s.Projects[r.Project].ID == "" {
 		return false
 	}
-	if !ValidTrackKind(r.Kind) || !ValidTrackModel(r.Provider, r.Family, r.Model) {
+	return ValidTrackKind(r.Kind) && ValidTrackModel(r.Provider, r.Family, r.Model)
+}
+
+func validTrackParentLink(runs map[string]TrackRun, r TrackRun) bool {
+	if r.ParentID == "" {
+		return true
+	}
+	if !trackIDPattern.MatchString(r.ParentID) || r.ParentID == r.ID {
 		return false
 	}
-	if r.ParentID != "" {
-		if !trackIDPattern.MatchString(r.ParentID) || r.ParentID == r.ID {
+	parent, ok := runs[r.ParentID]
+	return ok && parent.ID == r.ParentID && parent.Project == r.Project
+}
+
+func validTrackIdentity(s State, r TrackRun) bool {
+	return validTrackIdentityBase(s, r) && validTrackParentLink(s.TrackRuns, r)
+}
+
+// validTrackContinuationGraph validates every parent link and rejects cycles
+// across the full TrackRuns map, including cold projections.
+func validTrackContinuationGraph(runs map[string]TrackRun) bool {
+	for id, r := range runs {
+		if !trackIDPattern.MatchString(id) || r.ID != id {
 			return false
 		}
-		parent, ok := s.TrackRuns[r.ParentID]
-		if !ok || parent.ID != r.ParentID || parent.Project != r.Project {
+		if !validTrackParentLink(runs, r) {
 			return false
+		}
+	}
+	state := make(map[string]uint8, len(runs))
+	for id := range runs {
+		var path []string
+		cur := id
+		for cur != "" && state[cur] == 0 {
+			state[cur] = 1
+			path = append(path, cur)
+			cur = runs[cur].ParentID
+		}
+		if cur != "" && state[cur] == 1 {
+			return false
+		}
+		for _, node := range path {
+			state[node] = 2
 		}
 	}
 	return true
 }
 
-func validTrackStartShape(s State, r TrackRun) bool {
-	if !validTrackIdentity(s, r) || r.Status != TrackStatusRunning {
+func validTrackStartShapeCore(s State, r TrackRun) bool {
+	if !validTrackIdentityBase(s, r) || r.Status != TrackStatusRunning {
 		return false
 	}
 	if !validTrackPhaseDigests(r, false) {
@@ -267,10 +294,26 @@ func validTrackStartShape(s State, r TrackRun) bool {
 	return r.usageUnset()
 }
 
+func validTrackStartShape(s State, r TrackRun) bool {
+	return validTrackStartShapeCore(s, r) && validTrackParentLink(s.TrackRuns, r)
+}
+
+func (r TrackRun) isModelTurn() bool {
+	return r.Provider != TrackNonModelProvider || r.Family != TrackNonModelFamily || r.Model != TrackNonModelModel
+}
+
 func validTrackOutcome(r TrackRun) bool {
 	switch r.Status {
 	case TrackStatusOK:
-		return r.SummaryCode == TrackSummaryCompleted && (r.Exit == nil || *r.Exit == 0)
+		if r.SummaryCode != TrackSummaryCompleted {
+			return false
+		}
+		if r.Exit != nil {
+			return *r.Exit == 0
+		}
+		// A process invocation must prove success with an observed zero exit;
+		// only a settled model turn may omit a process exit.
+		return r.isModelTurn()
 	case TrackStatusFailed:
 		if r.Exit == nil || *r.Exit == 0 {
 			return false
@@ -392,23 +435,38 @@ func validTrackPatch(s State, projects map[string]Project, patch map[string]Trac
 			put(&s.Projects, id, p)
 		}
 	}
-	for _, id := range slices.Sorted(maps.Keys(patch)) {
+	next := maps.Clone(s.TrackRuns)
+	if next == nil {
+		next = map[string]TrackRun{}
+	}
+	ids := slices.Sorted(maps.Keys(patch))
+	// Pass 1: validate non-parent fields and stage starts so a child may
+	// reference a parent created in the same patch regardless of map order.
+	for _, id := range ids {
 		r := patch[id]
 		if r.ID != id {
 			return false
 		}
 		old, exists := s.TrackRuns[id]
 		if !exists {
-			if !validTrackStartShape(s, r) {
+			if !validTrackStartShapeCore(s, r) {
 				return false
 			}
+			next[id] = r
 			continue
 		}
 		if old.Terminal() || !validTrackFinishFrom(s, old, r) {
 			return false
 		}
 	}
-	return true
+	// Pass 2: validate intra-patch parent links and reject self-links/cycles
+	// across the merged continuation graph.
+	for _, id := range ids {
+		if !validTrackParentLink(next, patch[id]) {
+			return false
+		}
+	}
+	return validTrackContinuationGraph(next)
 }
 
 func trackPhaseDigest(r TrackRun, phase, supplied string) (string, error) {
@@ -437,6 +495,9 @@ func (x *Tx) StartTrack(r TrackRun, digest string) (TrackRun, bool, error) {
 	d, err := trackPhaseDigest(r, TrackPhaseStart, digest)
 	if err != nil {
 		return TrackRun{}, false, err
+	}
+	if _, hasFinish := r.PhaseDigests[TrackPhaseFinish]; hasFinish {
+		return TrackRun{}, false, ErrTrackInvalid
 	}
 	if len(r.PhaseDigests) > 0 && len(r.PhaseDigests) != 1 {
 		return TrackRun{}, false, ErrTrackInvalid

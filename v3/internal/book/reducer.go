@@ -24,6 +24,12 @@ func marshalPatch(patch State) ([]byte, error) {
 // ambiguous (transitions and notifications would otherwise use different IDs).
 type factMaps map[string]map[string]*struct{ ID string }
 
+// rawTrackPatch keeps per-member presence so terminal TrackRun payloads can
+// distinguish an omitted "Exit" member from an explicit "Exit": null.
+type rawTrackPatch struct {
+	TrackRuns map[string]map[string]jsontext.Value
+}
+
 var patchNames = jsonv2.JoinOptions(jsonv2.MatchCaseInsensitiveNames(true), json.MatchCaseSensitiveDelimiter(true))
 
 // A patch is an object of fact maps, not a serialized projection. In particular
@@ -54,6 +60,31 @@ func decodePatch(p []byte) (factMaps, State, error) {
 	var patch State
 	if err := jsonv2.Unmarshal(p, &patch, patchNames, jsonv2.RejectUnknownMembers(true)); err != nil {
 		return nil, State{}, ErrDenied
+	}
+	if len(patch.TrackRuns) > 0 {
+		var rawTracks rawTrackPatch
+		if err := jsonv2.Unmarshal(p, &rawTracks, patchNames); err != nil {
+			return nil, State{}, ErrDenied
+		}
+		for id, r := range patch.TrackRuns {
+			if !r.Terminal() {
+				continue
+			}
+			members, ok := rawTracks.TrackRuns[id]
+			if !ok {
+				return nil, State{}, ErrDenied
+			}
+			present := false
+			for name := range members {
+				if strings.EqualFold(name, "Exit") {
+					present = true
+					break
+				}
+			}
+			if !present {
+				return nil, State{}, ErrDenied
+			}
+		}
 	}
 	return raw, patch, nil
 }

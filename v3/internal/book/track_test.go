@@ -199,31 +199,32 @@ func TestTrackRunStartValidation(t *testing.T) {
 		mutate func(*TrackRun)
 		digest string
 	}{
-		"short id":             {func(r *TrackRun) { r.ID = "abc" }, trackDigestStart},
-		"uppercase id":         {func(r *TrackRun) { r.ID = strings.ToUpper(trackTestID2) }, trackDigestStart},
-		"unregistered project": {func(r *TrackRun) { r.Project = "ghost" }, trackDigestStart},
-		"empty project":        {func(r *TrackRun) { r.Project = "" }, trackDigestStart},
-		"bad kind":             {func(r *TrackRun) { r.Kind = "deploy" }, trackDigestStart},
-		"bad model":            {func(r *TrackRun) { r.Model = "retired-model" }, trackDigestStart},
-		"mismatched seat":      {func(r *TrackRun) { r.Family = "google"; r.Model = "gemini-4-neon" }, trackDigestStart},
-		"dirty provider":       {func(r *TrackRun) { r.Provider = "codex x" }, trackDigestStart},
-		"missing parent":       {func(r *TrackRun) { r.ParentID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, trackDigestStart},
-		"self parent":          {func(r *TrackRun) { r.ParentID = r.ID }, trackDigestStart},
-		"zero start":           {func(r *TrackRun) { r.Start = 0 }, trackDigestStart},
-		"negative start":       {func(r *TrackRun) { r.Start = -1 }, trackDigestStart},
-		"far future start":     {func(r *TrackRun) { r.Start = maxTrackTimestampMS + 1 }, trackDigestStart},
-		"end on start":         {func(r *TrackRun) { r.End = r.Start + 1 }, trackDigestStart},
-		"duration on start":    {func(r *TrackRun) { r.DurationMS = 1 }, trackDigestStart},
-		"exit on start":        {func(r *TrackRun) { r.Exit = intPtr(0) }, trackDigestStart},
-		"summary on start":     {func(r *TrackRun) { r.SummaryCode = TrackSummaryCompleted }, trackDigestStart},
-		"artifact on start":    {func(r *TrackRun) { r.ArtifactSHA256 = trackDigestAlt }, trackDigestStart},
-		"usage on start":       {func(r *TrackRun) { r.TokensKnown = true; r.TokensIn = 1 }, trackDigestStart},
-		"terminal status":      {func(r *TrackRun) { r.Status = TrackStatusOK }, trackDigestStart},
-		"bad digest":           {func(r *TrackRun) {}, "ABC"},
-		"uppercase digest":     {func(r *TrackRun) {}, strings.ToUpper(trackDigestStart)},
-		"extra phase digest":   {func(r *TrackRun) { r.PhaseDigests[TrackPhaseFinish] = trackDigestFinish }, trackDigestStart},
-		"unknown phase digest": {func(r *TrackRun) { r.PhaseDigests["other"] = trackDigestStart }, trackDigestStart},
-		"mismatched digest":    {func(r *TrackRun) { r.PhaseDigests[TrackPhaseStart] = trackDigestFinish }, trackDigestStart},
+		"short id":              {func(r *TrackRun) { r.ID = "abc" }, trackDigestStart},
+		"uppercase id":          {func(r *TrackRun) { r.ID = strings.ToUpper(trackTestID2) }, trackDigestStart},
+		"unregistered project":  {func(r *TrackRun) { r.Project = "ghost" }, trackDigestStart},
+		"empty project":         {func(r *TrackRun) { r.Project = "" }, trackDigestStart},
+		"bad kind":              {func(r *TrackRun) { r.Kind = "deploy" }, trackDigestStart},
+		"bad model":             {func(r *TrackRun) { r.Model = "retired-model" }, trackDigestStart},
+		"mismatched seat":       {func(r *TrackRun) { r.Family = "google"; r.Model = "gemini-4-neon" }, trackDigestStart},
+		"dirty provider":        {func(r *TrackRun) { r.Provider = "codex x" }, trackDigestStart},
+		"missing parent":        {func(r *TrackRun) { r.ParentID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, trackDigestStart},
+		"self parent":           {func(r *TrackRun) { r.ParentID = r.ID }, trackDigestStart},
+		"zero start":            {func(r *TrackRun) { r.Start = 0 }, trackDigestStart},
+		"negative start":        {func(r *TrackRun) { r.Start = -1 }, trackDigestStart},
+		"far future start":      {func(r *TrackRun) { r.Start = maxTrackTimestampMS + 1 }, trackDigestStart},
+		"end on start":          {func(r *TrackRun) { r.End = r.Start + 1 }, trackDigestStart},
+		"duration on start":     {func(r *TrackRun) { r.DurationMS = 1 }, trackDigestStart},
+		"exit on start":         {func(r *TrackRun) { r.Exit = intPtr(0) }, trackDigestStart},
+		"summary on start":      {func(r *TrackRun) { r.SummaryCode = TrackSummaryCompleted }, trackDigestStart},
+		"artifact on start":     {func(r *TrackRun) { r.ArtifactSHA256 = trackDigestAlt }, trackDigestStart},
+		"usage on start":        {func(r *TrackRun) { r.TokensKnown = true; r.TokensIn = 1 }, trackDigestStart},
+		"terminal status":       {func(r *TrackRun) { r.Status = TrackStatusOK }, trackDigestStart},
+		"bad digest":            {func(r *TrackRun) {}, "ABC"},
+		"uppercase digest":      {func(r *TrackRun) {}, strings.ToUpper(trackDigestStart)},
+		"extra phase digest":    {func(r *TrackRun) { r.PhaseDigests[TrackPhaseFinish] = trackDigestFinish }, trackDigestStart},
+		"finish phase on start": {func(r *TrackRun) { r.PhaseDigests = map[string]string{TrackPhaseFinish: trackDigestFinish} }, trackDigestStart},
+		"unknown phase digest":  {func(r *TrackRun) { r.PhaseDigests["other"] = trackDigestStart }, trackDigestStart},
+		"mismatched digest":     {func(r *TrackRun) { r.PhaseDigests[TrackPhaseStart] = trackDigestFinish }, trackDigestStart},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -335,7 +336,7 @@ func TestTrackRunFinishBeforeStartAndConflicts(t *testing.T) {
 		t.Fatalf("start digest mismatch = %v, want ErrTrackConflict", err)
 	}
 
-	// Finish before start in one transaction? A later start still works.
+	// Finish after the running start succeeds.
 	if err := b.Change(40, "track_finish", func(x *Tx) error {
 		_, _, err := x.FinishTrack(trackFinishFixture(trackTestID1), trackDigestFinish)
 		return err
@@ -627,6 +628,28 @@ func TestTrackRunCloneHistoryAndReplayValidation(t *testing.T) {
 		t.Fatalf("view aliased stored state: %+v", fresh.TrackRuns)
 	}
 
+	// Mutating a cached current View(0) snapshot must not alias the cache.
+	current, err := b.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctr := current.TrackRuns[trackTestID1]
+	if ctr.Exit == nil || *ctr.Exit != 7 {
+		t.Fatalf("current view lost exit: %+v", ctr)
+	}
+	*ctr.Exit = 77
+	ctr.PhaseDigests[TrackPhaseFinish] = trackDigestAlt
+	current.TrackRuns[trackTestID1] = ctr
+	current.TrackRuns["ghost"] = ctr
+	freshCurrent, err := b.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	curGot := freshCurrent.TrackRuns[trackTestID1]
+	if curGot.Exit == nil || *curGot.Exit != 7 || curGot.PhaseDigests[TrackPhaseFinish] != trackDigestFinish || len(freshCurrent.TrackRuns) != 1 {
+		t.Fatalf("cached current view aliased stored state: %+v", freshCurrent.TrackRuns)
+	}
+
 	// Direct replay validation: valid start and finish events succeed; rewrites
 	// and malformed transitions fail with ErrDenied.
 	s := State{Projects: map[string]Project{trackTestProj: {ID: trackTestProj, Name: trackTestProj}}}
@@ -721,5 +744,327 @@ func TestTrackRunRejectsInvalidColdProjection(t *testing.T) {
 	rejectProjectionOpen(t, path)
 	if _, _, err := ReadCurrent(t.Context(), path); err == nil {
 		t.Fatal("ReadCurrent accepted invalid TrackRun projection")
+	}
+}
+
+func TestTrackRunProcessCompletionRequiresObservedExit(t *testing.T) {
+	processStart := func(id string) TrackRun {
+		return TrackRun{
+			ID: id, Project: trackTestProj, Kind: TrackKindExperiment,
+			Provider: TrackNonModelProvider, Family: TrackNonModelFamily, Model: TrackNonModelModel,
+			Start: 100,
+		}
+	}
+	t.Run("reject process success without observed exit", func(t *testing.T) {
+		b, _ := openTestBook(t)
+		seedTrackProjects(t, b, trackTestProj)
+		startTrack(t, b, 10, processStart(trackTestID1))
+		fin := trackFinishFixture(trackTestID1)
+		fin.Exit = nil
+		err := b.Change(30, "track_finish", func(x *Tx) error {
+			_, _, err := x.FinishTrack(fin, trackDigestFinish)
+			return err
+		})
+		if !errors.Is(err, ErrTrackInvalid) {
+			t.Fatalf("process success with nil exit = %v, want ErrTrackInvalid", err)
+		}
+		if n, err := b.Count(); err != nil || n != 2 {
+			t.Fatalf("rejected process finish wrote event: %d, %v", n, err)
+		}
+		state, err := b.View(0)
+		if err != nil || state.TrackRuns[trackTestID1].Status != TrackStatusRunning {
+			t.Fatalf("process record changed: %+v, %v", state.TrackRuns[trackTestID1], err)
+		}
+	})
+	t.Run("accept process success with observed zero exit", func(t *testing.T) {
+		b, _ := openTestBook(t)
+		seedTrackProjects(t, b, trackTestProj)
+		startTrack(t, b, 10, processStart(trackTestID1))
+		fin := trackFinishFixture(trackTestID1)
+		fin.Exit = intPtr(0)
+		if err := b.Change(30, "track_finish", func(x *Tx) error {
+			_, _, err := x.FinishTrack(fin, trackDigestFinish)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		state, err := b.View(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := state.TrackRuns[trackTestID1]
+		if got.Exit == nil || *got.Exit != 0 || got.Status != TrackStatusOK {
+			t.Fatalf("process finish lost exit: %+v", got)
+		}
+	})
+	t.Run("accept settled model turn without process exit", func(t *testing.T) {
+		b, _ := openTestBook(t)
+		seedTrackProjects(t, b, trackTestProj)
+		startTrack(t, b, 10, trackStartFixture(trackTestID1, ""))
+		fin := trackFinishFixture(trackTestID1)
+		fin.Exit = nil
+		if err := b.Change(30, "track_finish", func(x *Tx) error {
+			_, _, err := x.FinishTrack(fin, trackDigestFinish)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		state, err := b.View(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := state.TrackRuns[trackTestID1]
+		if got.Exit != nil || got.Status != TrackStatusOK || got.SummaryCode != TrackSummaryCompleted {
+			t.Fatalf("model turn finish: %+v", got)
+		}
+	})
+}
+
+func TestTrackRunValidUsageRejectsUnprovenMeasurements(t *testing.T) {
+	cases := map[string]func(*TrackRun){
+		"unflagged tokens": func(r *TrackRun) {
+			r.TokensKnown = false
+			r.TokensIn = 100
+			r.TokensOut = 25
+		},
+		"unknown cost with micro": func(r *TrackRun) {
+			r.CostKnown = false
+			r.CostMicro = 500
+		},
+		"known cost without source": func(r *TrackRun) {
+			r.CostKnown = true
+			r.CostMicro = 500
+			r.UsageSource = ""
+		},
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			b, _ := startedTrackBook(t)
+			fin := trackFinishFixture(trackTestID1)
+			mutate(&fin)
+			err := b.Change(30, "track_finish", func(x *Tx) error {
+				_, _, err := x.FinishTrack(fin, trackDigestFinish)
+				return err
+			})
+			if !errors.Is(err, ErrTrackInvalid) {
+				t.Fatalf("write error = %v, want ErrTrackInvalid", err)
+			}
+			if n, err := b.Count(); err != nil || n != 2 {
+				t.Fatalf("invalid usage wrote event: %d, %v", n, err)
+			}
+			// Replay rejects the same payload.
+			s := State{Projects: map[string]Project{trackTestProj: {ID: trackTestProj, Name: trackTestProj}}}
+			start := trackStartFixture(trackTestID1, "")
+			start.Status = TrackStatusRunning
+			start.PhaseDigests = map[string]string{TrackPhaseStart: trackDigestStart}
+			p, err := marshalPatch(State{TrackRuns: map[string]TrackRun{trackTestID1: start}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := reduceEvent(&s, 1, Mark{At: 1}, "book.TrackRun", p, reduceReplay); err != nil {
+				t.Fatal(err)
+			}
+			bad := TrackRun{
+				ID: trackTestID1, Project: trackTestProj, Kind: TrackKindResearch,
+				Provider: "codex", Family: "openai", Model: "gpt-6.3-astra",
+				Start: 100, End: 250, DurationMS: 150, Status: TrackStatusOK,
+				SummaryCode:  TrackSummaryCompleted,
+				PhaseDigests: map[string]string{TrackPhaseStart: trackDigestStart, TrackPhaseFinish: trackDigestFinish},
+			}
+			mutate(&bad)
+			p, err = marshalPatch(State{TrackRuns: map[string]TrackRun{trackTestID1: bad}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := reduceEvent(&s, 2, Mark{At: 2}, "book.TrackRun", p, reduceReplay); !errors.Is(err, ErrDenied) {
+				t.Fatalf("replay error = %v, want ErrDenied", err)
+			}
+		})
+	}
+	t.Run("accept unknown cost and measured tokens without provenance", func(t *testing.T) {
+		b, _ := startedTrackBook(t)
+		fin := trackFinishFixture(trackTestID1)
+		fin.TokensKnown = true
+		fin.TokensIn = 10
+		fin.TokensOut = 5
+		fin.CostKnown = false
+		fin.CostMicro = 0
+		fin.UsageSource = ""
+		if err := b.Change(30, "track_finish", func(x *Tx) error {
+			_, _, err := x.FinishTrack(fin, trackDigestFinish)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestTrackRunContinuationIntraPatchAndCycle(t *testing.T) {
+	t.Run("same-tx parent and child start regardless of map order", func(t *testing.T) {
+		b, _ := openTestBook(t)
+		seedTrackProjects(t, b, trackTestProj)
+		const (
+			parentID = "ffffffffffffffffffffffffffffffff"
+			childID  = "00000000000000000000000000000001"
+		)
+		parent := trackStartFixture(parentID, "")
+		child := trackStartFixture(childID, parentID)
+		if err := b.Change(10, "track_start", func(x *Tx) error {
+			if _, _, err := x.StartTrack(parent, trackDigestStart); err != nil {
+				return err
+			}
+			_, _, err := x.StartTrack(child, trackDigestStart)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		state, err := b.View(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if state.TrackRuns[childID].ParentID != parentID || state.TrackRuns[parentID].ParentID != "" {
+			t.Fatalf("continuation links lost: %+v", state.TrackRuns)
+		}
+	})
+	t.Run("reject cyclic intra-patch starts", func(t *testing.T) {
+		a := trackStartFixture(trackTestID1, trackTestID2)
+		b := trackStartFixture(trackTestID2, trackTestID1)
+		a.Status, b.Status = TrackStatusRunning, TrackStatusRunning
+		a.PhaseDigests = map[string]string{TrackPhaseStart: trackDigestStart}
+		b.PhaseDigests = map[string]string{TrackPhaseStart: trackDigestStart}
+		s := State{Projects: map[string]Project{trackTestProj: {ID: trackTestProj, Name: trackTestProj}}}
+		p, err := marshalPatch(State{TrackRuns: map[string]TrackRun{trackTestID1: a, trackTestID2: b}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := reduceEvent(&s, 1, Mark{At: 1}, "book.TrackRun", p, reduceReplay); !errors.Is(err, ErrDenied) {
+			t.Fatalf("cyclic patch replay = %v, want ErrDenied", err)
+		}
+		if len(s.TrackRuns) != 0 {
+			t.Fatalf("rejected cyclic patch published state: %+v", s.TrackRuns)
+		}
+	})
+}
+
+func TestTrackRunColdProjectionRejectsContinuationCycle(t *testing.T) {
+	b, path := openTestBook(t)
+	seedTrackProjects(t, b, trackTestProj)
+	startTrack(t, b, 10, trackStartFixture(trackTestID1, ""))
+	startTrack(t, b, 20, trackStartFixture(trackTestID2, ""))
+	s := assertProjection(t, b, 3)
+	a := s.TrackRuns[trackTestID1]
+	c := s.TrackRuns[trackTestID2]
+	a.ParentID = trackTestID2
+	c.ParentID = trackTestID1
+	s.TrackRuns[trackTestID1] = a
+	s.TrackRuns[trackTestID2] = c
+	p, err := marshalProjection(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := projectionDigest(projectionFormat, s.Seq, b.verified.hash, s.Last, p)
+	if _, err := b.db.Exec(`UPDATE book_state SET state_json=?,state_sha256=?`, p, sum); err != nil {
+		t.Fatal(err)
+	}
+	rejectProjectionOpen(t, path)
+	if _, _, err := ReadCurrent(t.Context(), path); err == nil {
+		t.Fatal("ReadCurrent accepted cyclic TrackRun continuation")
+	}
+}
+
+func TestTrackRunReplayRequiresExitMember(t *testing.T) {
+	const (
+		missing = ``
+		null    = `,"Exit":null`
+		zero    = `,"Exit":0`
+		nonzero = `,"Exit":2`
+	)
+	finishPayload := func(exitMember, status, summary string) []byte {
+		return []byte(`{"TrackRuns":{"` + trackTestID1 + `":{"ID":"` + trackTestID1 +
+			`","Project":"` + trackTestProj + `","Kind":"research","Provider":"codex","Family":"openai",` +
+			`"Model":"gpt-6.3-astra","Start":100,"End":250,"DurationMS":150,"Status":"` + status +
+			`","SummaryCode":"` + summary + `"` + exitMember +
+			`,"PhaseDigests":{"start":"` + trackDigestStart + `","finish":"` + trackDigestFinish + `"}}}}`)
+	}
+	startState := func(t *testing.T) State {
+		t.Helper()
+		s := State{Projects: map[string]Project{trackTestProj: {ID: trackTestProj, Name: trackTestProj}}}
+		start := trackStartFixture(trackTestID1, "")
+		start.Status = TrackStatusRunning
+		start.PhaseDigests = map[string]string{TrackPhaseStart: trackDigestStart}
+		p, err := marshalPatch(State{TrackRuns: map[string]TrackRun{trackTestID1: start}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := reduceEvent(&s, 1, Mark{At: 1}, "book.TrackRun", p, reduceReplay); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	t.Run("missing Exit rejected", func(t *testing.T) {
+		s := startState(t)
+		err := reduceEvent(&s, 2, Mark{At: 2}, "book.TrackRun", finishPayload(missing, TrackStatusOK, TrackSummaryCompleted), reduceReplay)
+		if !errors.Is(err, ErrDenied) {
+			t.Fatalf("missing Exit = %v, want ErrDenied", err)
+		}
+	})
+	t.Run("explicit null Exit accepted for settled model turn", func(t *testing.T) {
+		s := startState(t)
+		if err := reduceEvent(&s, 2, Mark{At: 2}, "book.TrackRun", finishPayload(null, TrackStatusOK, TrackSummaryCompleted), reduceReplay); err != nil {
+			t.Fatal(err)
+		}
+		got := s.TrackRuns[trackTestID1]
+		if got.Exit != nil || got.Status != TrackStatusOK {
+			t.Fatalf("explicit null exit: %+v", got)
+		}
+	})
+	t.Run("observed zero Exit accepted", func(t *testing.T) {
+		s := startState(t)
+		if err := reduceEvent(&s, 2, Mark{At: 2}, "book.TrackRun", finishPayload(zero, TrackStatusOK, TrackSummaryCompleted), reduceReplay); err != nil {
+			t.Fatal(err)
+		}
+		got := s.TrackRuns[trackTestID1]
+		if got.Exit == nil || *got.Exit != 0 {
+			t.Fatalf("observed zero exit: %+v", got)
+		}
+	})
+	t.Run("nonzero Exit preserved", func(t *testing.T) {
+		s := startState(t)
+		if err := reduceEvent(&s, 2, Mark{At: 2}, "book.TrackRun", finishPayload(nonzero, TrackStatusFailed, TrackSummaryNonzero), reduceReplay); err != nil {
+			t.Fatal(err)
+		}
+		got := s.TrackRuns[trackTestID1]
+		if got.Exit == nil || *got.Exit != 2 || got.Status != TrackStatusFailed {
+			t.Fatalf("nonzero exit: %+v", got)
+		}
+	})
+	// Full Book replay also rejects an omitted Exit member.
+	b, _ := openTestBook(t)
+	seedTrackProjects(t, b, trackTestProj)
+	startTrack(t, b, 10, trackStartFixture(trackTestID1, ""))
+	if err := appendRawEvent(t, b, "book.TrackRun", trackTestID1, "finish", finishPayload(missing, TrackStatusOK, TrackSummaryCompleted)); err == nil {
+		t.Fatal("Book replay accepted terminal TrackRun without Exit member")
+	}
+}
+
+func TestTrackRunSameTxStartFinishRejected(t *testing.T) {
+	b, _ := openTestBook(t)
+	seedTrackProjects(t, b, trackTestProj)
+	err := b.Change(10, "track_same_tx", func(x *Tx) error {
+		if _, _, err := x.StartTrack(trackStartFixture(trackTestID1, ""), trackDigestStart); err != nil {
+			return err
+		}
+		_, _, err := x.FinishTrack(trackFinishFixture(trackTestID1), trackDigestFinish)
+		return err
+	})
+	if !errors.Is(err, ErrDenied) {
+		t.Fatalf("same-tx start+finish = %v, want ErrDenied", err)
+	}
+	if n, err := b.Count(); err != nil || n != 1 {
+		t.Fatalf("rejected same-tx start+finish wrote event: %d, %v", n, err)
+	}
+	state, err := b.View(0)
+	if err != nil || len(state.TrackRuns) != 0 {
+		t.Fatalf("rejected same-tx start+finish published state: %+v, %v", state.TrackRuns, err)
 	}
 }
