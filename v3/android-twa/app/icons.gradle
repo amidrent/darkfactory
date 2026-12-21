@@ -25,13 +25,14 @@ abstract class GenerateLauncherIcons extends DefaultTask {
         // The Web renderer composites white onto a solid cobalt tile. Recover
         // coverage, including antialiased edges, rather than baking in a halo.
         int tile = icon.getRGB(0, 0)
-        int red = (tile >> 16) & 255
-        if (red == 255) throw new GradleException('Expected a contrasting Web icon background.')
+        int tileRed = (tile >> 16) & 255
+        if (tileRed == 255) throw new GradleException('Expected a contrasting Web icon background.')
         def mark = new BufferedImage(512, 512, BufferedImage.TYPE_INT_ARGB)
         for (int y = 0; y < 512; y++) {
             for (int x = 0; x < 512; x++) {
                 int channel = (icon.getRGB(x, y) >> 16) & 255
-                int alpha = (int) Math.round((channel - red) * 255.0d / (255 - red))
+                if (channel < tileRed) throw new GradleException('Web icon red channel is below the tile background.')
+                int alpha = (int) Math.round((channel - tileRed) * 255.0d / (255 - tileRed))
                 mark.setRGB(x, y, (alpha << 24) | 0xffffff)
             }
         }

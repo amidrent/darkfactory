@@ -1,4 +1,5 @@
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.security.DigestInputStream
 import java.security.MessageDigest
 
@@ -28,13 +29,17 @@ def runtimeDigest(File home) {
     def digest = MessageDigest.getInstance('SHA-256')
     for (dir in ['bin', 'lib']) {
         Files.walk(root.resolve(dir)).withCloseable { paths ->
-            paths.filter { Files.isRegularFile(it) }.sorted().forEach { path ->
-                def fileHash = MessageDigest.getInstance('SHA-256')
-                new DigestInputStream(Files.newInputStream(path), fileHash).withCloseable {
-                    it.transferTo(OutputStream.nullOutputStream())
+            paths.filter { Files.isRegularFile(it, LinkOption.NOFOLLOW_LINKS) }
+                .map { root.relativize(it).toString() }
+                .sorted { a, b -> Arrays.compareUnsigned(a.getBytes('UTF-8'), b.getBytes('UTF-8')) }
+                .forEach { name ->
+                    def fileHash = MessageDigest.getInstance('SHA-256')
+                    def input = Files.newInputStream(root.resolve(name), LinkOption.NOFOLLOW_LINKS)
+                    new DigestInputStream(input, fileHash).withCloseable {
+                        it.transferTo(OutputStream.nullOutputStream())
+                    }
+                    digest.update("${fileHash.digest().encodeHex()}  ${name}\n".getBytes('UTF-8'))
                 }
-                digest.update("${fileHash.digest().encodeHex()}  ${root.relativize(path)}\n".getBytes('UTF-8'))
-            }
         }
     }
     digest.digest().encodeHex().toString()

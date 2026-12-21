@@ -35,19 +35,19 @@ class TwaInputs {
     static final Set IDENTITY = ['appId', 'twaHost', 'versionName', 'versionCode'] as Set
     static final Set CONFIG = IDENTITY + ['keystorePath', 'keystoreAlias', 'keystorePasswordFile', 'keyPasswordFile']
     static final Set MANIFEST = IDENTITY + ['previousVersionCode']
+    static final String SELECTOR_ERROR = 'Select one private TWA config or pass only the complete unsigned L1 tuple.'
 
     static String selector(Map cli, Map env, Map effective) {
         // Reject implicit Gradle properties and Android Studio signing/version overrides.
         if (effective == cli) {
             if (env.isEmpty() && cli == L1) return null
-            if (env.isEmpty() && cli.keySet() == ['twaConfig'] as Set && !cli.twaConfig.isBlank()) {
-                return cli.twaConfig
-            }
-            if (cli.isEmpty() && env.keySet() == ['DF_TWA_BUILD_CONFIG'] as Set && !env.DF_TWA_BUILD_CONFIG.isBlank()) {
-                return env.DF_TWA_BUILD_CONFIG
+            // Gradle 9.6 retains the prefix. Count the entire namespace, not just the known key.
+            if (cli.size() + env.size() == 1) {
+                String path = env.isEmpty() ? cli.twaConfig : env.DF_TWA_BUILD_CONFIG
+                if (path != null && !path.isBlank()) return path
             }
         }
-        throw new GradleException('Select one private TWA config or pass only the complete unsigned L1 tuple.')
+        throw new GradleException(SELECTOR_ERROR)
     }
 
     static Map parse(String text, Set required) {
@@ -197,7 +197,9 @@ dependencies {
 apply from: 'icons.gradle'
 
 tasks.configureEach {
-    if (name == 'signingReport' || (unsignedL1 && name.startsWithAny('install', 'publish', 'upload'))) {
+    // Disabling bundleRelease alone would still run packageReleaseBundle and signReleaseBundle.
+    if (name == 'signingReport' || (unsignedL1 &&
+            (name.startsWithAny('install', 'publish', 'upload', 'bundle') || name.contains('Bundle')))) {
         enabled = false
     }
 }
@@ -218,6 +220,8 @@ if (unsignedL1) {
             assert TwaInputs.selector(l1, [:], l1) == null
             assert TwaInputs.selector(cli, [:], cli) == cli.twaConfig
             assert TwaInputs.selector([:], env, [:]) == cli.twaConfig
+            reject { TwaInputs.selector([:], [DF_TWA_FOO: '1'], [:]) }
+            reject { TwaInputs.selector([:], [DF_TWA_BUILD_CONFIG: ' '], [:]) }
             l1.each { key, value ->
                 [l1 - [(key): value], l1 + [(key): value + 'x']].each { bad ->
                     reject { TwaInputs.selector(bad, [:], bad) }
@@ -229,6 +233,10 @@ if (unsignedL1) {
             reject { TwaInputs.selector(l1 + cli, [:], l1 + cli) }
             reject { TwaInputs.selector(l1, [:], l1 + ['android.injected.signing.key.alias': 'x']) }
             assert android.buildTypes.every { it.signingConfig == null }
+            assert tasks.named('assembleRelease').get().enabled
+            ['bundle', 'bundleRelease', 'packageReleaseBundle', 'signReleaseBundle'].each { name ->
+                assert !tasks.named(name).get().enabled
+            }
 
             def identity = [appId: 'org.example.app', twaHost: 'hub.example.test', versionName: '0.3.5', versionCode: '3005']
             def fixture = TwaInputs.CONFIG.collectEntries { [(it): 'fixture'] } + identity
@@ -253,6 +261,41 @@ if (unsignedL1) {
             }
             assert TwaInputs.password(' a b \r\n') == ' a b '
             ['', '\n', 'a\nb', 'a\n\n'].each { value -> reject { TwaInputs.password(value) } }
+
+            // Exercise the real Gradle environment provider and private configuration outside Git.
+            // :app:tasks configures signing but never opens a keystore or produces an artifact.
+            Path external = Files.createTempDirectory('twa-selector-')
+            try {
+                def writeFixture = { String name, String text ->
+                    def mode = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString('rw-------'))
+                    Files.writeString(Files.createFile(external.resolve(name), mode), text).toString()
+                }
+                def passFile = writeFixture('password', 'fixture')
+                writeFixture('twa-release.properties', encode(approved))
+                def config = writeFixture('test-config.properties', encode(fixture + [
+                    keystorePath: writeFixture('store', 'fixture'), keystorePasswordFile: passFile, keyPasswordFile: passFile]))
+                def probe = { boolean extra ->
+                    def child = providers.exec {
+                        workingDir rootDir
+                        // Never contend with the parent build's project cache lock.
+                        commandLine new File(gradle.gradleHomeDir, 'bin/gradle'), '--offline', '--warning-mode=fail',
+                            '--project-cache-dir', external.resolve('cache'), ':app:tasks'
+                        environment 'DF_TWA_BUILD_CONFIG', config
+                        if (extra) environment 'DF_TWA_FOO', '1'
+                        ignoreExitValue = true
+                    }
+                    if (extra) {
+                        assert child.result.get().exitValue != 0
+                        assert child.standardError.asText.get().contains(TwaInputs.SELECTOR_ERROR)
+                    } else {
+                        child.result.get().assertNormalExitValue()
+                    }
+                }
+                probe(false)
+                probe(true)
+            } finally {
+                external.toFile().deleteDir()
+            }
 
             // Disposable non-secret fixture in the Gradle task's own scratch directory.
             Path dir = Files.createTempDirectory(temporaryDir.toPath(), 'file-check')
