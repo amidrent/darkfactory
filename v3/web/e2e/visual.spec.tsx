@@ -66,7 +66,14 @@ async function login(page: Page) {
 }
 
 async function audit(page: Page, name?: string) {
-  await page.evaluate(() => document.fonts.ready);
+  await page.evaluate(async () => {
+    await document.fonts.ready;
+    // A fractional translate during sheet entry can turn 44px into 43.99998px in DOMRect.
+    const sheets = Array.from(document.querySelectorAll("dialog[open]"));
+    await Promise.allSettled(
+      sheets.flatMap((sheet) => sheet.getAnimations().map((animation) => animation.finished)),
+    );
+  });
   expect(
     await page
       .locator("style, [style]")
