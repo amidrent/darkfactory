@@ -1378,6 +1378,7 @@ for (const [label, usage] of [
   ['nonzero exit', { code: 1, stdout: 'Active assignments: 0' }],
   ['timeout', () => { throw Error('timed out'); }], ['partial count', ok('Active assignments: 0.5')],
   ['conflicting counts', { ...ok('Active assignments: 0'), stderr: 'Active assignments: 2' }],
+  ['a prefixed warning', { ...ok('Active assignments: 0'), stderr: 'WARNING: Active assignments: 1' }],
 ]) {
   test(`Colab fails closed on ${label} even in forced mode`, async t => {
     const env = await fixture(t);
@@ -1472,6 +1473,27 @@ test('yt-dlp follows PATH symlinks to the uv tool, even if it is missing from th
   assert.deepEqual(commandLines(deps.calls), ['yt-dlp --version', 'uv tool upgrade yt-dlp', 'yt-dlp --version']);
 });
 
+test('a failed uv list is advisory for standalone yt-dlp and pinned Colab, not for unpinned Colab', async t => {
+  const env = await fixture(t);
+  const deps = cliHarness(env, { responses: { 'uv tool list': { code: 1, stderr: 'unavailable' } } });
+  const pinsFile = join(env.root, 'pins.json');
+  await writeFile(pinsFile, JSON.stringify({ [colabName]: '0.8.0' }));
+  await seedQueue(env, ['yt-dlp', colabName]);
+  const report = await runAutoUpdate(options(env, 'worker', { drainOnly: true, pinsFile }), deps);
+  assert.equal(report.ok, true);
+  const rows = componentsByName(report);
+  assert.equal(rows['yt-dlp'].status, 'updated');
+  assert.equal(rows[colabName].status, 'pinned');
+  assert.equal(rows[colabName].pinnedVersion, '0.8.0');
+  assert.equal(rows[colabName].before, null);
+  assert.deepEqual(report.pending, []);
+  assert.deepEqual(commandLines(deps.calls), ['yt-dlp --version', 'uv tool list', 'yt-dlp -U', 'yt-dlp --version', 'uv tool list']);
+  await seedQueue(env, [colabName]);
+  const retry = await runAutoUpdate(options(env, 'worker', { drainOnly: true }), deps);
+  assert.equal(retry.components[0].status, 'failed');
+  assert.deepEqual(retry.pending, [colabName]);
+});
+
 test('one network failure does not stop subsequent base CLIs or a listed uv tool', async t => {
   const env = await fixture(t);
   const deps = cliHarness(env, { managedYt: true, responses: { 'uv self update': () => { throw Error('offline'); } } });
@@ -1555,6 +1577,23 @@ test('pins-file CLI and options override the environment; relative and conflicti
   for (const pinsFile of ['relative', env.stateFile, env.pendingFile]) {
     assert.throws(() => normalizeOptions({ ...base, pinsFile }, deps), /pins-file/);
   }
+});
+
+test('a dangling pins symlink is not a missing optional file and blocks updates before scanning', async t => {
+  const env = await fixture(t);
+  const pinsFile = join(env.root, 'pins.json');
+  await symlink('missing-target.json', pinsFile);
+  await seedQueue(env, ['uv']);
+  const queue = await fileSnapshot(env.pendingFile);
+  let scans = 0;
+  const deps = cliHarness(env, { processList: () => { scans++; return idleProcesses; } });
+  const report = await runAutoUpdate(options(env, 'worker', { pinsFile, force: true }), deps);
+  assert.equal(report.ok, false);
+  assert.equal(report.error, 'pins_file_invalid');
+  assert.equal(scans, 0);
+  assert.deepEqual(deps.calls, []);
+  assert.deepEqual(await fileSnapshot(env.pendingFile), queue);
+  assert.equal((await fileSnapshot(env.stateFile)).exists, false);
 });
 
 test('invalid pins fail the whole pass before scans or updates, preserving queue and state', async t => {
@@ -1756,6 +1795,34 @@ test('a failed Herdr restart is retried; an intervening full busy pass retains b
   assert.equal(componentsByName(drained)['herdr-core'].restart, 'restarted');
   assert.deepEqual(drained.pending, []);
   assert.equal(commandLines(deps.calls).filter(line => line === 'hc update').length, 1);
+});
+
+test('updater records over a retired radar baseline but rejects an unrecognized tool without replacing state', async t => {
+  const env = await fixture(t);
+  const deps = fakeHarness(env);
+  const dir = join(dirname(env.stateFile), 'radars');
+  await mkdir(dir, { recursive: true });
+  const state = join(dir, 'tool-snapshots.json');
+  const actions = join(dir, 'action-proposals.json');
+  const tools = Object.fromEntries(retiredToolNames.map(tool => [tool, {
+    tool, installed: '1.0.0', latest: '1.1.0', probes: {}, unavailable: [],
+  }]));
+  const legacy = { schema: 'df.tool-snapshot.v1', language: 'en', observedAt: '2026-12-01T00:00:00.000Z', tools };
+  await writeFile(state, JSON.stringify(legacy));
+  await writeFile(actions, JSON.stringify(retiredToolNames.map(tool => ({ id: tool, tool, source: 'DF-TOOL-RADAR-01' }))));
+  const run = () => runAutoUpdate(options(env, 'worker'), deps);
+  const report = await run();
+  assert.equal(report.radar.status, 'recorded');
+  assert.equal(report.ok, true);
+  const saved = JSON.parse(await readFile(state));
+  assert.deepEqual(Object.keys(saved.tools).sort(), ['agy', 'pi']);
+  assert.deepEqual(JSON.parse(await readFile(actions)).map(row => row.tool), ['pi']);
+  legacy.tools.unknown = { ...tools[retiredToolNames[0]], tool: 'unknown' };
+  await writeFile(state, JSON.stringify(legacy));
+  const failed = await run();
+  assert.equal(failed.radar.status, 'failed');
+  assert.equal(failed.ok, false);
+  assert.deepEqual(JSON.parse(await readFile(state)), legacy);
 });
 
 test('busy and forced hosts report core and Codex 0.x lag without installing or duplicating proposals', async t => {

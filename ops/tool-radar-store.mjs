@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, readFile, realpath, rename, rm } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { compareVersions, fleetTools, minorAlert, minorLag, parseSemver, withQueueLock } from './tool-inventory.mjs';
+import { compareVersions, fleetTools, minorAlert, minorLag, parseSemver, retiredToolNames, withQueueLock } from './tool-inventory.mjs';
 
 const source = 'DF-TOOL-RADAR-01';
 const kinds = ['commands', 'flags', 'methods', 'schemas', 'features', 'docs'];
@@ -47,6 +47,14 @@ function checkSnapshot(snapshot) {
       }
     }
   }
+}
+
+// Only migrate the private copy read from disk, never a new observation.
+function migrateStoredSnapshot(snapshot) {
+  if (object(snapshot?.tools)) {
+    for (const tool of retiredToolNames) delete snapshot.tools[tool];
+  }
+  checkSnapshot(snapshot);
 }
 
 function surfaces(probes, kind) {
@@ -114,8 +122,14 @@ export function mergeProposals(document, deltas) {
   if (key === undefined || key && ['items', 'proposals', 'actions'].some(k => k !== key && Array.isArray(document[k]))) invalid();
   const rows = key === null ? document : document[key];
   if (rows.some(x => !object(x))) invalid();
-  const ids = new Set(rows.map(row => row.id));
-  const result = [...rows];
+  const result = rows.filter(row => {
+    if (row.source !== undefined && row.source !== source) return true;
+    if (retiredToolNames.includes(row.tool)) return ['accepted', 'dismissed'].includes(row.status);
+    if ((row.source === source || Object.hasOwn(row, 'tool')) && !validTool(row.tool)) invalid();
+    return true;
+  });
+  if (!deltas.length && result.length === rows.length) return document;
+  const ids = new Set(result.map(row => row.id));
   for (const delta of deltas) {
     const item = proposal(delta);
     if (!ids.has(item.id)) { ids.add(item.id); result.push(item); }
@@ -123,12 +137,19 @@ export function mergeProposals(document, deltas) {
   return key === null ? result : { ...document, [key]: result };
 }
 
+function parseState(text) {
+  let value;
+  try { value = JSON.parse(text); } catch { invalid(); }
+  if (!object(value) && !Array.isArray(value)) invalid();
+  return value;
+}
+
 async function read(path, fallback, raw = false) {
   try {
     const st = await lstat(path);
     if (!st.isFile() || st.nlink !== 1 || st.size > 32 * 2 ** 20) invalid();
     const text = await readFile(path, 'utf8');
-    return raw ? text : JSON.parse(text);
+    return raw ? text : parseState(text);
   } catch (error) { if (error.code === 'ENOENT') return fallback; throw error; }
 }
 
@@ -187,20 +208,21 @@ export async function recordSnapshots(dir, snapshots, { dryRun = true } = {}) {
     const { pending = [], cursor = null, ...base } = await read(state, {
       ...snapshots[0], tools: {},
     });
-    checkSnapshot(base);
+    migrateStoredSnapshot(base);
     if (!Array.isArray(pending) || (cursor !== null && (typeof cursor !== 'string' || !/^[a-f0-9]{64}$/.test(cursor)))) invalid();
-    pending.forEach(checkSnapshot);
+    pending.forEach(migrateStoredSnapshot);
     let prior = { ...base, cursor };
     const deltas = [];
     for (const batch of [pending, snapshots]) {
       if (!batch.length) continue;
       const { deltas: events, next } = compareBatch(prior, batch);
+      const stored = await read(proposals, []);
+      const merged = mergeProposals(stored, events);
       if (!dryRun && events.length) {
-        const merged = mergeProposals(await read(proposals, []), events);
         const history = await read(log, '', true);
         const rows = history.split('\n');
         const fragment = rows.pop();
-        const seen = new Set(rows.filter(Boolean).map(row => JSON.parse(row).id));
+        const seen = new Set(rows.filter(Boolean).map(row => parseState(row).id));
         const missing = events.filter(row => !seen.has(row.id)).map(row => JSON.stringify(row) + '\n').join('');
         // Only finish an interrupted write if every trailing byte matches
         // our own durable intent. Never truncate or repair foreign data.
@@ -213,9 +235,11 @@ export async function recordSnapshots(dir, snapshots, { dryRun = true } = {}) {
           finally { await fd.close(); }
           await syncDirectory(log);
         }
-        await atomic(proposals, merged);
       }
-      if (!dryRun) await atomic(state, next);
+      if (!dryRun) {
+        if (merged !== stored) await atomic(proposals, merged);
+        await atomic(state, next);
+      }
       prior = next;
       deltas.push(...events);
     }

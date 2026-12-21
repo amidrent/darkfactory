@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { constants } from 'node:fs';
-import { access, mkdir, readFile, realpath, rename, stat, writeFile } from 'node:fs/promises';
+import { access, lstat, mkdir, readFile, realpath, rename, stat, writeFile } from 'node:fs/promises';
 import { homedir as osHomedir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -480,7 +480,7 @@ async function colabIdle(ctx) {
     if (usage.code !== 0 || usage.timedOut) return false;
     // Accept a single complete count, not a warning, a partial line or conflicting counts.
     const lines = `${usage.stdout ?? ''}\n${usage.stderr ?? ''}`.split(/\r?\n/)
-      .filter(line => /^\s*Active assignments:/i.test(line));
+      .filter(line => /\bActive assignments:/i.test(line));
     return lines.length === 1 && /^\s*Active assignments:\s*0+\s*$/i.test(lines[0]);
   } catch { return false; }
 }
@@ -489,9 +489,10 @@ async function colabComponent(ctx) {
   const name = 'google-colab-cli';
   const result = baseComponent(name);
   if (!await ctx.commandExists('colab')) return result;
-  const before = await ctx.commandExists('uv') ? await uvToolVersion(ctx, name) : null;
+  const hasUv = await ctx.commandExists('uv');
+  if (ctx.pins[name]) return pinned(ctx, result, hasUv ? await uvToolVersion(ctx, name).catch(() => null) : null);
+  const before = hasUv ? await uvToolVersion(ctx, name) : null;
   if (!before) return finished(result, 'skipped_unmanaged', null, null);
-  if (ctx.pins[name]) return pinned(ctx, result, before);
   if (await strictlyBusy(ctx, name) || ctx.blocked('uv')) return finished(result, 'deferred_busy', before, before);
   if (!await colabIdle(ctx)) {
     ctx.scopes.add(name);
@@ -525,7 +526,7 @@ async function baseCliComponent(ctx, name, args) {
   if (!before) throw new Error(`${name} --version failed before update`);
   let command = name;
   if (name === 'yt-dlp' && await ctx.commandExists('uv') &&
-      (path.includes('/uv/tools/yt-dlp/') || await uvToolVersion(ctx, name))) {
+      (path.includes('/uv/tools/yt-dlp/') || await uvToolVersion(ctx, name).catch(() => null))) {
     if (await strictlyBusy(ctx, 'uv') || ctx.blocked(name)) return finished(result, 'deferred_busy', before, before);
     command = 'uv';
     args = ['tool', 'upgrade', name];
@@ -649,7 +650,10 @@ async function readPins(file, names) {
     }
     return pins;
   } catch (error) {
-    if (error?.code === 'ENOENT') return {};
+    if (error?.code === 'ENOENT') {
+      // A dangling symlink is a configured but unreadable pin policy.
+      try { await lstat(file); } catch (statError) { if (statError.code === 'ENOENT') return {}; }
+    }
     throw inputFileError('pins_file_invalid', 'cannot trust the pins file');
   }
 }

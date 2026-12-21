@@ -7,31 +7,34 @@ import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { runReleaseRadar } from './df-release-radar.mjs';
 
-async function fixture(t) {
+async function fixture(t, pkg = '@openai/codex') {
   const home = await mkdtemp(join(tmpdir(), 'release-radar-'));
   t.after(() => rm(home, { recursive: true, force: true }));
-  const dir = join(home, '.local/share/vercel-board/node_modules/@vercel/board');
+  const dir = join(home, '.npm-global/lib/node_modules', pkg);
   await mkdir(dir, { recursive: true });
   await writeFile(join(dir, 'package.json'), '{"version":"0.54.0"}');
   return home;
 }
 
-test('Board feature digest uses version-pinned published documentation, not candidate code', async t => {
+test('Codex feature digest uses version-pinned published documentation, not candidate code', async t => {
   const home = await fixture(t);
   const calls = [];
   const runner = async (cmd, args) => {
     calls.push([cmd, ...args]);
-    if (cmd === 'npm' && args.join(' ') === 'view @vercel/board version') return { code: 0, stdout: '0.57.0' };
-    if (cmd === 'npm' && args[0] === 'diff' && args.includes('--diff=@vercel/board@0.54.0') &&
-      args.includes('--diff=@vercel/board@0.57.0')) return { code: 0, stdout: '+++ b/docs/04-reference/01-cli.md\n@@ -1,1 +1,2 @@\n-vb old-claim\n+vb claim-ready --json\n+vb tasks batch\n' };
+    if (cmd === 'npm' && args.join(' ') === 'view @openai/codex version') return { code: 0, stdout: '0.57.0' };
+    if (cmd === 'npm' && args[0] === 'diff' && args.includes('--diff=@openai/codex@0.54.0') &&
+      args.includes('--diff=@openai/codex@0.57.0') && args.includes('--ignore-scripts') && args.includes('README.md')) {
+      return { code: 0, stdout: '+++ b/README.md\n@@ -1,1 +1,2 @@\n-codex old-run\n+codex exec --json\n+codex resume\n' };
+    }
     return { code: 127, stdout: '' };
   };
   const report = await runReleaseRadar({ dryRun: true }, { home, runner });
-  const board = report.components.find(x => x.name === '@vercel/board');
-  assert.equal(board.jump, 'minor');
-  assert.match(board.recommendation, /review/i);
-  assert.match(board.recommendation, /claim-ready/);
-  assert.deepEqual(board.features.removed, ['vb old-claim']);
+  const codex = report.components.find(x => x.name === '@openai/codex');
+  assert.equal(codex.jump, 'minor');
+  assert.match(codex.recommendation, /review/i);
+  assert.match(codex.recommendation, /exec --json/);
+  assert.deepEqual(codex.features.removed, ['codex old-run']);
+  assert.deepEqual(calls.filter(([cmd]) => cmd !== 'npm').map(([cmd]) => cmd), ['hc', 'pi', 'bb', 'agy']);
   assert.ok(!calls.some(a => a.includes('install') || a.includes('update') || a.includes('exec')));
 });
 
@@ -47,11 +50,12 @@ test('local candidate help snapshot compares capabilities; invalid latest is unk
   const hc = report.components.find(x => x.name === 'herdr-core');
   assert.equal(hc.jump, 'major');
   assert.deepEqual(hc.features.added, ['watch --json']);
-  assert.equal(report.components.find(x => x.name === '@vercel/board').status, 'unknown');
+  assert.equal(report.components.find(x => x.name === '@openai/codex').status, 'unknown');
 });
 
 test('SemVer boundaries suppress feature probes unless the major or minor increases', async t => {
-  const home = await fixture(t);
+  const pkg = '@earendil-works/pi-coding-agent';
+  const home = await fixture(t, pkg);
   for (const [latest, status, jump] of [
     ['0.54.0+build', 'current'], ['0.54.0-rc.2', 'ahead'], ['0.54.1', 'update_available', 'patch'], ['', 'unknown'],
   ]) {
@@ -61,26 +65,26 @@ test('SemVer boundaries suppress feature probes unless the major or minor increa
       npm.push(args);
       return { code: 0, stdout: latest };
     };
-    const board = (await runReleaseRadar({}, { home, runner })).components[0];
-    assert.equal(board.status, status);
-    assert.equal(board.jump, jump);
-    assert.deepEqual(npm, [['view', '@vercel/board', 'version']]);
+    const pi = (await runReleaseRadar({}, { home, runner })).components.find(x => x.name === 'pi');
+    assert.equal(pi.status, status);
+    assert.equal(pi.jump, jump);
+    assert.deepEqual(npm, [['view', pkg, 'version']]);
   }
 });
 
 test('changelog highlights are actionable; a failed documentation probe is not a failed version probe', async t => {
-  const home = await fixture(t);
+  const home = await fixture(t, 'bb-app');
   for (const code of [0, 1]) {
     const runner = async (cmd, args) => {
       if (cmd !== 'npm') return { code: 127 };
       if (args[0] === 'view') return { code: 0, stdout: '1.0.0' };
       return { code, stdout: '+++ b/CHANGELOG.md\n+# 1.0.0\n+- Inspect tasks with --summary\n' };
     };
-    const board = (await runReleaseRadar({}, { home, runner })).components[0];
-    assert.equal(board.jump, 'major');
-    assert.equal(board.status, 'update_available');
-    if (code === 0) assert.match(board.recommendation, /Inspect tasks with --summary/);
-    else assert.match(board.recommendation, /no capability evidence/);
+    const bb = (await runReleaseRadar({}, { home, runner })).components.find(x => x.name === 'bb-app');
+    assert.equal(bb.jump, 'major');
+    assert.equal(bb.status, 'update_available');
+    if (code === 0) assert.match(bb.recommendation, /Inspect tasks with --summary/);
+    else assert.match(bb.recommendation, /no capability evidence/);
   }
 });
 
@@ -111,14 +115,15 @@ test('weekly and updater radars read the same isolated native release metadata',
       return { code: 0, stdout: JSON.stringify({ version: '2.3.0', url: 'https://private.invalid/installer' }) };
     }
     assert.deepEqual(args, ['--version']);
-    return ['agy', 'devin'].includes(cmd) ? { code: 0, stdout: cmd + ' 2.2.0' } : { code: 127 };
+    return ['hc', 'agy'].includes(cmd) ? { code: 0, stdout: cmd + ' 2.2.0' } : { code: 127 };
   };
-  const { components } = await runReleaseRadar({}, { home, runner });
+  const { components } = await runReleaseRadar({ role: 'worker' }, { home, runner });
   assert.equal(metadata.length, 2);
-  assert.ok(metadata.every(url => /^https:\/\/(?:antigravity-cli-auto-updater-[\w.-]+|static\.devin\.ai)\//.test(url)));
-  for (const name of ['agy', 'devin']) {
+  assert.ok(metadata.includes('https://releases.herdr.dev/core/latest.json'));
+  assert.ok(metadata.some(url => /^https:\/\/antigravity-cli-auto-updater-[\w.-]+\/manifests\//.test(url)));
+  for (const [name, source] of [['herdr-core', 'herdr_manifest'], ['agy', 'agy_manifest']]) {
     const row = components.find(item => item.name === name);
-    assert.deepEqual([row.source, row.jump, row.latest], [name + '_manifest', 'minor', '2.3.0']);
+    assert.deepEqual([row.source, row.jump, row.latest], [source, 'minor', '2.3.0']);
   }
   assert.doesNotMatch(JSON.stringify(components), /installer/);
 });
@@ -130,5 +135,6 @@ test('CLI JSON is directly consumable with an empty offline inventory', async t 
   const report = JSON.parse(execFileSync(process.execPath, [cli, '--dry-run', '--json'], { env: { HOME: home, PATH: '' } }));
   assert.equal(report.schema, 'df-release-radar.v1');
   assert.equal(report.dryRun, true);
+  assert.deepEqual(report.components.map(c => c.name), ['herdr-core', '@openai/codex', 'pi', 'bb-app', 'agy']);
   assert.ok(report.components.every(c => c.status === 'not_installed'));
 });

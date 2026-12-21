@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { probeHex } from './local/df-auto-update.mjs';
 import { latestVersion, publicProbe } from './tool-capability-radar.mjs';
-import { compareVersions, defaultRunner, managedNpmInstall, parseSemver, fleetTools as stack } from './tool-inventory.mjs';
+import { compareVersions, defaultRunner, fleetTools, managedNpmInstall, parseSemver, releaseManifest } from './tool-inventory.mjs';
 
 async function optionalJson(file) {
   try { return JSON.parse(await readFile(file, 'utf8')); }
@@ -32,7 +32,7 @@ async function installed(spec, home, runner) {
     throw new Error(`${spec.bin} --version unavailable`);
   }
   const version = String(run.stdout || run.stderr).trim().split(/\s+/).map(x => x.replace(/^v/, '')).find(parseSemver);
-  return { version, bin: spec.bin, pkg: spec.bin === 'vb' ? spec.name : null };
+  return { version, bin: spec.bin };
 }
 
 // Summaries are bounded and plain text (including when displayed on a terminal).
@@ -77,7 +77,7 @@ async function featureDiff(ctx, current, latest, snapshot) {
   // --help would execute code we have not yet reviewed.
   const diff = await output(ctx.runner, 'npm', ['diff', `--diff=${current.pkg}@${current.version}`,
     `--diff=${current.pkg}@${latest}`, '--ignore-scripts', '--color=false', '--diff-unified=0', '--',
-    'CHANGELOG.md', 'CHANGELOG', 'docs/04-reference/01-cli.md']);
+    'CHANGELOG.md', 'CHANGELOG', 'README.md']);
   return publishedFeatures(diff);
 }
 
@@ -97,7 +97,7 @@ async function inspect(spec, ctx) {
     } else if (current.pkg) {
       latest = await output(ctx.runner, 'npm', ['view', current.pkg, 'version']);
       row.source = 'npm';
-    } else if (['hc', 'agy', 'devin'].includes(spec.bin)) {
+    } else if (releaseManifest(spec.bin)) {
       latest = await latestVersion(spec, { runner: ctx.runner, env: { PATH: process.env.PATH } });
       row.source = spec.bin === 'hc' ? 'herdr_manifest' : spec.bin + '_manifest';
     } else throw new Error(`supply a local release snapshot: --candidate-dir DIR (${spec.bin}.json)`);
@@ -128,7 +128,9 @@ export async function runReleaseRadar(options = {}, deps = {}) {
   if (options.role !== undefined && !['laptop', 'brain', 'hub', 'worker'].includes(options.role)) throw new Error('unknown host role');
   const ctx = { home: deps.home ?? homedir(), runner: deps.runner ?? defaultRunner, candidateDir: options.candidateDir };
   const components = [];
-  for (const spec of stack) components.push(await inspect(spec, ctx));
+  for (const spec of fleetTools) {
+    if (!spec.desktop) components.push(await inspect(spec, ctx));
+  }
   if (options.role === 'laptop') {
     try {
       const catalog = await probeHex(ctx.runner);
