@@ -38,6 +38,16 @@ type Submission struct {
 	Bundle                                             []byte `json:",omitempty"`
 	NoChanges                                          bool   `json:",omitempty"`
 }
+
+// A mailbox capability authorizes work, never metering. Reject extra fields
+// (including counter lookalikes) even on an otherwise authenticated request.
+func (s *Submission) UnmarshalJSON(data []byte) error {
+	type wire Submission
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.DisallowUnknownFields()
+	return d.Decode((*wire)(s))
+}
+
 type response struct {
 	OK      bool
 	Message string
@@ -121,6 +131,31 @@ func (j Job) ValidatePlan(steps []Step) error {
 
 func (j Job) validate(v Submission) (Result, error) {
 	return j.validatePinned(v, "")
+}
+
+// A crash can leave only the committed mailbox reply. Reconstruct the
+// command from the assigned role; never let a spool file select another
+// role, skip the work gates or promote a bare SHA to a worker submission.
+func (j Job) revalidatePending(r Result, gitDir string) (Result, error) {
+	v := Submission{Run: r.ID, Dir: j.Tree, SHA: r.SHA, Verdict: r.Verdict, Evidence: r.Evidence,
+		Finding: r.Finding, NoChanges: r.NoChanges, Steps: r.Steps}
+	switch {
+	case r.Verdict == "DONE" && j.Role == "teamlead":
+		v.Command = "plan"
+	case r.Verdict == "DONE" && IsWritableRole(j.Role):
+		v.Command = "submit"
+	default:
+		v.Command = "verdict"
+	}
+	checked, err := j.validatePinned(v, gitDir)
+	if err != nil {
+		return Result{}, err
+	}
+	if checked.SHA != r.SHA || checked.Verdict != r.Verdict {
+		return Result{}, book.ErrDenied
+	}
+	checked.Nonce = r.Nonce
+	return checked, nil
 }
 
 func (j Job) validatePinned(v Submission, gitDir string) (Result, error) {
@@ -428,6 +463,9 @@ func openMailboxWithHooks(ctx context.Context, root, path string, t ticket, hook
 	pinnedGitDir, err := resolveCanonicalGitDir(t.Job.Tree)
 	if err != nil {
 		return nil, err
+	}
+	if t.Terminal != nil && t.Terminal.GitPin != "" && t.Terminal.GitPin != usageDigest([]byte(pinnedGitDir)) {
+		return nil, fault.New("GITDIR_TAMPERED", "Worktree Git directory changed before the terminal launch")
 	}
 	socket := filepath.Join(root, rand.Text()+".sock")
 	if len(socket) > 106 {

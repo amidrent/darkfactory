@@ -190,9 +190,42 @@ var terminalID = regexp.MustCompile("^t[0-9a-z]+$")
 type launch struct {
 	Machine, Dir, Tab, Root, Mode string
 	Argv                          []string
-	ConfinedGit                   bool `json:",omitempty"`
+	ConfinedGit                   bool   `json:",omitempty"`
+	GitPin                        string `json:",omitempty"` // private restart fence, never sent to Core
 	Created                       int64
 	catalogRelease                string // launch-time pin for confined Stage 5 reviewers
+}
+
+// usageRoute describes the executable we will actually start, not the seat
+// that selected it. In particular a Codex seat can be a direct Pi process,
+// either Pi wrapper, or a persistent model alias. Never inspect prompt text.
+func (l launch) usageRoute(seat Seat) (backend, provider, model string) {
+	if len(l.Argv) < 4 {
+		return "", "", ""
+	}
+	bin := filepath.Base(l.Argv[0])
+	switch l.Mode {
+	case AgyModeInteractivePersist:
+		if bin == "agy" && l.Argv[1] == "--model" && l.Argv[2] == AgyCLIModel(seat.Model) {
+			return "agy", seat.Family, l.Argv[2]
+		}
+	case AgyModeHeadlessPersist:
+		if bin == "agy-persist" && len(l.Argv) > 8 && l.Argv[1] == "run" && l.Argv[6] == "--model" && l.Argv[7] == AgyCLIModel(seat.Model) {
+			return "agy", seat.Family, l.Argv[7]
+		}
+	case "":
+		if bin == "codex" && l.Argv[1] == "--model" && l.Argv[2] == seat.Model {
+			return "codex", seat.Family, l.Argv[2]
+		}
+		if bin == "pi" {
+			return l.piUsageRoute()
+		}
+	case CodexModePi, CodexModePiRunner, CodexModePiPersistent:
+		if bin == l.Mode || l.Mode == CodexModePiPersistent && (bin == "pi" || bin == "pi-runner") {
+			return l.piUsageRoute()
+		}
+	}
+	return "", "", ""
 }
 
 func (l launch) target(name string) string {

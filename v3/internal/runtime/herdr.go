@@ -7,6 +7,7 @@ import (
 	"df3/internal/book"
 	"df3/internal/fault"
 	"df3/internal/strict"
+	"df3/internal/usage"
 	"encoding/json"
 	"errors"
 	"os"
@@ -345,21 +346,18 @@ func loadPendingReceipt(path string, t ticket) (Result, bool) {
 	if path == "" || t.Nonce == "" {
 		return Result{}, false
 	}
-	raw, err := os.ReadFile(path + ".pending")
-	if err != nil {
+	// Never decode a pending submission as a metered final result. Even a
+	// copied, signed result must go through the host join again.
+	var pending interactiveReply
+	if readPrivate(path+".pending", maxMailboxRequestBytes, &pending) != nil ||
+		pending.ID != t.Job.ID || pending.Nonce != t.Nonce || pending.Verdict == "" {
 		return Result{}, false
 	}
-	var pending Result
-	if strict.Decode(raw, &pending) != nil {
-		return Result{}, false
-	}
-	if pending.ID != t.Job.ID || pending.Nonce != t.Nonce || pending.Verdict == "" {
-		return Result{}, false
-	}
-	return pending, true
+	return pending.result(), true
 }
 
 func reconcileInteractiveResult(m *mailbox, path string, t ticket, r Result, submitErr error) (Result, error) {
+	fromPending := false
 	if submitErr != nil {
 		if m != nil {
 			select {
@@ -370,19 +368,29 @@ func reconcileInteractiveResult(m *mailbox, path string, t ticket, r Result, sub
 		}
 		if submitErr != nil {
 			if pending, ok := loadPendingReceipt(path, t); ok {
-				r, submitErr = pending, nil
+				r, submitErr, fromPending = pending, nil, true
 			}
 		}
 	}
+	r = interactiveWork(r)
 	if submitErr == nil {
+		if r.ID != t.Job.ID || r.Nonce != t.Nonce || r.Verdict == "" {
+			return Result{}, book.ErrDenied
+		}
 		pinnedGitDir := ""
 		if m != nil {
 			pinnedGitDir = m.pinnedGitDir
+		}
+		if t.Terminal != nil && t.Terminal.GitPin != "" && (pinnedGitDir == "" || t.Terminal.GitPin != usageDigest([]byte(pinnedGitDir))) {
+			return Result{}, fault.New("GITDIR_TAMPERED", "Worktree Git directory changed during the run")
 		}
 		if pinnedGitDir != "" {
 			if err := verifyWorktreeGitDir(t.Job.Tree, pinnedGitDir); err != nil {
 				return Result{}, err
 			}
+		}
+		if fromPending {
+			return t.Job.revalidatePending(r, pinnedGitDir)
 		}
 		r.Warning, submitErr = t.Job.checkReceiptPinned(r, pinnedGitDir)
 	}
@@ -414,9 +422,19 @@ func (g Gateway) interact(parent context.Context, t ticket, path string) (Result
 	if err != nil {
 		return Result{}, fault.New("CLI_POLICY", "Check the active model, agent role, effort and subscription policy")
 	}
+	gitDir, err := resolveCanonicalGitDir(t.Job.Tree)
+	if err != nil {
+		return Result{}, err
+	}
+	t.bindInteractive(gitDir)
 	if err = saveTicket(path, t); err != nil {
 		return Result{}, fault.New("TICKET_CREATE", "Check spool permissions and unique run ID")
 	}
+	lease, err := lockInteractive(path)
+	if err != nil {
+		return Result{}, err
+	}
+	defer lease.Close()
 	ctx, cancel := context.WithTimeout(parent, t.Wall)
 	defer cancel()
 	m, err := openMailbox(ctx, cfg.Root, path, t)
@@ -430,6 +448,10 @@ func (g Gateway) interact(parent context.Context, t ticket, path string) (Result
 	}
 	env["DF_RUN_PROOF"] = m.key
 	env["DF3_RUN_PROOF"] = m.key
+	capture, captureErr := startUsage(ctx, t, cfg.Home)
+	if capture != nil {
+		env["DF_USAGE_CHANNEL"] = usageHash(capture.open)
+	}
 	b, err := t.start(ctx, path, env)
 	if err != nil {
 		return Result{}, err
@@ -441,6 +463,19 @@ func (g Gateway) interact(parent context.Context, t ticket, path string) (Result
 		return Result{}, fault.New("HERDR_FENCE", "Terminal ownership changed. Inspect the run before retrying")
 	}
 	_ = os.Remove(t.pidPath(path))
+	return t.finalizeInteractive(path, b, m, r, submitErr, capture, captureErr)
+}
+
+// Normal completion, cancellation, timeout and crash recovery share the same
+// ordering: terminal fenced, producer flushed, work checked, usage joined.
+func (t ticket) finalizeInteractive(path string, b binding, m *mailbox, r Result, submitErr error, capture *usageCapture, captureErr error) (Result, error) {
+	if _, err := os.Lstat(path + ".result"); !os.IsNotExist(err) {
+		return Receipt(path) // never overwrite evidence or re-seal a closed run
+	}
+	var accounting usage.Accounting
+	if capture != nil {
+		accounting, captureErr = capture.seal(b)
+	}
 	r, submitErr = reconcileInteractiveResult(m, path, t, r, submitErr)
 	if submitErr != nil {
 		r = Result{ID: t.Job.ID, SHA: t.Job.SHA, Verdict: "ERROR", Reason: fault.Text(submitErr, "CLI_RECEIPT · Check terminal exit and worktree state")}
@@ -450,6 +485,11 @@ func (g Gateway) interact(parent context.Context, t ticket, path string) (Result
 		}
 	}
 	r.Nonce = t.Nonce
+	if captureErr != nil {
+		r = untrustedUsage(r)
+	} else if capture != nil {
+		r = withUsage(r, accounting)
+	}
 	blob, err := json.Marshal(r)
 	if err != nil {
 		return Result{}, err
@@ -471,14 +511,24 @@ func Live(spool, id string) bool {
 	path := filepath.Join(spool, id)
 	var t ticket
 	data, err := os.ReadFile(path)
-	if err != nil || strict.Decode(data, &t) != nil || t.Job.ID != id || t.Nonce == "" {
+	if err != nil {
 		return false
+	}
+	if err := strict.Decode(data, &t); err != nil || t.Job.ID != id || t.Nonce == "" {
+		return errors.Is(err, usage.ErrScope) // never release a changed launch
 	}
 	if t.Terminal == nil {
 		if t.Image != "" {
 			return containerPID(t) != ""
 		}
 		return false
+	}
+	if strings.HasPrefix(t.Nonce, interactiveNonce) {
+		lease, lockErr := lockInteractive(path)
+		if lockErr != nil {
+			return true // a running controller still owns finalization
+		}
+		defer lease.Close()
 	}
 	var b binding
 	if data, err = os.ReadFile(path + ".terminal"); err == nil {
@@ -490,14 +540,22 @@ func Live(spool, id string) bool {
 	}
 	v, err := t.inspect(context.Background(), b)
 	if errors.Is(err, os.ErrNotExist) {
-		return false
+		// Disappearance isn't a flush acknowledgement. Only a previously
+		// sealed measurement can be recovered without the terminal.
+		return t.recoverInteractive(path, b, false)
 	}
 	if err != nil {
 		return true
 	}
+	if b.Address == "" {
+		b = binding{v.Address, v.PID}
+	}
 	if v.State == "live" {
 		st, e := os.Lstat(path + ".pending")
 		ready := e == nil && st.Mode().IsRegular() && time.Since(st.ModTime()) > time.Second
+		if ready {
+			_, ready = loadPendingReceipt(path, t)
+		}
 		if !ready && time.Since(time.UnixMilli(t.Terminal.Created)) < t.Wall {
 			return true
 		}
@@ -506,5 +564,43 @@ func Live(spool, id string) bool {
 		}
 	}
 	_ = os.Remove(t.pidPath(path))
-	return false
+	return t.recoverInteractive(path, b, true)
+}
+
+func (t ticket) recoverInteractive(path string, b binding, finished bool) bool {
+	if !strings.HasPrefix(t.Nonce, interactiveNonce) {
+		return false
+	}
+	if _, err := os.Lstat(path + ".result"); !os.IsNotExist(err) {
+		return false // Receipt verifies the signed join on every ingest
+	}
+	// Re-check Git at the work gate, independently of the measurement. A
+	// failed checkout is not a reason to discard verified usage.
+	gitDir, _ := resolveCanonicalGitDir(t.Job.Tree)
+	var capture *usageCapture
+	var captureErr error
+	if os.Getenv("DF_USAGE_DIR") != "" {
+		capture, captureErr = loadUsage(t.Job.ID, t.Nonce)
+		if capture != nil && capture.open.Launch != t.launchDigest() {
+			capture, captureErr = nil, usage.ErrScope
+		}
+	}
+	if !finished {
+		if capture == nil {
+			return false
+		}
+		sealed, err := capture.receipt(&b)
+		if err != nil {
+			return false
+		}
+		capture.recovered = &sealed
+	}
+	submitErr := fault.New("CLI_EXIT", "Terminal stopped before the controller recorded a result")
+	if time.Since(time.UnixMilli(t.Terminal.Created)) >= t.Wall {
+		submitErr = context.DeadlineExceeded
+	}
+	_, err := t.finalizeInteractive(path, b, &mailbox{pinnedGitDir: gitDir}, Result{}, submitErr, capture, captureErr)
+	// Receipt was missing at the start of this reconciliation pass. Retain
+	// the lease once so the next pass reads the newly published result.
+	return err == nil
 }

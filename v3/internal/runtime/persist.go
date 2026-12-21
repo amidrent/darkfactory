@@ -338,6 +338,16 @@ func buildPiPersistentArgv(j Job, cfg Interactive, piBin, effort, prompt string)
 	return argv, nil
 }
 
+// The session records the two pieces of --model separately, including
+// the persistent alias and any provider mapping made by PiModelSpec.
+func (l launch) piUsageRoute() (backend, provider, model string) {
+	provider, model, ok := strings.Cut(l.Argv[2], "/")
+	if l.Argv[1] != "--model" || !ok || provider == "" || model == "" {
+		return "", "", ""
+	}
+	return "pi", provider, model
+}
+
 func piWrapperMode(piBin string) string {
 	if filepath.Base(piBin) == "pi-runner" {
 		return CodexModePiRunner

@@ -124,6 +124,9 @@ func launchEnv(ctx context.Context, cfg Interactive, j Job, socket string) (map[
 	}
 	env["PATH"] = path
 	env["HOME"] = cfg.Home
+	// Never inherit a producer enrollment or another terminal's correlation.
+	// The controller sets only the public tag, after durable discovery.
+	env["DF_USAGE_DIR"], env["DF_USAGE_KEYS_FD"], env["DF_USAGE_CHANNEL"] = "", "", ""
 	env["DF_RUN_ID"] = j.ID
 	env["DF_RUN_RECEIPT"] = socket
 	env["DF_BASE_SHA"] = j.SHA
