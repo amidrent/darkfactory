@@ -642,7 +642,7 @@ test("narrow screens, reduced motion, real refresh and logout", async ({ page })
   await page.getByRole("button", { name: "Диагностика и время" }).click();
   await expect(page.getByRole("dialog")).toHaveCSS("animation-name", "none");
   await page.getByRole("button", { name: "Выйти" }).click();
-  await expect(page.getByText("Только чтение")).toBeVisible();
+  await expect(page.getByText("Только чтение", { exact: true })).toBeVisible();
   expect(await page.evaluate(() => sessionStorage.getItem("df_owner_key") === null)).toBe(true);
   await expect(page.getByRole("button", { name: "Новая задача" })).toHaveCount(0);
 });

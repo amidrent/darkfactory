@@ -204,8 +204,11 @@ test("the sheet follows request → tickets → all proof receipts, not other ta
       P3: { ID: "P3", Task: "T5", SHA: "OTHER_PROOF_SENTINEL" },
     },
   });
+  const labelledBy = html.match(/<dialog[^>]*aria-labelledby="([^"]+)"/)?.[1];
+  expect(labelledBy).toBeTruthy();
+  expect(html).toContain(`<h2 id="${labelledBy}">Заявка R2</h2>`);
   for (const text of [
-    'aria-labelledby="sheet-title"', 'aria-label="Закрыть"', "Заявка R2", request.Outcome,
+    'aria-label="Закрыть"', "Заявка R2", request.Outcome,
     "Оригинал заявки", "Исходный текст\n&lt;заявки&gt;", "Критерии приёмки", ticket.DoD,
     "T4", "T6", "Остановлено", "P1", "P2", "first-sha", "next-sha", "check-id", "spec-id", "critic-id",
     "Ошибка проверки", "Нет данных о квитанциях", "не подтверждает выкладку",
