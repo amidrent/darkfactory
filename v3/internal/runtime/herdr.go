@@ -579,7 +579,7 @@ func (t ticket) recoverInteractive(path string, b binding, finished bool) bool {
 	gitDir, _ := resolveCanonicalGitDir(t.Job.Tree)
 	var capture *usageCapture
 	var captureErr error
-	if os.Getenv("DF_USAGE_DIR") != "" {
+	if os.Getenv("DF_USAGE_DIR") != "" && t.usageRequest().Op != "" {
 		capture, captureErr = loadUsage(t.Job.ID, t.Nonce)
 		if capture != nil && capture.open.Launch != t.launchDigest() {
 			capture, captureErr = nil, usage.ErrScope

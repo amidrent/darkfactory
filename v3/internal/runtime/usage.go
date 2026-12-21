@@ -5,12 +5,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"df3/internal/book"
 	"df3/internal/strict"
 	"df3/internal/usage"
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
+	"math/big"
 	"net"
 	"os"
 	"path/filepath"
@@ -203,56 +206,171 @@ func (h usageHost) exchange(parent context.Context, request usagePacket) (usageP
 }
 
 func (p usagePacket) supported() bool {
+	// Older JSONL exporters can omit the billing mode. Keep the counters,
+	// but never use such a stream for tariff lookup.
+	if !p.Billing.Valid() && (p.Billing != "" || p.Scope.Backend != "pi" && p.Scope.Backend != "codex") {
+		return false
+	}
 	switch p.Scope.Backend {
 	case "pi":
 		return p.Version == strconv.Itoa(usage.PiSessionVersion)
 	case "codex":
 		return p.Version == usage.CodexCLIVersion || p.Version == usage.CodexCLIVersionV178
 	case "agy":
-		return p.Version == usage.AGYVersion && p.Scope.StartOffset == 0 && p.Billing.Valid() && (p.Provider == "google" || p.Provider == "anthropic")
+		return p.Version == usage.AGYVersion && p.Scope.StartOffset == 0 && (p.Provider == "google" || p.Provider == "anthropic")
+	case "opencode":
+		return p.Version == usage.OpenCodeVersion && p.Scope.StartOffset == 0 && p.Provider != ""
 	}
 	return false
 }
 
+// Only the enrolled controller directory can supply tariffs.json (a private
+// JSON array of usage.Tariff). Absence is a gap; a broken catalog is not.
+func (h usageHost) tariffs() (*usage.TariffSet, error) {
+	if root, err := usageRoot(h.dir); err != nil || root != h.root {
+		return nil, usage.ErrUntrusted
+	}
+	var raw json.RawMessage
+	err := readPrivate(filepath.Join(h.dir, "tariffs.json"), usage.MaxJSONLRecordBytes, &raw)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, usage.ErrUntrusted
+	}
+	// Omitted numerators must not silently turn into explicit free rates.
+	rates := jsonv2.UnmarshalFunc(func(data []byte, r *usage.Rate) error {
+		var pair struct {
+			Num *int64 `json:"num"`
+			Den *int64 `json:"den"`
+		}
+		if jsonv2.Unmarshal(data, &pair, jsonv2.RejectUnknownMembers(true)) != nil || pair.Num == nil || pair.Den == nil {
+			return usage.ErrMalformed
+		}
+		*r = usage.Rate{Num: *pair.Num, Den: *pair.Den}
+		return nil
+	})
+	var entries []usage.Tariff
+	if jsonv2.Unmarshal(raw, &entries, jsonv2.RejectUnknownMembers(true), jsonv2.WithUnmarshalers(rates)) != nil || entries == nil {
+		return nil, usage.ErrUntrusted
+	}
+	for _, entry := range entries {
+		if strings.ContainsAny(entry.Version, `/\`) || book.Sensitive(entry.Version) {
+			return nil, usage.ErrUntrusted
+		}
+	}
+	return usage.NewTariffSet(entries...)
+}
+
+// A receipt has one provenance tuple. Partial coverage or different sources,
+// versions or digests cannot be represented as a single attributable price.
+// Sum validated exact contributions, not the rounded per-request Micro fields.
+type usageCosts struct {
+	total usage.ExactCost
+	gap   bool
+}
+
+func (s *usageCosts) add(c usage.Cost) error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	if !c.Known || s.gap {
+		s.gap = true
+		return nil
+	}
+	if !s.total.Known {
+		s.total = usage.ExactCost{Known: true, MicroUSD: new(big.Rat), Source: c.Source, RateVersion: c.RateVersion, TariffDigest: c.TariffDigest}
+	} else if c.Source != s.total.Source || c.RateVersion != s.total.RateVersion || c.TariffDigest != s.total.TariffDigest {
+		s.gap = true
+		return nil
+	}
+	amount := new(big.Rat).SetInt64(c.Micro)
+	if c.ExactDen != "" {
+		if _, ok := amount.SetString(c.ExactNum + "/" + c.ExactDen); !ok {
+			return usage.ErrMalformed
+		}
+	}
+	s.total.MicroUSD.Add(s.total.MicroUSD, amount)
+	return nil
+}
+
+func (s usageCosts) accounting(tokens usage.Tokens) (usage.Accounting, error) {
+	a := usage.UnknownAccounting()
+	a.Tokens = tokens
+	if s.total.Known && !s.gap {
+		cost, err := s.total.Cost()
+		if err != nil {
+			return usage.Accounting{}, err
+		}
+		a.Cost = cost
+	}
+	return a, a.Validate()
+}
+
 func (h usageHost) decode(p usagePacket, data []byte) (usage.Accounting, error) {
-	if !p.supported() || len(data) == 0 || len(data) > usage.MaxJSONLSessionBytes || data[len(data)-1] != '\n' ||
+	if !p.supported() || len(data) > usage.MaxJSONLSessionBytes || len(data) > 0 && data[len(data)-1] != '\n' ||
 		p.Scope.StartOffset < 0 || p.Scope.StartOffset > int64(len(data)) || usageDigest(data[:p.Scope.StartOffset]) != p.PrefixSHA256 {
 		return usage.Accounting{}, usage.ErrUntrusted
 	}
+	tariffs, err := h.tariffs()
+	if err != nil {
+		return usage.Accounting{}, usage.ErrUntrusted
+	}
+	var bound usage.ScopedJSONL
 	switch p.Scope.Backend {
 	case "pi":
-		session, err := usage.DecodePiJSONL(data)
-		if err != nil {
+		session, decodeErr := usage.DecodePiJSONL(data)
+		if decodeErr != nil {
 			return usage.Accounting{}, usage.ErrUntrusted
 		}
-		bound, err := session.Bind(p.Scope)
-		for _, record := range bound.Records {
-			if record.Provider != p.Provider {
-				return usage.Accounting{}, usage.ErrScope
+		bound, err = session.Bind(p.Scope)
+	case "codex":
+		rollout, decodeErr := usage.DecodeCodexRollout(data)
+		if decodeErr != nil || rollout.CLIVersion != p.Version {
+			return usage.Accounting{}, usage.ErrUntrusted
+		}
+		bound, err = rollout.Bind(p.Scope)
+	case "agy", "opencode":
+		return h.decodeNative(p, data, tariffs)
+	default:
+		return usage.Accounting{}, usage.ErrUntrusted
+	}
+	if err != nil {
+		return usage.Accounting{}, err
+	}
+	var costs usageCosts
+	for _, record := range bound.Records {
+		// Codex rollout records identify the client, not the billing provider.
+		if p.Scope.Backend == "pi" && record.Provider != p.Provider {
+			return usage.Accounting{}, usage.ErrScope
+		}
+		cost := record.Accounting.Cost
+		if !cost.Known && tariffs != nil && p.Billing.Valid() {
+			cost, err = usage.ResolveCost(usage.PriceRequest{Provider: p.Provider, Model: record.Model,
+				BillingMode: p.Billing, AtMS: record.TimestampMS, Tokens: record.Accounting.Tokens}, tariffs)
+			if err != nil {
+				return usage.Accounting{}, err
 			}
 		}
-		return bound.Accounting, err
-	case "codex":
-		rollout, err := usage.DecodeCodexRollout(data)
-		if err != nil || rollout.CLIVersion != p.Version {
-			return usage.Accounting{}, usage.ErrUntrusted
+		if err := costs.add(cost); err != nil {
+			return usage.Accounting{}, err
 		}
-		bound, err := rollout.Bind(p.Scope)
-		return bound.Accounting, err
-	case "agy":
-		return h.decodeNative(p, data)
 	}
-	return usage.Accounting{}, usage.ErrUntrusted
+	return costs.accounting(bound.Accounting.Tokens)
 }
 
-func (h usageHost) decodeNative(p usagePacket, data []byte) (usage.Accounting, error) {
+func (h usageHost) decodeNative(p usagePacket, data []byte, tariffs *usage.TariffSet) (usage.Accounting, error) {
 	format := usage.AGYGoogle
-	if p.Provider == "anthropic" {
+	if p.Scope.Backend == "opencode" {
+		format = usage.OpenCodeAssistant
+	} else if p.Provider == "anthropic" {
 		format = usage.AGYAnthropic
 	}
 	b := usage.NativeBinding{Scope: p.Scope, Provider: p.Provider, Version: p.Version, Format: format, BillingMode: p.Billing}
 	var frames []usage.NativeFrame
-	for line := range bytes.SplitSeq(data[:len(data)-1], []byte{'\n'}) {
+	// An empty stream still goes through Decode to authenticate its native seal.
+	for line := range bytes.Lines(data) {
+		line = line[:len(line)-1]
 		var frame struct {
 			AtMS      int64
 			Data      json.RawMessage
@@ -263,22 +381,25 @@ func (h usageHost) decodeNative(p usagePacket, data []byte) (usage.Accounting, e
 		}
 		frames = append(frames, usage.NativeFrame{AtMS: frame.AtMS, Data: frame.Data, BilledUSD: frame.BilledUSD})
 	}
-	decoded, err := (usage.NativeAdapter{Producer: h.producer, Host: h.host}).Decode(b, frames, p.NativeSeal)
+	decoded, err := (usage.NativeAdapter{Producer: h.producer, Host: h.host, Tariffs: tariffs}).Decode(b, frames, p.NativeSeal)
 	if err != nil {
 		return usage.Accounting{}, usage.ErrUntrusted
 	}
 	t := decoded.Totals
-	a := usage.UnknownAccounting()
+	var tokens usage.Tokens
 	if t.Records != 0 && t.KnownTokenRecords == t.Records {
-		a.Tokens = usage.Tokens{Known: true, In: t.InputTokens, Out: t.OutputTokens}
+		tokens = usage.Tokens{Known: true, In: t.InputTokens, Out: t.OutputTokens}
 		if t.KnownCacheRecords == t.Records {
-			a.Tokens.CacheKnown, a.Tokens.Cached, a.Tokens.CacheWrite = true, t.CacheReadTokens, t.CacheWriteTokens
+			tokens.CacheKnown, tokens.Cached, tokens.CacheWrite = true, t.CacheReadTokens, t.CacheWriteTokens
 		}
 	}
-	if t.Records != 0 && t.KnownCostRecords == t.Records {
-		a.Cost = usage.Cost{Known: true, Micro: t.CostMicro, Source: usage.SourceProvider}
+	var costs usageCosts
+	for _, record := range decoded.Records {
+		if err := costs.add(record.Accounting.Cost); err != nil {
+			return usage.Accounting{}, err
+		}
 	}
-	return a, a.Validate()
+	return costs.accounting(tokens)
 }
 
 // Sidecars are create-once, bounded and private. Never follow links (including
@@ -290,15 +411,23 @@ func readPrivate(path string, limit int64, dst any) error {
 	}
 	f := os.NewFile(uintptr(fd), path)
 	defer f.Close()
-	var st, after unix.Stat_t
-	if unix.Fstat(fd, &st) != nil || st.Mode != unix.S_IFREG|0600 || st.Uid != uint32(os.Geteuid()) || st.Nlink != 1 || st.Size <= 0 || st.Size > limit {
-		return usage.ErrUntrusted
-	}
-	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil || int64(len(raw)) != st.Size || unix.Lstat(path, &after) != nil || after.Dev != st.Dev || after.Ino != st.Ino || after.Ctim != st.Ctim || strict.Decode(raw, dst) != nil {
+	raw, err := privateBytes(f, limit)
+	if err != nil || strict.Decode(raw, dst) != nil {
 		return usage.ErrUntrusted
 	}
 	return nil
+}
+
+func privateBytes(f *os.File, limit int64) ([]byte, error) {
+	var st, after unix.Stat_t
+	if unix.Fstat(int(f.Fd()), &st) != nil || st.Mode != unix.S_IFREG|0600 || st.Uid != uint32(os.Geteuid()) || st.Nlink != 1 || st.Size > limit {
+		return nil, usage.ErrUntrusted
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || int64(len(raw)) != st.Size || unix.Lstat(f.Name(), &after) != nil || after.Dev != st.Dev || after.Ino != st.Ino || after.Ctim != st.Ctim {
+		return nil, usage.ErrUntrusted
+	}
+	return raw, nil
 }
 
 // A running controller and a restarting reconciler must never race to
@@ -407,9 +536,7 @@ func startUsage(ctx context.Context, t ticket, home string) (*usageCapture, erro
 		return nil, usage.ErrUntrusted
 	}
 	c := &usageCapture{usageHost: h, open: p}
-	// Reserve each isolated native session exactly once, including across
-	// concurrent launches and restarts. A resumed prefix can predate the run.
-	if saveUsage(c.claimPath(), usageHash(p)) != nil || saveUsage(c.path()+".meta", p) != nil {
+	if c.reserve() != nil {
 		return nil, usage.ErrUntrusted
 	}
 	return c, nil
@@ -417,6 +544,114 @@ func startUsage(ctx context.Context, t ticket, home string) (*usageCapture, erro
 
 func (c usageCapture) claimPath() string {
 	return filepath.Join(c.dir, "session-"+usageHash([2]string{c.open.Scope.Backend, c.open.Scope.Session}))
+}
+
+// The session index is append-only: never rename the inode holding the lock.
+// Each signed reservation commits the open packet and its provisional scope.
+// The matching immutable .usage record, published under the same lock, is the
+// sole authoritative EndMS. A crash cannot turn a reservation into a close.
+type sessionClaims struct {
+	*os.File
+	last  usage.Record
+	found bool
+	size  int
+}
+
+func (c usageCapture) lockClaims(create bool) (*sessionClaims, error) {
+	path := c.claimPath()
+	how := unix.OpenHow{Flags: unix.O_RDWR | unix.O_APPEND | unix.O_CLOEXEC | unix.O_NONBLOCK, Resolve: unix.RESOLVE_NO_SYMLINKS}
+	if create {
+		how.Flags |= unix.O_CREAT | unix.O_EXCL
+		how.Mode = 0600
+	}
+	fd, err := unix.Openat2(unix.AT_FDCWD, path, &how)
+	fresh := create && err == nil
+	if create && errors.Is(err, unix.EEXIST) {
+		how.Flags &^= unix.O_CREAT | unix.O_EXCL
+		how.Mode = 0
+		fd, err = unix.Openat2(unix.AT_FDCWD, path, &how)
+	}
+	if err != nil {
+		return nil, usage.ErrUntrusted
+	}
+	claims := &sessionClaims{File: os.NewFile(uintptr(fd), path)}
+	// A competing reservation loses immediately. Give the first creator,
+	// readers and the sealing writer bounded time to finish a short index I/O
+	// race. Never hold this lock while waiting for the exporter.
+	deadline := time.Now().Add(usageFlush)
+	for {
+		err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
+		if !errors.Is(err, unix.EWOULDBLOCK) || create && !fresh || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err != nil || claims.read(c, fresh) != nil {
+		claims.Close()
+		return nil, usage.ErrUntrusted
+	}
+	return claims, nil
+}
+
+func (s *sessionClaims) read(c usageCapture, fresh bool) error {
+	raw, err := privateBytes(s.File, usage.MaxJSONLRecordBytes)
+	if err != nil || (len(raw) == 0) != fresh || len(raw) > 0 && raw[len(raw)-1] != '\n' {
+		return usage.ErrUntrusted
+	}
+	s.size = len(raw)
+	want := c.open.Scope
+	for line := range bytes.Lines(raw) {
+		var r usage.Record
+		if len(line) > usageSidecarMax || strict.Decode(line, &r) != nil || len(r.ID) != 64 || c.host.VerifyRecord(r) != nil ||
+			r.Scope.Session != want.Session || r.Scope.Backend != want.Backend || !usageRunID.MatchString(r.Scope.RunID) ||
+			s.last.ID != "" && (r.Scope.StartMS <= s.last.Scope.StartMS || r.Scope.StartOffset <= s.last.Scope.StartOffset) {
+			return usage.ErrUntrusted
+		}
+		if r.Scope.LaunchNonce == want.LaunchNonce {
+			if r.Scope != want || r.ID != usageHash(c.open) || s.found {
+				return usage.ErrScope
+			}
+			s.found = true
+		}
+		s.last = r
+	}
+	return nil
+}
+
+func (c usageCapture) reserve() error {
+	claims, err := c.lockClaims(true)
+	if err != nil {
+		return err
+	}
+	defer claims.Close()
+	scope := c.open.Scope
+	if claims.found {
+		return usage.ErrScope
+	}
+	if prev := claims.last; prev.ID != "" {
+		closed, err := c.signedReceipt(prev.Scope, prev.ID, nil)
+		// Windows are inclusive; even touching endpoints overlap. A later
+		// timestamp alone is insufficient without an advancing native offset.
+		if err != nil || scope.StartMS <= closed.Scope.EndMS || scope.StartOffset <= closed.Scope.StartOffset {
+			return usage.ErrScope
+		}
+	}
+	r, err := c.host.SignRecord(usageHash(c.open), scope, usage.UnknownAccounting())
+	if err != nil {
+		return err
+	}
+	line, err := json.Marshal(r)
+	if err != nil || claims.size+len(line)+1 > usage.MaxJSONLRecordBytes {
+		return usage.ErrUntrusted
+	}
+	// A reused run ID must fail before it can leave a blocking reservation.
+	if err := saveUsage(c.path()+".meta", c.open); err != nil {
+		return err
+	}
+	if _, err := claims.Write(append(line, '\n')); err != nil {
+		return err
+	}
+	return claims.Sync()
 }
 
 func loadUsage(id, nonce string) (*usageCapture, error) {
@@ -430,25 +665,39 @@ func loadUsage(id, nonce string) (*usageCapture, error) {
 		return nil, usage.ErrUntrusted
 	}
 	c := &usageCapture{usageHost: h, open: p}
-	var claim string
-	if readPrivate(c.claimPath(), usageSidecarMax, &claim) != nil || claim != usageHash(p) {
+	claims, err := c.lockClaims(false)
+	if err != nil {
+		return nil, err
+	}
+	defer claims.Close()
+	if !claims.found {
 		return nil, usage.ErrUntrusted
+	}
+	if claims.last.Scope != p.Scope {
+		// Never re-open a retired launch if its receipt disappeared.
+		if _, err := c.receipt(nil); err != nil {
+			return nil, usage.ErrUntrusted
+		}
 	}
 	return c, nil
 }
 
-func (c usageCapture) receipt(terminal *binding) (usage.Accounting, error) {
+func (h usageHost) signedReceipt(want usage.Scope, openHash string, terminal *binding) (usage.Record, error) {
 	var r usage.Record
-	if err := readPrivate(c.path(), usageSidecarMax, &r); err != nil {
-		return usage.Accounting{}, err
+	if err := readPrivate(filepath.Join(h.dir, want.RunID+".usage"), usageSidecarMax, &r); err != nil {
+		return usage.Record{}, err
 	}
-	want := c.open.Scope
 	want.EndMS = r.Scope.EndMS
-	terminalHash, ok := strings.CutPrefix(r.ID, "interactive-v1:"+usageHash(c.open)+":")
-	if !ok || len(terminalHash) != 64 || terminal != nil && terminalHash != usageHash(*terminal) || r.Scope != want || c.host.VerifyRecord(r) != nil {
-		return usage.Accounting{}, usage.ErrUntrusted
+	terminalHash, ok := strings.CutPrefix(r.ID, "interactive-v1:"+openHash+":")
+	if !ok || len(terminalHash) != 64 || terminal != nil && terminalHash != usageHash(*terminal) || r.Scope != want || h.host.VerifyRecord(r) != nil {
+		return usage.Record{}, usage.ErrUntrusted
 	}
-	return r.Accounting, nil
+	return r, nil
+}
+
+func (c usageCapture) receipt(terminal *binding) (usage.Accounting, error) {
+	r, err := c.signedReceipt(c.open.Scope, usageHash(c.open), terminal)
+	return r.Accounting, err
 }
 
 // Only after an attested terminal exit. A cancelled job's context cannot
@@ -475,7 +724,15 @@ func (c usageCapture) seal(b binding) (usage.Accounting, error) {
 		return usage.Accounting{}, usage.ErrUntrusted
 	}
 	r, err := c.host.SignRecord("interactive-v1:"+usageHash(c.open)+":"+usageHash(b), p.Scope, a)
-	if err != nil || saveUsage(c.path(), r) != nil {
+	if err != nil {
+		return usage.Accounting{}, usage.ErrUntrusted
+	}
+	claims, err := c.lockClaims(false)
+	if err != nil {
+		return usage.Accounting{}, err
+	}
+	defer claims.Close()
+	if !claims.found || claims.last.Scope != c.open.Scope || saveUsage(c.path(), r) != nil {
 		return usage.Accounting{}, usage.ErrUntrusted
 	}
 	return a, nil

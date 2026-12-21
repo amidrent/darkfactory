@@ -141,7 +141,7 @@ func PiModelSpec(s Seat) string {
 }
 
 func (s Seat) Interactive() bool {
-	return s.Valid() && slices.Contains([]string{"codex", "devin", "pi", "agy"}, s.Provider)
+	return s.Valid() && slices.Contains([]string{"codex", "devin", "pi", "agy", "opencode"}, s.Provider)
 }
 func (c Interactive) forSeat(s Seat) Interactive {
 	if m, ok := c.Machines[s.Provider]; ok {
@@ -159,8 +159,8 @@ func (c Interactive) CanLaunch(role, profile string, seat Seat) bool {
 	if c.ExternalSandbox {
 		return true
 	}
-	// Neither native client has a local sandbox for Simplify reviews.
-	if isSimplifyReview(role) && (seat.Provider == "agy" || seat.Provider == "devin") {
+	// These native clients have no local sandbox for Simplify reviews.
+	if isSimplifyReview(role) && (seat.Provider == "agy" || seat.Provider == "devin" || seat.Provider == "opencode") {
 		return false
 	}
 	return profile != book.ProfileHardened || seat.Provider != "pi"
@@ -190,39 +190,40 @@ var terminalID = regexp.MustCompile("^t[0-9a-z]+$")
 type launch struct {
 	Machine, Dir, Tab, Root, Mode string
 	Argv                          []string
+	Backend                       string `json:",omitempty"` // actual client selected by newLaunch, not the requested seat
 	ConfinedGit                   bool   `json:",omitempty"`
 	GitPin                        string `json:",omitempty"` // private restart fence, never sent to Core
 	Created                       int64
 	catalogRelease                string // launch-time pin for confined Stage 5 reviewers
 }
 
-// usageRoute describes the executable we will actually start, not the seat
-// that selected it. In particular a Codex seat can be a direct Pi process,
-// either Pi wrapper, or a persistent model alias. Never inspect prompt text.
+// The resolver pins the client together with the executable, mode and model
+// selector in the launch digest. A configured wrapper need not have a stock name.
 func (l launch) usageRoute(seat Seat) (backend, provider, model string) {
-	if len(l.Argv) < 4 {
+	if len(l.Argv) < 4 || l.Argv[0] == "" || !seat.Interactive() ||
+		l.Backend != seat.Provider && !(seat.Provider == "codex" && l.Backend == "pi") {
 		return "", "", ""
 	}
-	bin := filepath.Base(l.Argv[0])
-	switch l.Mode {
-	case AgyModeInteractivePersist:
-		if bin == "agy" && l.Argv[1] == "--model" && l.Argv[2] == AgyCLIModel(seat.Model) {
+	switch l.Backend {
+	case "agy":
+		if l.Mode == AgyModeInteractivePersist && l.Argv[1] == "--model" && l.Argv[2] == AgyCLIModel(seat.Model) {
 			return "agy", seat.Family, l.Argv[2]
 		}
-	case AgyModeHeadlessPersist:
-		if bin == "agy-persist" && len(l.Argv) > 8 && l.Argv[1] == "run" && l.Argv[6] == "--model" && l.Argv[7] == AgyCLIModel(seat.Model) {
+		if l.Mode == AgyModeHeadlessPersist && len(l.Argv) > 8 && l.Argv[1] == "run" && l.Argv[6] == "--model" && l.Argv[7] == AgyCLIModel(seat.Model) {
 			return "agy", seat.Family, l.Argv[7]
 		}
-	case "":
-		if bin == "codex" && l.Argv[1] == "--model" && l.Argv[2] == seat.Model {
-			return "codex", seat.Family, l.Argv[2]
+	case "codex":
+		if l.Mode == "" && l.Argv[1] == "--model" && l.Argv[2] == seat.Model {
+			return "codex", seat.Family, seat.Model
 		}
-		if bin == "pi" {
-			return l.piUsageRoute()
+	case "opencode":
+		if l.Mode == "" && l.Argv[1] == "--model" && l.Argv[2] == seat.Family+"/"+seat.Model {
+			return "opencode", seat.Family, seat.Model
 		}
-	case CodexModePi, CodexModePiRunner, CodexModePiPersistent:
-		if bin == l.Mode || l.Mode == CodexModePiPersistent && (bin == "pi" || bin == "pi-runner") {
-			return l.piUsageRoute()
+	case "pi":
+		switch l.Mode {
+		case "", CodexModePi, CodexModePiRunner, CodexModePiPersistent:
+			return l.piUsageRoute(seat)
 		}
 	}
 	return "", "", ""
@@ -240,7 +241,7 @@ func newLaunch(j Job, cfg Interactive) (*launch, error) {
 		"teamlead": "Тимлид", "worker": "Исполнитель", "critic": "Приёмка", "spec_critic": "Спек-ревью", "arbiter": "Арбитраж",
 		"simplify_finder": "Поиск упрощений", "simplify_apply": "Упрощение", "simplify_check": "Проверка упрощений",
 	}[j.Role]
-	agent := map[string]string{"codex": "Codex", "devin": "Devin", "pi": "Pi", "agy": "AGY"}[j.Seat.Provider]
+	agent := map[string]string{"codex": "Codex", "devin": "Devin", "pi": "Pi", "agy": "AGY", "opencode": "OpenCode"}[j.Seat.Provider]
 	if role == "" || !cfg.CanLaunch(j.Role, j.Profile, j.Seat) || !regexp.MustCompile("^T[0-9]{1,12}$").MatchString(j.Task) ||
 		j.ReadOnly == IsWritableRole(j.Role) || j.MaxCostMicro != 0 || !slices.Contains([]string{"medium", "high", "xhigh", "persistent"}, j.Effort) ||
 		cfg.ExternalSandbox && cfg.Machine == "" {
@@ -310,12 +311,15 @@ func newLaunch(j Job, cfg Interactive) (*launch, error) {
 		effort = "xhigh"
 	}
 	argv := []string{j.Seat.Provider, "--model", j.Seat.Model}
-	launchMode := agyMode
+	launchMode, backend := agyMode, j.Seat.Provider
 	switch j.Seat.Provider {
 	case "codex":
 		route, piBin, err := resolveCodexRoute(j, cfg)
 		if err != nil {
 			return nil, book.ErrDenied
+		}
+		if route != codexRouteNative {
+			backend = "pi"
 		}
 		switch route {
 		case codexRoutePiWrapper:
@@ -358,6 +362,9 @@ func newLaunch(j Job, cfg Interactive) (*launch, error) {
 			}
 			argv = append(argv, "--", prompt)
 		}
+	case "opencode":
+		argv[2] = j.Seat.Family + "/" + j.Seat.Model
+		argv = append(argv, "--prompt", prompt)
 	case "devin":
 		base := map[string]string{"swe-2.1": "swe-2-1", "claude-opus-5.5": "claude-opus-5-5"}[j.Seat.Model]
 		argv[2] = base + "-" + effort
@@ -442,7 +449,7 @@ func newLaunch(j Job, cfg Interactive) (*launch, error) {
 	}
 	return &launch{
 		Machine: cfg.Machine, Root: cfg.Root, Dir: j.Tree, catalogRelease: catalogRelease,
-		Tab: j.Task + " · " + agent + " · " + role, Mode: launchMode, Argv: argv,
+		Tab: j.Task + " · " + agent + " · " + role, Mode: launchMode, Argv: argv, Backend: backend,
 		ConfinedGit: !j.ReadOnly && !cfg.ExternalSandbox && (launchMode == CodexModePiPersistent ||
 			(j.Seat.Provider == "pi" && launchMode == CodexModePiRunner)),
 		Created: time.Now().UnixMilli(),
