@@ -26,7 +26,7 @@ type CodexRollout struct {
 	Records    []JSONLRecord
 	Accounting Accounting
 
-	lineStarts map[int64]struct{}
+	lineStarts []int64
 	dataLen    int64
 }
 
@@ -72,6 +72,19 @@ type codexCounters struct {
 	cacheWrite int64
 }
 
+type codexTurnEvidence struct {
+	Model             string
+	Baseline          codexCounters
+	Final             codexCounters
+	StartMS           int64
+	ContextMS         int64
+	FirstSnapshotMS   int64
+	LastSnapshotMS    int64
+	CompleteMS        int64
+	Completion        string
+	CacheWritePresent bool
+}
+
 func (c codexCounters) less(other codexCounters) bool {
 	return c.input < other.input ||
 		c.cached < other.cached ||
@@ -91,44 +104,44 @@ func subtractCodexCounters(current, baseline codexCounters) (codexCounters, erro
 	}, nil
 }
 
-func parseCodexTokenUsage(usage codexTokenUsage) (codexCounters, error) {
+func parseCodexTokenUsage(usage codexTokenUsage) (codexCounters, bool, error) {
 	input, err := parseStrictInt(usage.InputTokens, "codex total_token_usage.input_tokens")
 	if err != nil {
-		return codexCounters{}, err
+		return codexCounters{}, false, err
 	}
 	if err := checkedNonNegative(input, "codex total_token_usage.input_tokens"); err != nil {
-		return codexCounters{}, err
+		return codexCounters{}, false, err
 	}
 	cached, err := parseStrictInt(usage.CachedInputTokens, "codex total_token_usage.cached_input_tokens")
 	if err != nil {
-		return codexCounters{}, err
+		return codexCounters{}, false, err
 	}
 	if err := checkedNonNegative(cached, "codex total_token_usage.cached_input_tokens"); err != nil {
-		return codexCounters{}, err
+		return codexCounters{}, false, err
 	}
 	output, err := parseStrictInt(usage.OutputTokens, "codex total_token_usage.output_tokens")
 	if err != nil {
-		return codexCounters{}, err
+		return codexCounters{}, false, err
 	}
 	if err := checkedNonNegative(output, "codex total_token_usage.output_tokens"); err != nil {
-		return codexCounters{}, err
+		return codexCounters{}, false, err
 	}
 	cacheWrite, present, err := parseOptionalStrictInt(usage.CacheWriteInputTokens, "codex total_token_usage.cache_write_input_tokens")
 	if err != nil {
-		return codexCounters{}, err
+		return codexCounters{}, false, err
 	}
 	if present {
 		if err := checkedNonNegative(cacheWrite, "codex total_token_usage.cache_write_input_tokens"); err != nil {
-			return codexCounters{}, err
+			return codexCounters{}, false, err
 		}
 	}
 	if cached > input {
-		return codexCounters{}, malformedf("codex cached_input_tokens exceeds input_tokens")
+		return codexCounters{}, false, malformedf("codex cached_input_tokens exceeds input_tokens")
 	}
 	if cacheWrite > input-cached {
-		return codexCounters{}, malformedf("codex cache writes plus cached input exceed input_tokens")
+		return codexCounters{}, false, malformedf("codex cache writes plus cached input exceed input_tokens")
 	}
-	return codexCounters{input: input, cached: cached, output: output, cacheWrite: cacheWrite}, nil
+	return codexCounters{input: input, cached: cached, output: output, cacheWrite: cacheWrite}, present, nil
 }
 
 // DecodeCodexRollout decodes one complete native Codex rollout JSONL file. It
@@ -151,20 +164,33 @@ func DecodeCodexRollout(data []byte) (CodexRollout, error) {
 	rollout.dataLen = int64(len(data))
 
 	var (
-		firstMetaMS int64
-		sawNonMeta  bool
+		firstMetaMS         int64
+		firstMetaSessionRef string
+		parentMetaSeen      bool
+		sawNonMeta          bool
 
-		activeTurn        string
-		activeModel       string
-		activeStartOffset int64
-		activeHasSnapshot bool
-		activeBaseline    codexCounters
-		activeLast        codexCounters
-		activeLastMS      int64
-		activeEndOffset   int64
+		activeTurn                   string
+		activeModel                  string
+		activeStartOffset            int64
+		activeEndOffset              int64
+		activeStartMS                int64
+		activeMinMS                  int64
+		activeMaxMS                  int64
+		activeContextMS              int64
+		activeCompleteMS             int64
+		activeFirstSnapshotMS        int64
+		activeHasSnapshot            bool
+		activeBaseline               codexCounters
+		activeLast                   codexCounters
+		activeLastMS                 int64
+		activeFinalCacheWritePresent bool
+		activeCompletion             string
 
-		lastTotal    codexCounters
-		hasLastTotal bool
+		lastTotal     codexCounters
+		hasLastTotal  bool
+		hasCacheWrite bool
+
+		completedTurns = make(map[string]codexTurnEvidence)
 	)
 	seen := make(map[string]JSONLRecord)
 
@@ -180,13 +206,31 @@ func DecodeCodexRollout(data []byte) (CodexRollout, error) {
 		return nil
 	}
 
+	resetActive := func() {
+		activeTurn = ""
+		activeModel = ""
+		activeStartOffset = 0
+		activeEndOffset = 0
+		activeStartMS = 0
+		activeMinMS = 0
+		activeMaxMS = 0
+		activeContextMS = 0
+		activeCompleteMS = 0
+		activeFirstSnapshotMS = 0
+		activeHasSnapshot = false
+		activeBaseline = codexCounters{}
+		activeLast = codexCounters{}
+		activeLastMS = 0
+		activeFinalCacheWritePresent = false
+		activeCompletion = ""
+	}
+
 	closeTurn := func() error {
 		if activeTurn == "" {
 			return nil
 		}
 		if !activeHasSnapshot {
-			activeTurn = ""
-			activeModel = ""
+			resetActive()
 			return nil
 		}
 		if activeModel == "" {
@@ -195,6 +239,25 @@ func DecodeCodexRollout(data []byte) (CodexRollout, error) {
 		delta, err := subtractCodexCounters(activeLast, activeBaseline)
 		if err != nil {
 			return err
+		}
+		evidence := codexTurnEvidence{
+			Model:             activeModel,
+			Baseline:          activeBaseline,
+			Final:             activeLast,
+			StartMS:           activeStartMS,
+			ContextMS:         activeContextMS,
+			FirstSnapshotMS:   activeFirstSnapshotMS,
+			LastSnapshotMS:    activeLastMS,
+			CompleteMS:        activeCompleteMS,
+			Completion:        activeCompletion,
+			CacheWritePresent: activeFinalCacheWritePresent,
+		}
+		if previous, ok := completedTurns[activeTurn]; ok {
+			if previous == evidence {
+				resetActive()
+				return nil
+			}
+			return fmt.Errorf("%w: conflicting codex turn %q", ErrDuplicateConflict, activeTurn)
 		}
 		tokens := Tokens{
 			Known:      true,
@@ -221,6 +284,8 @@ func DecodeCodexRollout(data []byte) (CodexRollout, error) {
 			Model:       activeModel,
 			Provider:    "codex",
 			TimestampMS: activeLastMS,
+			StartMS:     activeMinMS,
+			EndMS:       activeMaxMS,
 			StartOffset: activeStartOffset,
 			EndOffset:   activeEndOffset,
 			Accounting:  accounting,
@@ -228,9 +293,8 @@ func DecodeCodexRollout(data []byte) (CodexRollout, error) {
 		if err := addRecord(record); err != nil {
 			return err
 		}
-		activeTurn = ""
-		activeModel = ""
-		activeHasSnapshot = false
+		completedTurns[activeTurn] = evidence
+		resetActive()
 		return nil
 	}
 
@@ -255,6 +319,9 @@ func DecodeCodexRollout(data []byte) (CodexRollout, error) {
 			if len(bytes.TrimSpace(env.Payload)) == 0 || string(bytes.TrimSpace(env.Payload)) == "null" {
 				return CodexRollout{}, malformedf("codex session_meta on line %d lacks payload", line.number)
 			}
+			if err := validateJSONObjectKeys(env.Payload, "codex session_meta payload"); err != nil {
+				return CodexRollout{}, fmt.Errorf("%w (line %d)", err, line.number)
+			}
 			var meta codexSessionMeta
 			if err := json.Unmarshal(env.Payload, &meta); err != nil {
 				return CodexRollout{}, malformedf("invalid codex session_meta on line %d", line.number)
@@ -278,21 +345,30 @@ func DecodeCodexRollout(data []byte) (CodexRollout, error) {
 				rollout.SessionID = meta.ID
 				rollout.CLIVersion = meta.CLIVersion
 				firstMetaMS = metaMS
+				firstMetaSessionRef = meta.SessionID
 			} else {
 				if meta.CLIVersion != rollout.CLIVersion {
 					return CodexRollout{}, untrustedf("mixed codex cli versions on line %d", line.number)
 				}
 				// A forked subagent rollout may carry its parent's metadata
-				// immediately after the rollout header. Anything newer or
-				// non-contiguous is a mixed/overlapping session.
-				if meta.ID != rollout.SessionID && metaMS > firstMetaMS {
-					return CodexRollout{}, untrustedf("mixed codex session metadata on line %d", line.number)
+				// immediately after the rollout header, but only when line 0
+				// explicitly names that parent session and the parent record is
+				// strictly older. Any unrelated, equal-time or repeated
+				// session_meta is a mixed/overlapping session.
+				if parentMetaSeen || firstMetaSessionRef == "" ||
+					meta.ID != firstMetaSessionRef || meta.ID == rollout.SessionID ||
+					metaMS >= firstMetaMS {
+					return CodexRollout{}, untrustedf("unrelated, equal-time or ambiguous codex session_meta on line %d", line.number)
 				}
+				parentMetaSeen = true
 			}
 		case "event_msg":
 			sawNonMeta = true
 			if len(bytes.TrimSpace(env.Payload)) == 0 || string(bytes.TrimSpace(env.Payload)) == "null" {
 				return CodexRollout{}, malformedf("codex event_msg on line %d lacks payload", line.number)
+			}
+			if err := validateJSONObjectKeys(env.Payload, "codex event_msg payload"); err != nil {
+				return CodexRollout{}, fmt.Errorf("%w (line %d)", err, line.number)
 			}
 			var event codexEventMsg
 			if err := json.Unmarshal(env.Payload, &event); err != nil {
@@ -303,17 +379,29 @@ func DecodeCodexRollout(data []byte) (CodexRollout, error) {
 				if err := validateIdentifier("codex turn id", event.TurnID, maxIdentifierLen); err != nil {
 					return CodexRollout{}, err
 				}
-				if _, err := parseTimestampMS("codex task_started", env.Timestamp); err != nil {
+				tsMS, err := parseTimestampMS("codex task_started", env.Timestamp)
+				if err != nil {
 					return CodexRollout{}, err
 				}
-				if err := closeTurn(); err != nil {
-					return CodexRollout{}, err
+				if activeTurn != "" {
+					return CodexRollout{}, untrustedf("overlapping codex task_started for turn %q while turn %q is active", event.TurnID, activeTurn)
 				}
 				activeTurn = event.TurnID
 				activeModel = ""
 				activeStartOffset = line.start
+				activeEndOffset = line.end
+				activeStartMS = tsMS
+				activeMinMS = tsMS
+				activeMaxMS = tsMS
+				activeContextMS = 0
+				activeCompleteMS = 0
+				activeFirstSnapshotMS = 0
 				activeHasSnapshot = false
-				if hasLastTotal {
+				activeFinalCacheWritePresent = false
+				activeCompletion = ""
+				if previous, ok := completedTurns[event.TurnID]; ok {
+					activeBaseline = previous.Baseline
+				} else if hasLastTotal {
 					activeBaseline = lastTotal
 				} else {
 					activeBaseline = codexCounters{}
@@ -325,12 +413,27 @@ func DecodeCodexRollout(data []byte) (CodexRollout, error) {
 				if activeTurn == "" || event.TurnID != activeTurn {
 					return CodexRollout{}, untrustedf("codex %s does not match active turn", event.Type)
 				}
+				tsMS, err := parseTimestampMS("codex "+event.Type, env.Timestamp)
+				if err != nil {
+					return CodexRollout{}, err
+				}
+				activeCompleteMS = tsMS
+				activeCompletion = event.Type
+				if tsMS < activeMinMS {
+					activeMinMS = tsMS
+				}
+				if tsMS > activeMaxMS {
+					activeMaxMS = tsMS
+				}
+				activeEndOffset = line.end
 				if err := closeTurn(); err != nil {
 					return CodexRollout{}, err
 				}
 			case "token_count":
-				if event.TurnID != "" && event.TurnID != activeTurn {
-					return CodexRollout{}, untrustedf("codex token_count turn does not match active turn")
+				if event.TurnID != "" {
+					if activeTurn == "" || event.TurnID != activeTurn {
+						return CodexRollout{}, untrustedf("codex token_count turn does not match active turn")
+					}
 				}
 				infoRaw := bytes.TrimSpace(event.Info)
 				if len(infoRaw) == 0 || string(infoRaw) == "null" {
@@ -347,6 +450,9 @@ func DecodeCodexRollout(data []byte) (CodexRollout, error) {
 				if err != nil {
 					return CodexRollout{}, err
 				}
+				if err := validateJSONObjectKeys(infoRaw, "codex token_count info"); err != nil {
+					return CodexRollout{}, fmt.Errorf("%w (line %d)", err, line.number)
+				}
 				var info codexTokenInfo
 				if err := json.Unmarshal(infoRaw, &info); err != nil {
 					return CodexRollout{}, malformedf("invalid codex token_count info on line %d", line.number)
@@ -355,32 +461,48 @@ func DecodeCodexRollout(data []byte) (CodexRollout, error) {
 				if len(totalRaw) == 0 || string(totalRaw) == "null" {
 					return CodexRollout{}, malformedf("codex token_count on line %d lacks total_token_usage", line.number)
 				}
+				if err := validateJSONObjectKeys(totalRaw, "codex total_token_usage"); err != nil {
+					return CodexRollout{}, fmt.Errorf("%w (line %d)", err, line.number)
+				}
 				var usage codexTokenUsage
 				if err := json.Unmarshal(totalRaw, &usage); err != nil {
 					return CodexRollout{}, malformedf("invalid codex total_token_usage on line %d", line.number)
 				}
-				current, err := parseCodexTokenUsage(usage)
+				current, cacheWritePresent, err := parseCodexTokenUsage(usage)
 				if err != nil {
 					return CodexRollout{}, err
 				}
+				if hasCacheWrite && !cacheWritePresent {
+					return CodexRollout{}, untrustedf("codex cache_write_input_tokens omitted after being present")
+				}
+				if cacheWritePresent {
+					hasCacheWrite = true
+				}
 				if !activeHasSnapshot {
+					// A rollout segment retains one monotonic cumulative baseline.
+					// Any decrease in any counter is rejected; a reset requires a
+					// distinct bound rollout segment.
 					if hasLastTotal && current.less(lastTotal) {
-						// A counter reset is only accepted at a new bound turn
-						// segment; start that segment from zero.
-						activeBaseline = codexCounters{}
-					} else {
-						activeBaseline = lastTotal
+						return CodexRollout{}, untrustedf("nonmonotonic codex cumulative counters")
 					}
 					if current.less(activeBaseline) {
 						return CodexRollout{}, untrustedf("nonmonotonic codex cumulative counters")
 					}
 					activeHasSnapshot = true
+					activeFirstSnapshotMS = tsMS
 				} else if current.less(activeLast) {
 					return CodexRollout{}, untrustedf("nonmonotonic codex cumulative counters")
 				}
+				activeFinalCacheWritePresent = cacheWritePresent
 				activeLast = current
 				activeLastMS = tsMS
 				activeEndOffset = line.end
+				if tsMS < activeMinMS {
+					activeMinMS = tsMS
+				}
+				if tsMS > activeMaxMS {
+					activeMaxMS = tsMS
+				}
 				lastTotal = current
 				hasLastTotal = true
 			}
@@ -388,6 +510,9 @@ func DecodeCodexRollout(data []byte) (CodexRollout, error) {
 			sawNonMeta = true
 			if len(bytes.TrimSpace(env.Payload)) == 0 || string(bytes.TrimSpace(env.Payload)) == "null" {
 				return CodexRollout{}, malformedf("codex turn_context on line %d lacks payload", line.number)
+			}
+			if err := validateJSONObjectKeys(env.Payload, "codex turn_context payload"); err != nil {
+				return CodexRollout{}, fmt.Errorf("%w (line %d)", err, line.number)
 			}
 			var ctx codexTurnContext
 			if err := json.Unmarshal(env.Payload, &ctx); err != nil {
@@ -405,7 +530,18 @@ func DecodeCodexRollout(data []byte) (CodexRollout, error) {
 			if activeModel != "" && activeModel != ctx.Model {
 				return CodexRollout{}, untrustedf("codex turn model changed within one turn")
 			}
+			tsMS, err := parseTimestampMS("codex turn_context", env.Timestamp)
+			if err != nil {
+				return CodexRollout{}, err
+			}
 			activeModel = ctx.Model
+			activeContextMS = tsMS
+			if tsMS < activeMinMS {
+				activeMinMS = tsMS
+			}
+			if tsMS > activeMaxMS {
+				activeMaxMS = tsMS
+			}
 		default:
 			// response_item, token_usage_record, world_state and other records
 			// are not usage sources and never contribute counters.
@@ -431,5 +567,5 @@ func DecodeCodexRollout(data []byte) (CodexRollout, error) {
 // Turns before StartOffset belong to earlier launches and are excluded, while
 // their cumulative totals still establish the pre-turn baseline.
 func (r CodexRollout) Bind(scope Scope) (ScopedJSONL, error) {
-	return bindJSONLRecords(r.Records, scope, r.SessionID, r.lineStarts, r.dataLen)
+	return bindJSONLRecords(r.Records, scope, "codex", r.SessionID, r.lineStarts, r.dataLen)
 }

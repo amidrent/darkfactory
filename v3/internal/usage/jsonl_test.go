@@ -2,6 +2,7 @@ package usage
 
 import (
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -14,7 +15,6 @@ const (
 	jsonlT4 = "2026-01-01T00:00:04.000Z"
 	jsonlT5 = "2026-01-01T00:00:05.000Z"
 	jsonlT6 = "2026-01-01T00:00:06.000Z"
-	jsonlT7 = "2026-01-01T00:00:07.000Z"
 )
 
 func jsonlDoc(lines ...string) string {
@@ -42,12 +42,12 @@ func jsonlOffset(t *testing.T, doc, marker string) int64 {
 	return int64(idx)
 }
 
-func jsonlTestScope(session, model string, startOffset, startMS, endMS int64) Scope {
+func jsonlTestScope(backend, session, model string, startOffset, startMS, endMS int64) Scope {
 	return Scope{
 		RunID:       "run-jsonl-1",
 		Attempt:     1,
 		LaunchNonce: "nonce-jsonl-1",
-		Backend:     "resolved",
+		Backend:     backend,
 		Model:       model,
 		Session:     session,
 		StartOffset: startOffset,
@@ -84,29 +84,7 @@ func piHeader(id string) string {
 }
 
 func piAssistant(id, model, provider, ts string, input, output, cacheRead, cacheWrite int64) string {
-	return `{"type":"message","id":"` + id + `","timestamp":"` + ts + `","message":{"role":"assistant","model":"` + model + `","provider":"` + provider + `","usage":{"input":` + jsonlInt(input) + `,"output":` + jsonlInt(output) + `,"cacheRead":` + jsonlInt(cacheRead) + `,"cacheWrite":` + jsonlInt(cacheWrite) + `,"reasoning":7,"totalTokens":999,"cost":{"total":12.34}}}}`
-}
-
-func jsonlInt(v int64) string {
-	if v == 0 {
-		return "0"
-	}
-	negative := v < 0
-	if negative {
-		v = -v
-	}
-	var buf [20]byte
-	i := len(buf)
-	for v > 0 {
-		i--
-		buf[i] = byte('0' + v%10)
-		v /= 10
-	}
-	if negative {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
+	return `{"type":"message","id":"` + id + `","timestamp":"` + ts + `","message":{"role":"assistant","model":"` + model + `","provider":"` + provider + `","usage":{"input":` + strconv.FormatInt(input, 10) + `,"output":` + strconv.FormatInt(output, 10) + `,"cacheRead":` + strconv.FormatInt(cacheRead, 10) + `,"cacheWrite":` + strconv.FormatInt(cacheWrite, 10) + `,"reasoning":7,"totalTokens":999,"cost":{"total":12.34}}}}`
 }
 
 func TestDecodePiJSONLNormalizesAssistantUsage(t *testing.T) {
@@ -298,7 +276,7 @@ func TestDecodePiJSONLScopeBindingAndResumedTurns(t *testing.T) {
 		t.Fatalf("DecodePiJSONL: %v", err)
 	}
 	secondOffset := jsonlOffset(t, log, `{"type":"message","id":"e2"`)
-	scope := jsonlTestScope("session-pi-scope", "model-alpha", secondOffset, jsonlTimeMS(t, jsonlT4), jsonlTimeMS(t, jsonlT5))
+	scope := jsonlTestScope("pi", "session-pi-scope", "model-alpha", secondOffset, jsonlTimeMS(t, jsonlT4), jsonlTimeMS(t, jsonlT5))
 	bound, err := session.Bind(scope)
 	if err != nil {
 		t.Fatalf("Bind: %v", err)
@@ -308,14 +286,14 @@ func TestDecodePiJSONLScopeBindingAndResumedTurns(t *testing.T) {
 	}
 	assertJSONLTokens(t, bound.Accounting.Tokens, 24, 2, 3, 1)
 
-	allScope := jsonlTestScope("session-pi-scope", "model-alpha", 0, jsonlTimeMS(t, jsonlT2), jsonlTimeMS(t, jsonlT5))
+	allScope := jsonlTestScope("pi", "session-pi-scope", "model-alpha", 0, jsonlTimeMS(t, jsonlT2), jsonlTimeMS(t, jsonlT5))
 	allBound, err := session.Bind(allScope)
 	if err != nil {
 		t.Fatalf("Bind all: %v", err)
 	}
 	assertJSONLTokens(t, allBound.Accounting.Tokens, 34, 3, 3, 1)
 
-	emptyScope := jsonlTestScope("session-pi-scope", "model-alpha", int64(len(log)), jsonlTimeMS(t, jsonlT4), jsonlTimeMS(t, jsonlT5))
+	emptyScope := jsonlTestScope("pi", "session-pi-scope", "model-alpha", int64(len(log)), jsonlTimeMS(t, jsonlT4), jsonlTimeMS(t, jsonlT5))
 	emptyBound, err := session.Bind(emptyScope)
 	if err != nil {
 		t.Fatalf("Bind empty tail: %v", err)
@@ -331,33 +309,38 @@ func TestDecodePiJSONLScopeBindingAndResumedTurns(t *testing.T) {
 		want  error
 	}{
 		{
+			name:  "backend mismatch",
+			scope: jsonlTestScope("codex", "session-pi-scope", "model-alpha", 0, jsonlTimeMS(t, jsonlT2), jsonlTimeMS(t, jsonlT5)),
+			want:  ErrScope,
+		},
+		{
 			name:  "session mismatch",
-			scope: jsonlTestScope("session-pi-other", "model-alpha", 0, jsonlTimeMS(t, jsonlT2), jsonlTimeMS(t, jsonlT5)),
+			scope: jsonlTestScope("pi", "session-pi-other", "model-alpha", 0, jsonlTimeMS(t, jsonlT2), jsonlTimeMS(t, jsonlT5)),
 			want:  ErrScope,
 		},
 		{
 			name:  "model mismatch",
-			scope: jsonlTestScope("session-pi-scope", "model-other", 0, jsonlTimeMS(t, jsonlT2), jsonlTimeMS(t, jsonlT5)),
+			scope: jsonlTestScope("pi", "session-pi-scope", "model-other", 0, jsonlTimeMS(t, jsonlT2), jsonlTimeMS(t, jsonlT5)),
 			want:  ErrScope,
 		},
 		{
 			name:  "start offset beyond log",
-			scope: jsonlTestScope("session-pi-scope", "model-alpha", int64(len(log))+1, jsonlTimeMS(t, jsonlT4), jsonlTimeMS(t, jsonlT5)),
+			scope: jsonlTestScope("pi", "session-pi-scope", "model-alpha", int64(len(log))+1, jsonlTimeMS(t, jsonlT4), jsonlTimeMS(t, jsonlT5)),
 			want:  ErrUntrusted,
 		},
 		{
 			name:  "start offset inside line",
-			scope: jsonlTestScope("session-pi-scope", "model-alpha", secondOffset+3, jsonlTimeMS(t, jsonlT4), jsonlTimeMS(t, jsonlT5)),
+			scope: jsonlTestScope("pi", "session-pi-scope", "model-alpha", secondOffset+3, jsonlTimeMS(t, jsonlT4), jsonlTimeMS(t, jsonlT5)),
 			want:  ErrUntrusted,
 		},
 		{
 			name:  "record before start time",
-			scope: jsonlTestScope("session-pi-scope", "model-alpha", 0, jsonlTimeMS(t, jsonlT4), jsonlTimeMS(t, jsonlT5)),
+			scope: jsonlTestScope("pi", "session-pi-scope", "model-alpha", 0, jsonlTimeMS(t, jsonlT4), jsonlTimeMS(t, jsonlT5)),
 			want:  ErrUntrusted,
 		},
 		{
 			name:  "record after end time",
-			scope: jsonlTestScope("session-pi-scope", "model-alpha", 0, jsonlTimeMS(t, jsonlT2), jsonlTimeMS(t, jsonlT3)),
+			scope: jsonlTestScope("pi", "session-pi-scope", "model-alpha", 0, jsonlTimeMS(t, jsonlT2), jsonlTimeMS(t, jsonlT3)),
 			want:  ErrUntrusted,
 		},
 		{
@@ -392,7 +375,7 @@ func codexTurnContextLine(turnID, model, ts string) string {
 }
 
 func codexTokenCount(ts string, input, cached, output, cacheWrite int64) string {
-	return `{"type":"event_msg","timestamp":"` + ts + `","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":` + jsonlInt(input) + `,"cached_input_tokens":` + jsonlInt(cached) + `,"output_tokens":` + jsonlInt(output) + `,"cache_write_input_tokens":` + jsonlInt(cacheWrite) + `,"total_tokens":999},"last_token_usage":{"input_tokens":1}}}}`
+	return `{"type":"event_msg","timestamp":"` + ts + `","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":` + strconv.FormatInt(input, 10) + `,"cached_input_tokens":` + strconv.FormatInt(cached, 10) + `,"output_tokens":` + strconv.FormatInt(output, 10) + `,"cache_write_input_tokens":` + strconv.FormatInt(cacheWrite, 10) + `,"total_tokens":999},"last_token_usage":{"input_tokens":1}}}}`
 }
 
 func TestDecodeCodexRolloutCumulativeTurns(t *testing.T) {
@@ -479,7 +462,7 @@ func TestDecodeCodexRolloutRepeatedSnapshotsInterleavingAndZeroDelta(t *testing.
 	assertJSONLTokens(t, rollout.Accounting.Tokens, 10, 3, 2, 0)
 }
 
-func TestDecodeCodexRolloutResetsAndNonmonotonicCounters(t *testing.T) {
+func TestDecodeCodexRolloutRejectsUnexplainedResetsAndCacheWriteDrops(t *testing.T) {
 	resetAcrossTurn := jsonlDoc(
 		codexMeta("rollout-reset", "rollout-reset", CodexCLIVersion, jsonlT0),
 		codexTaskStarted("turn-1", jsonlT1),
@@ -492,16 +475,24 @@ func TestDecodeCodexRolloutResetsAndNonmonotonicCounters(t *testing.T) {
 		codexTokenCount(jsonlT5, 70, 15, 7, 0),
 		codexTaskComplete("turn-2", jsonlT5),
 	)
-	rollout, err := DecodeCodexRollout([]byte(resetAcrossTurn))
-	if err != nil {
-		t.Fatalf("reset across bound turn should be accepted: %v", err)
+	if _, err := DecodeCodexRollout([]byte(resetAcrossTurn)); !errors.Is(err, ErrUntrusted) {
+		t.Fatalf("reset across bound turn must fail closed: %v", err)
 	}
-	if len(rollout.Records) != 2 {
-		t.Fatalf("records = %d, want 2", len(rollout.Records))
+
+	mixedCounterDecrease := jsonlDoc(
+		codexMeta("rollout-mixed", "rollout-mixed", CodexCLIVersion, jsonlT0),
+		codexTaskStarted("turn-1", jsonlT1),
+		codexTurnContextLine("turn-1", "model-alpha", jsonlT1),
+		codexTokenCount(jsonlT2, 100, 20, 10, 5),
+		codexTaskComplete("turn-1", jsonlT2),
+		codexTaskStarted("turn-2", jsonlT3),
+		codexTurnContextLine("turn-2", "model-alpha", jsonlT3),
+		codexTokenCount(jsonlT4, 150, 40, 25, 3),
+		codexTaskComplete("turn-2", jsonlT4),
+	)
+	if _, err := DecodeCodexRollout([]byte(mixedCounterDecrease)); !errors.Is(err, ErrUntrusted) {
+		t.Fatalf("mixed counter decrease error = %v", err)
 	}
-	assertJSONLTokens(t, rollout.Records[0].Accounting.Tokens, 100, 10, 20, 0)
-	assertJSONLTokens(t, rollout.Records[1].Accounting.Tokens, 70, 7, 15, 0)
-	assertJSONLTokens(t, rollout.Accounting.Tokens, 170, 17, 35, 0)
 
 	nonmonotonicWithinTurn := jsonlDoc(
 		codexMeta("rollout-bad", "rollout-bad", CodexCLIVersion, jsonlT0),
@@ -512,6 +503,115 @@ func TestDecodeCodexRolloutResetsAndNonmonotonicCounters(t *testing.T) {
 	)
 	if _, err := DecodeCodexRollout([]byte(nonmonotonicWithinTurn)); !errors.Is(err, ErrUntrusted) {
 		t.Fatalf("nonmonotonic within turn error = %v", err)
+	}
+
+	omittedCacheWrite := jsonlDoc(
+		codexMeta("rollout-drop", "rollout-drop", CodexCLIVersion, jsonlT0),
+		codexTaskStarted("turn-1", jsonlT1),
+		codexTurnContextLine("turn-1", "model-alpha", jsonlT1),
+		codexTokenCount(jsonlT2, 10, 2, 3, 1),
+		`{"type":"event_msg","timestamp":"`+jsonlT3+`","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":20,"cached_input_tokens":4,"output_tokens":5}}}}`,
+		codexTaskComplete("turn-1", jsonlT3),
+	)
+	if _, err := DecodeCodexRollout([]byte(omittedCacheWrite)); !errors.Is(err, ErrUntrusted) {
+		t.Fatalf("omitted cache_write error = %v", err)
+	}
+
+	nonzeroCacheWrite := jsonlDoc(
+		codexMeta("rollout-cachewrite", "rollout-cachewrite", CodexCLIVersion, jsonlT0),
+		codexTaskStarted("turn-1", jsonlT1),
+		codexTurnContextLine("turn-1", "model-alpha", jsonlT1),
+		codexTokenCount(jsonlT2, 20, 5, 3, 4),
+		codexTaskComplete("turn-1", jsonlT2),
+	)
+	rollout, err := DecodeCodexRollout([]byte(nonzeroCacheWrite))
+	if err != nil {
+		t.Fatalf("nonzero cache_write should decode: %v", err)
+	}
+	assertJSONLTokens(t, rollout.Accounting.Tokens, 20, 3, 5, 4)
+}
+
+func TestDecodeCodexRolloutSeparateBoundSegmentsAllowReset(t *testing.T) {
+	logA := jsonlDoc(
+		codexMeta("rollout-seg-a", "rollout-seg-a", CodexCLIVersion, jsonlT0),
+		codexTaskStarted("turn-1", jsonlT1),
+		codexTurnContextLine("turn-1", "model-alpha", jsonlT1),
+		codexTokenCount(jsonlT2, 100, 20, 10, 0),
+		codexTaskComplete("turn-1", jsonlT2),
+	)
+	logB := jsonlDoc(
+		codexMeta("rollout-seg-b", "rollout-seg-b", CodexCLIVersion, jsonlT0),
+		codexTaskStarted("turn-1", jsonlT1),
+		codexTurnContextLine("turn-1", "model-alpha", jsonlT1),
+		codexTokenCount(jsonlT2, 50, 10, 5, 0),
+		codexTaskComplete("turn-1", jsonlT2),
+	)
+	rolloutA, err := DecodeCodexRollout([]byte(logA))
+	if err != nil {
+		t.Fatalf("DecodeCodexRollout A: %v", err)
+	}
+	rolloutB, err := DecodeCodexRollout([]byte(logB))
+	if err != nil {
+		t.Fatalf("DecodeCodexRollout B: %v", err)
+	}
+	boundA, err := rolloutA.Bind(jsonlTestScope("codex", "rollout-seg-a", "model-alpha", 0, jsonlTimeMS(t, jsonlT1), jsonlTimeMS(t, jsonlT3)))
+	if err != nil {
+		t.Fatalf("Bind A: %v", err)
+	}
+	boundB, err := rolloutB.Bind(jsonlTestScope("codex", "rollout-seg-b", "model-alpha", 0, jsonlTimeMS(t, jsonlT1), jsonlTimeMS(t, jsonlT3)))
+	if err != nil {
+		t.Fatalf("Bind B: %v", err)
+	}
+	assertJSONLTokens(t, boundA.Accounting.Tokens, 100, 10, 20, 0)
+	assertJSONLTokens(t, boundB.Accounting.Tokens, 50, 5, 10, 0)
+}
+
+func TestDecodeCodexRolloutTurnReplayIdempotentAndConflict(t *testing.T) {
+	block := []string{
+		codexTaskStarted("turn-1", jsonlT1),
+		codexTurnContextLine("turn-1", "model-alpha", jsonlT1),
+		codexTokenCount(jsonlT2, 10, 2, 3, 0),
+		codexTaskComplete("turn-1", jsonlT2),
+	}
+	exactLines := append([]string{codexMeta("rollout-replay", "rollout-replay", CodexCLIVersion, jsonlT0)}, block...)
+	exactLines = append(exactLines, block...)
+	rollout, err := DecodeCodexRollout([]byte(jsonlDoc(exactLines...)))
+	if err != nil {
+		t.Fatalf("exact replay should be idempotent: %v", err)
+	}
+	if len(rollout.Records) != 1 {
+		t.Fatalf("records = %d, want 1", len(rollout.Records))
+	}
+	assertJSONLTokens(t, rollout.Accounting.Tokens, 10, 3, 2, 0)
+
+	shiftedSameDelta := jsonlDoc(
+		codexMeta("rollout-replay-conflict", "rollout-replay-conflict", CodexCLIVersion, jsonlT0),
+		codexTaskStarted("turn-1", jsonlT1),
+		codexTurnContextLine("turn-1", "model-alpha", jsonlT1),
+		codexTokenCount(jsonlT2, 10, 2, 3, 0),
+		codexTaskComplete("turn-1", jsonlT2),
+		codexTaskStarted("turn-1", jsonlT3),
+		codexTurnContextLine("turn-1", "model-alpha", jsonlT3),
+		codexTokenCount(jsonlT4, 20, 4, 5, 0),
+		codexTaskComplete("turn-1", jsonlT4),
+	)
+	if _, err := DecodeCodexRollout([]byte(shiftedSameDelta)); !errors.Is(err, ErrDuplicateConflict) || !errors.Is(err, ErrUntrusted) {
+		t.Fatalf("shifted cumulative replay conflict error = %v", err)
+	}
+
+	sameFinalDifferentTimestamp := jsonlDoc(
+		codexMeta("rollout-replay-time", "rollout-replay-time", CodexCLIVersion, jsonlT0),
+		codexTaskStarted("turn-1", jsonlT1),
+		codexTurnContextLine("turn-1", "model-alpha", jsonlT1),
+		codexTokenCount(jsonlT2, 10, 2, 3, 0),
+		codexTaskComplete("turn-1", jsonlT2),
+		codexTaskStarted("turn-1", jsonlT3),
+		codexTurnContextLine("turn-1", "model-alpha", jsonlT3),
+		codexTokenCount(jsonlT3, 10, 2, 3, 0),
+		codexTaskComplete("turn-1", jsonlT4),
+	)
+	if _, err := DecodeCodexRollout([]byte(sameFinalDifferentTimestamp)); !errors.Is(err, ErrDuplicateConflict) {
+		t.Fatalf("timestamp replay conflict error = %v", err)
 	}
 }
 
@@ -693,6 +793,48 @@ func TestDecodeCodexRolloutParentMetaAndDuplicateTurnConflict(t *testing.T) {
 	if _, err := DecodeCodexRollout([]byte(conflict)); !errors.Is(err, ErrDuplicateConflict) || !errors.Is(err, ErrUntrusted) {
 		t.Fatalf("duplicate turn conflict error = %v", err)
 	}
+
+	badMetas := []struct {
+		name string
+		log  string
+	}{
+		{
+			name: "unrelated older session meta",
+			log: jsonlDoc(
+				codexMeta("rollout-child", "rollout-parent", CodexCLIVersion, jsonlT2),
+				codexMeta("rollout-unrelated", "rollout-unrelated", CodexCLIVersion, jsonlT0),
+			),
+		},
+		{
+			name: "equal time parent session meta",
+			log: jsonlDoc(
+				codexMeta("rollout-child", "rollout-parent", CodexCLIVersion, jsonlT1),
+				codexMeta("rollout-parent", "rollout-parent", CodexCLIVersion, jsonlT1),
+			),
+		},
+		{
+			name: "no parent reference",
+			log: jsonlDoc(
+				codexMeta("rollout-child", "", CodexCLIVersion, jsonlT2),
+				codexMeta("rollout-parent", "rollout-parent", CodexCLIVersion, jsonlT0),
+			),
+		},
+		{
+			name: "ambiguous repeated parent meta",
+			log: jsonlDoc(
+				codexMeta("rollout-child", "rollout-parent", CodexCLIVersion, jsonlT3),
+				codexMeta("rollout-parent", "rollout-parent", CodexCLIVersion, jsonlT2),
+				codexMeta("rollout-parent", "rollout-parent", CodexCLIVersion, jsonlT1),
+			),
+		},
+	}
+	for _, tc := range badMetas {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := DecodeCodexRollout([]byte(tc.log)); !errors.Is(err, ErrUntrusted) {
+				t.Fatalf("error = %v, want ErrUntrusted", err)
+			}
+		})
+	}
 }
 
 func TestDecodeCodexRolloutScopeBindingAndResumedTurn(t *testing.T) {
@@ -712,7 +854,7 @@ func TestDecodeCodexRolloutScopeBindingAndResumedTurn(t *testing.T) {
 		t.Fatalf("DecodeCodexRollout: %v", err)
 	}
 	turn2Offset := jsonlOffset(t, log, `{"type":"event_msg","timestamp":"`+jsonlT3+`","payload":{"type":"task_started","turn_id":"turn-2"`)
-	scope := jsonlTestScope("rollout-scope", "model-alpha", turn2Offset, jsonlTimeMS(t, jsonlT3), jsonlTimeMS(t, jsonlT5))
+	scope := jsonlTestScope("codex", "rollout-scope", "model-alpha", turn2Offset, jsonlTimeMS(t, jsonlT3), jsonlTimeMS(t, jsonlT5))
 	bound, err := rollout.Bind(scope)
 	if err != nil {
 		t.Fatalf("Bind: %v", err)
@@ -722,23 +864,210 @@ func TestDecodeCodexRolloutScopeBindingAndResumedTurn(t *testing.T) {
 	}
 	assertJSONLTokens(t, bound.Accounting.Tokens, 50, 5, 10, 0)
 
-	allScope := jsonlTestScope("rollout-scope", "model-alpha", 0, jsonlTimeMS(t, jsonlT1), jsonlTimeMS(t, jsonlT5))
+	allScope := jsonlTestScope("codex", "rollout-scope", "model-alpha", 0, jsonlTimeMS(t, jsonlT1), jsonlTimeMS(t, jsonlT5))
 	allBound, err := rollout.Bind(allScope)
 	if err != nil {
 		t.Fatalf("Bind all: %v", err)
 	}
 	assertJSONLTokens(t, allBound.Accounting.Tokens, 150, 15, 30, 0)
 
-	if _, err := rollout.Bind(jsonlTestScope("rollout-other", "model-alpha", 0, jsonlTimeMS(t, jsonlT1), jsonlTimeMS(t, jsonlT5))); !errors.Is(err, ErrScope) {
+	if _, err := rollout.Bind(jsonlTestScope("codex", "rollout-other", "model-alpha", 0, jsonlTimeMS(t, jsonlT1), jsonlTimeMS(t, jsonlT5))); !errors.Is(err, ErrScope) {
 		t.Fatalf("session mismatch error = %v", err)
 	}
-	if _, err := rollout.Bind(jsonlTestScope("rollout-scope", "model-other", 0, jsonlTimeMS(t, jsonlT1), jsonlTimeMS(t, jsonlT5))); !errors.Is(err, ErrScope) {
+	if _, err := rollout.Bind(jsonlTestScope("codex", "rollout-scope", "model-other", 0, jsonlTimeMS(t, jsonlT1), jsonlTimeMS(t, jsonlT5))); !errors.Is(err, ErrScope) {
 		t.Fatalf("model mismatch error = %v", err)
 	}
-	if _, err := rollout.Bind(jsonlTestScope("rollout-scope", "model-alpha", turn2Offset+1, jsonlTimeMS(t, jsonlT3), jsonlTimeMS(t, jsonlT5))); !errors.Is(err, ErrUntrusted) {
+	if _, err := rollout.Bind(jsonlTestScope("codex", "rollout-scope", "model-alpha", turn2Offset+1, jsonlTimeMS(t, jsonlT3), jsonlTimeMS(t, jsonlT5))); !errors.Is(err, ErrUntrusted) {
 		t.Fatalf("misaligned offset error = %v", err)
 	}
-	if _, err := rollout.Bind(jsonlTestScope("rollout-scope", "model-alpha", 0, jsonlTimeMS(t, jsonlT1), jsonlTimeMS(t, jsonlT2))); !errors.Is(err, ErrUntrusted) {
+	if _, err := rollout.Bind(jsonlTestScope("codex", "rollout-scope", "model-alpha", 0, jsonlTimeMS(t, jsonlT1), jsonlTimeMS(t, jsonlT2))); !errors.Is(err, ErrUntrusted) {
 		t.Fatalf("end window error = %v", err)
+	}
+	if _, err := rollout.Bind(jsonlTestScope("pi", "rollout-scope", "model-alpha", 0, jsonlTimeMS(t, jsonlT1), jsonlTimeMS(t, jsonlT5))); !errors.Is(err, ErrScope) {
+		t.Fatalf("backend mismatch error = %v", err)
+	}
+	midTurnOffset := jsonlOffset(t, log, `{"type":"turn_context","timestamp":"`+jsonlT1+`","payload":{"turn_id":"turn-1"`)
+	if _, err := rollout.Bind(jsonlTestScope("codex", "rollout-scope", "model-alpha", midTurnOffset, jsonlTimeMS(t, jsonlT1), jsonlTimeMS(t, jsonlT5))); !errors.Is(err, ErrUntrusted) {
+		t.Fatalf("mid-turn offset straddle error = %v", err)
+	}
+	if _, err := rollout.Bind(jsonlTestScope("codex", "rollout-scope", "model-alpha", 0, jsonlTimeMS(t, jsonlT2), jsonlTimeMS(t, jsonlT5))); !errors.Is(err, ErrUntrusted) {
+		t.Fatalf("turn started before scope error = %v", err)
+	}
+}
+
+func TestDecodeCodexRolloutRejectsOverlappingTurnsAndMismatchedTokenTurn(t *testing.T) {
+	cases := []struct {
+		name string
+		log  string
+	}{
+		{
+			name: "overlapping task_started",
+			log: jsonlDoc(
+				codexMeta("rollout-overlap", "rollout-overlap", CodexCLIVersion, jsonlT0),
+				codexTaskStarted("turn-1", jsonlT1),
+				codexTurnContextLine("turn-1", "model-alpha", jsonlT1),
+				codexTaskStarted("turn-2", jsonlT2),
+			),
+		},
+		{
+			name: "overlapping task_started after measured snapshot",
+			log: jsonlDoc(
+				codexMeta("rollout-overlap", "rollout-overlap", CodexCLIVersion, jsonlT0),
+				codexTaskStarted("turn-1", jsonlT1),
+				codexTurnContextLine("turn-1", "model-alpha", jsonlT1),
+				codexTokenCount(jsonlT2, 10, 2, 3, 0),
+				codexTaskStarted("turn-2", jsonlT3),
+			),
+		},
+		{
+			name: "token_count mismatched turn id",
+			log: jsonlDoc(
+				codexMeta("rollout-overlap", "rollout-overlap", CodexCLIVersion, jsonlT0),
+				codexTaskStarted("turn-1", jsonlT1),
+				codexTurnContextLine("turn-1", "model-alpha", jsonlT1),
+				`{"type":"event_msg","timestamp":"`+jsonlT2+`","payload":{"type":"token_count","turn_id":"turn-2","info":{"total_token_usage":{"input_tokens":10,"cached_input_tokens":2,"output_tokens":3,"cache_write_input_tokens":0}}}}`,
+			),
+		},
+		{
+			name: "token_count turn id outside active turn",
+			log: jsonlDoc(
+				codexMeta("rollout-overlap", "rollout-overlap", CodexCLIVersion, jsonlT0),
+				`{"type":"event_msg","timestamp":"`+jsonlT1+`","payload":{"type":"token_count","turn_id":"turn-1","info":{"total_token_usage":{"input_tokens":10,"cached_input_tokens":2,"output_tokens":3,"cache_write_input_tokens":0}}}}`,
+			),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := DecodeCodexRollout([]byte(tc.log)); !errors.Is(err, ErrUntrusted) {
+				t.Fatalf("error = %v, want ErrUntrusted", err)
+			}
+		})
+	}
+}
+
+func TestDecodeCodexRolloutTurnAbortedMeasuredUsage(t *testing.T) {
+	log := jsonlDoc(
+		codexMeta("rollout-aborted", "rollout-aborted", CodexCLIVersion, jsonlT0),
+		codexTaskStarted("turn-1", jsonlT1),
+		codexTurnContextLine("turn-1", "model-alpha", jsonlT1),
+		codexTokenCount(jsonlT2, 20, 5, 6, 2),
+		`{"type":"event_msg","timestamp":"`+jsonlT2+`","payload":{"type":"turn_aborted","turn_id":"turn-1"}}`,
+	)
+	rollout, err := DecodeCodexRollout([]byte(log))
+	if err != nil {
+		t.Fatalf("DecodeCodexRollout: %v", err)
+	}
+	if len(rollout.Records) != 1 || rollout.Records[0].ID != "turn-1" {
+		t.Fatalf("records = %+v", rollout.Records)
+	}
+	assertJSONLTokens(t, rollout.Accounting.Tokens, 20, 6, 5, 2)
+}
+
+func TestDecodeJSONLRejectsInvalidUTF8AndAmbiguousKeys(t *testing.T) {
+	piBase := piHeader("session-pi-strict")
+	codexBase := codexMeta("rollout-strict", "rollout-strict", CodexCLIVersion, jsonlT0)
+
+	bad := []struct {
+		name string
+		log  string
+		want error
+	}{
+		{
+			name: "pi invalid utf8",
+			log:  jsonlDoc(piBase, `{"type":"message","id":"e1","timestamp":"`+jsonlT1+`","message":{"role":"user","content":"`+"\xff"+`"}}`),
+			want: ErrMalformed,
+		},
+		{
+			name: "codex invalid utf8",
+			log:  jsonlDoc(codexBase, `{"type":"event_msg","timestamp":"`+jsonlT1+`","payload":{"type":"agent_message","message":"`+"\xff"+`"}}`),
+			want: ErrMalformed,
+		},
+		{
+			name: "pi duplicate envelope key",
+			log:  jsonlDoc(piBase, `{"type":"message","type":"message","id":"e1","timestamp":"`+jsonlT1+`","message":{"role":"user"}}`),
+			want: ErrMalformed,
+		},
+		{
+			name: "pi case colliding envelope key",
+			log:  jsonlDoc(piBase, `{"type":"message","Type":"message","id":"e1","timestamp":"`+jsonlT1+`","message":{"role":"user"}}`),
+			want: ErrMalformed,
+		},
+		{
+			name: "pi duplicate message key",
+			log:  jsonlDoc(piBase, `{"type":"message","id":"e1","timestamp":"`+jsonlT1+`","message":{"role":"assistant","role":"assistant","model":"model-alpha","provider":"provider-a","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0}}}`),
+			want: ErrMalformed,
+		},
+		{
+			name: "pi case colliding usage key",
+			log:  jsonlDoc(piBase, `{"type":"message","id":"e1","timestamp":"`+jsonlT1+`","message":{"role":"assistant","model":"model-alpha","provider":"provider-a","usage":{"input":1,"Input":2,"output":1,"cacheRead":0,"cacheWrite":0}}}`),
+			want: ErrMalformed,
+		},
+		{
+			name: "codex duplicate event payload key",
+			log: jsonlDoc(
+				codexBase,
+				`{"type":"event_msg","timestamp":"`+jsonlT1+`","payload":{"type":"task_started","type":"task_started","turn_id":"turn-1"}}`,
+			),
+			want: ErrMalformed,
+		},
+		{
+			name: "codex case colliding event payload key",
+			log: jsonlDoc(
+				codexBase,
+				`{"type":"event_msg","timestamp":"`+jsonlT1+`","payload":{"type":"task_started","Turn_ID":"turn-1","turn_id":"turn-1"}}`,
+			),
+			want: ErrMalformed,
+		},
+		{
+			name: "codex duplicate total usage key",
+			log: jsonlDoc(
+				codexBase,
+				codexTaskStarted("turn-1", jsonlT1),
+				codexTurnContextLine("turn-1", "model-alpha", jsonlT1),
+				`{"type":"event_msg","timestamp":"`+jsonlT2+`","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"input_tokens":11,"cached_input_tokens":0,"output_tokens":0}}}}`,
+			),
+			want: ErrMalformed,
+		},
+		{
+			name: "codex duplicate turn_context key",
+			log: jsonlDoc(
+				codexBase,
+				codexTaskStarted("turn-1", jsonlT1),
+				`{"type":"turn_context","timestamp":"`+jsonlT1+`","payload":{"turn_id":"turn-1","model":"model-alpha","Model":"model-alpha"}}`,
+			),
+			want: ErrMalformed,
+		},
+	}
+	for _, tc := range bad {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := DecodePiJSONL([]byte(tc.log)); tc.name[:2] == "pi" && !errors.Is(err, tc.want) {
+				t.Fatalf("DecodePiJSONL error = %v, want %v", err, tc.want)
+			}
+			if _, err := DecodeCodexRollout([]byte(tc.log)); tc.name[:5] == "codex" && !errors.Is(err, tc.want) {
+				t.Fatalf("DecodeCodexRollout error = %v, want %v", err, tc.want)
+			}
+		})
+	}
+
+	nestedDuplicate := jsonlDoc(
+		codexBase,
+		`{"type":"response_item","timestamp":"`+jsonlT1+`","payload":{"type":"message","content":{"dup":1,"dup":2,"Type":"x","type":"y"}}}`,
+		codexTaskStarted("turn-1", jsonlT1),
+		codexTurnContextLine("turn-1", "model-alpha", jsonlT1),
+		codexTokenCount(jsonlT2, 10, 2, 3, 0),
+		codexTaskComplete("turn-1", jsonlT2),
+	)
+	rollout, err := DecodeCodexRollout([]byte(nestedDuplicate))
+	if err != nil {
+		t.Fatalf("arbitrary nested payload should not be key-scanned: %v", err)
+	}
+	assertJSONLTokens(t, rollout.Accounting.Tokens, 10, 3, 2, 0)
+
+	piNestedDuplicate := jsonlDoc(
+		piBase,
+		`{"type":"message","id":"u1","timestamp":"`+jsonlT1+`","message":{"role":"user","content":{"dup":1,"dup":2,"Type":"x","type":"y"}}}`,
+	)
+	if _, err := DecodePiJSONL([]byte(piNestedDuplicate)); err != nil {
+		t.Fatalf("arbitrary nested pi payload should not be key-scanned: %v", err)
 	}
 }

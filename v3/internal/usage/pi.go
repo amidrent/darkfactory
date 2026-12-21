@@ -5,8 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -29,6 +33,8 @@ type JSONLRecord struct {
 	Model       string
 	Provider    string
 	TimestampMS int64
+	StartMS     int64
+	EndMS       int64
 	StartOffset int64
 	EndOffset   int64
 	Accounting  Accounting
@@ -50,7 +56,7 @@ type PiSession struct {
 	Records    []JSONLRecord
 	Accounting Accounting
 
-	lineStarts map[int64]struct{}
+	lineStarts []int64
 	dataLen    int64
 }
 
@@ -70,12 +76,20 @@ type jsonlLine struct {
 	terminated bool
 }
 
-func scanJSONLLines(data []byte) ([]jsonlLine, map[int64]struct{}, error) {
+func scanJSONLLines(data []byte) ([]jsonlLine, []int64, error) {
 	if len(data) > MaxJSONLSessionBytes {
 		return nil, nil, malformedf("jsonl log exceeds %d bytes", MaxJSONLSessionBytes)
 	}
-	lineStarts := map[int64]struct{}{0: {}}
-	lineStarts[int64(len(data))] = struct{}{}
+	if !utf8.Valid(data) {
+		return nil, nil, malformedf("jsonl log is not valid UTF-8")
+	}
+	var lineStarts []int64
+	addLineStart := func(pos int64) {
+		if len(lineStarts) == 0 || lineStarts[len(lineStarts)-1] != pos {
+			lineStarts = append(lineStarts, pos)
+		}
+	}
+	addLineStart(0)
 	var lines []jsonlLine
 	start := 0
 	lineNo := 1
@@ -101,7 +115,7 @@ func scanJSONLLines(data []byte) ([]jsonlLine, map[int64]struct{}, error) {
 			})
 		}
 		start = pos + 1
-		lineStarts[int64(start)] = struct{}{}
+		addLineStart(int64(start))
 		lineNo++
 	}
 	if start < len(data) {
@@ -123,9 +137,9 @@ func scanJSONLLines(data []byte) ([]jsonlLine, map[int64]struct{}, error) {
 			})
 		}
 	}
+	addLineStart(int64(len(data)))
 	return lines, lineStarts, nil
 }
-
 func decodeJSONLRecord(line jsonlLine, v any) error {
 	if err := json.Unmarshal(line.raw, v); err != nil {
 		if !line.terminated {
@@ -133,7 +147,63 @@ func decodeJSONLRecord(line jsonlLine, v any) error {
 		}
 		return malformedf("invalid jsonl record on line %d", line.number)
 	}
+	if !utf8.Valid(line.raw) {
+		return malformedf("jsonl record on line %d is not valid UTF-8", line.number)
+	}
+	if err := validateJSONObjectKeys(line.raw, "jsonl envelope"); err != nil {
+		return fmt.Errorf("%w (line %d)", err, line.number)
+	}
 	return nil
+}
+
+// validateJSONObjectKeys rejects duplicate and case-insensitively colliding
+// keys in one decoded object without constraining unknown fields or walking
+// arbitrary nested values.
+func validateJSONObjectKeys(raw []byte, field string) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return malformedf("%s must be a JSON object", field)
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return malformedf("%s must be a JSON object", field)
+	}
+	seen := make(map[string]string)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return malformedf("%s has an invalid object key", field)
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return malformedf("%s has an invalid object key", field)
+		}
+		folded := strings.ToLower(key)
+		if prev, exists := seen[folded]; exists {
+			return malformedf("%s has duplicate or case-colliding key %q (conflicts with %q)", field, key, prev)
+		}
+		seen[folded] = key
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return malformedf("%s has an invalid value for key %q", field, key)
+		}
+	}
+	if tok, err := dec.Token(); err != nil {
+		return malformedf("%s is not a valid JSON object", field)
+	} else if delim, ok := tok.(json.Delim); !ok || delim != '}' {
+		return malformedf("%s is not a valid JSON object", field)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return malformedf("%s has trailing JSON data", field)
+	}
+	return nil
+}
+
+func hasLineStart(lineStarts []int64, offset int64) bool {
+	i := sort.Search(len(lineStarts), func(i int) bool { return lineStarts[i] >= offset })
+	return i < len(lineStarts) && lineStarts[i] == offset
 }
 
 func isStrictJSONInteger(s string) bool {
@@ -203,6 +273,8 @@ func sameDecodedRecord(a, b JSONLRecord) bool {
 		a.Model == b.Model &&
 		a.Provider == b.Provider &&
 		a.TimestampMS == b.TimestampMS &&
+		a.StartMS == b.StartMS &&
+		a.EndMS == b.EndMS &&
 		a.Accounting == b.Accounting
 }
 
@@ -244,9 +316,12 @@ func aggregateJSONLRecords(records []JSONLRecord) (Accounting, error) {
 	return Accounting{Tokens: total, Cost: Cost{Source: SourceUnknown}, Charge: Charge{}}, nil
 }
 
-func bindJSONLRecords(records []JSONLRecord, scope Scope, sessionID string, lineStarts map[int64]struct{}, dataLen int64) (ScopedJSONL, error) {
+func bindJSONLRecords(records []JSONLRecord, scope Scope, expectedBackend, sessionID string, lineStarts []int64, dataLen int64) (ScopedJSONL, error) {
 	if err := scope.Validate(); err != nil {
 		return ScopedJSONL{}, err
+	}
+	if scope.Backend != expectedBackend {
+		return ScopedJSONL{}, fmt.Errorf("%w: scope backend %q does not match %s decoder", ErrScope, scope.Backend, expectedBackend)
 	}
 	if scope.Session != sessionID {
 		return ScopedJSONL{}, fmt.Errorf("%w: session does not match native log", ErrScope)
@@ -254,19 +329,25 @@ func bindJSONLRecords(records []JSONLRecord, scope Scope, sessionID string, line
 	if scope.StartOffset > dataLen {
 		return ScopedJSONL{}, untrustedf("start offset exceeds native log length")
 	}
-	if _, ok := lineStarts[scope.StartOffset]; !ok {
+	if !hasLineStart(lineStarts, scope.StartOffset) {
 		return ScopedJSONL{}, untrustedf("start offset is not a jsonl record boundary")
 	}
 	selected := make([]JSONLRecord, 0, len(records))
 	for _, record := range records {
 		if record.StartOffset < scope.StartOffset {
+			if record.EndOffset > scope.StartOffset {
+				return ScopedJSONL{}, untrustedf("record straddles the launch start offset")
+			}
 			continue
 		}
 		if record.Model != scope.Model {
 			return ScopedJSONL{}, fmt.Errorf("%w: record model does not match scope", ErrScope)
 		}
-		if record.TimestampMS < scope.StartMS || record.TimestampMS > scope.EndMS {
-			return ScopedJSONL{}, untrustedf("record timestamp lies outside the launch window")
+		if record.StartMS <= 0 || record.EndMS < record.StartMS {
+			return ScopedJSONL{}, untrustedf("record has an invalid measurement interval")
+		}
+		if record.StartMS < scope.StartMS || record.EndMS > scope.EndMS {
+			return ScopedJSONL{}, untrustedf("record measurement interval lies outside the launch window")
 		}
 		selected = append(selected, record)
 	}
@@ -352,6 +433,9 @@ func DecodePiJSONL(data []byte) (PiSession, error) {
 		if len(bytes.TrimSpace(env.Message)) == 0 || string(bytes.TrimSpace(env.Message)) == "null" {
 			return PiSession{}, malformedf("pi message record on line %d lacks message object", line.number)
 		}
+		if err := validateJSONObjectKeys(env.Message, "pi message"); err != nil {
+			return PiSession{}, fmt.Errorf("%w (line %d)", err, line.number)
+		}
 		var message piMessage
 		if err := json.Unmarshal(env.Message, &message); err != nil {
 			return PiSession{}, malformedf("invalid pi message on line %d", line.number)
@@ -379,6 +463,9 @@ func DecodePiJSONL(data []byte) (PiSession, error) {
 		}
 		if len(bytes.TrimSpace(message.Usage)) == 0 || string(bytes.TrimSpace(message.Usage)) == "null" {
 			return PiSession{}, fmt.Errorf("%w: pi assistant entry on line %d lacks usage", ErrIncomplete, line.number)
+		}
+		if err := validateJSONObjectKeys(message.Usage, "pi usage"); err != nil {
+			return PiSession{}, fmt.Errorf("%w (line %d)", err, line.number)
 		}
 		var usage piUsage
 		if err := json.Unmarshal(message.Usage, &usage); err != nil {
@@ -443,6 +530,8 @@ func DecodePiJSONL(data []byte) (PiSession, error) {
 			Model:       message.Model,
 			Provider:    message.Provider,
 			TimestampMS: timestampMS,
+			StartMS:     timestampMS,
+			EndMS:       timestampMS,
 			StartOffset: line.start,
 			EndOffset:   line.end,
 			Accounting:  accounting,
@@ -469,5 +558,5 @@ func DecodePiJSONL(data []byte) (PiSession, error) {
 // before StartOffset belong to earlier launches of the same resumed session and
 // are excluded.
 func (s PiSession) Bind(scope Scope) (ScopedJSONL, error) {
-	return bindJSONLRecords(s.Records, scope, s.SessionID, s.lineStarts, s.dataLen)
+	return bindJSONLRecords(s.Records, scope, "pi", s.SessionID, s.lineStarts, s.dataLen)
 }
