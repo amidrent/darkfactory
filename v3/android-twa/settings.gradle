@@ -1,0 +1,50 @@
+import java.nio.file.Files
+import java.security.DigestInputStream
+import java.security.MessageDigest
+
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+    }
+    plugins {
+        id 'com.android.application' version '9.5.3'
+    }
+}
+
+dependencyResolutionManagement {
+    repositoriesMode = RepositoriesMode.FAIL_ON_PROJECT_REPOS
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+// Public build pins, independent of the private release identity. Hash the installed
+// runtimes, not a version string: from each distribution root, on the Linux builder:
+// find bin lib -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum
+def runtimeDigest(File home) {
+    def root = home.toPath()
+    def digest = MessageDigest.getInstance('SHA-256')
+    for (dir in ['bin', 'lib']) {
+        Files.walk(root.resolve(dir)).withCloseable { paths ->
+            paths.filter { Files.isRegularFile(it) }.sorted().forEach { path ->
+                def fileHash = MessageDigest.getInstance('SHA-256')
+                new DigestInputStream(Files.newInputStream(path), fileHash).withCloseable {
+                    it.transferTo(OutputStream.nullOutputStream())
+                }
+                digest.update("${fileHash.digest().encodeHex()}  ${root.relativize(path)}\n".getBytes('UTF-8'))
+            }
+        }
+    }
+    digest.digest().encodeHex().toString()
+}
+
+if (gradle.gradleVersion != '9.6.0' || System.getProperty('java.runtime.version') != '17.0.21.1+2' ||
+    runtimeDigest(gradle.gradleHomeDir) != 'c13ce5d68032f355c17fca5abc438a3c6059301e870a36b60899a5a86670d856' ||
+    runtimeDigest(new File(System.getProperty('java.home'))) != 'b2c3c5249aa622e881b81d66e72aa92562fa2da79381203ca697100fd4aeb7a6') {
+    throw new GradleException('Use the pinned Gradle 9.6.0 and Temurin 17.0.21.1+2 distributions.')
+}
+
+rootProject.name = 'DarkfactoryTwa'
+include ':app'

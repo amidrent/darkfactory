@@ -1,0 +1,284 @@
+import com.sun.security.auth.module.UnixSystem
+import groovy.json.JsonOutput
+import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermissions
+import javax.inject.Inject
+import javax.lang.model.SourceVersion
+import org.gradle.api.configuration.BuildFeatures
+
+plugins {
+    // Validate the mode before AGP can consume injected overrides.
+    id 'com.android.application' apply false
+}
+
+interface BuildServices {
+    @Inject BuildFeatures getFeatures()
+}
+
+// Properties.load decodes escapes and continuations before put. Never accept
+// last-write-wins, including a second spelling of the same decoded key.
+class UniqueProperties extends Properties {
+    @Override
+    synchronized Object put(Object key, Object value) {
+        if (containsKey(key)) throw new GradleException('Duplicate private property.')
+        return super.put(key, value)
+    }
+}
+
+class TwaInputs {
+    static final Map L1 = [twaAppId: 'io.darkfactory.l1test', twaHost: 'twa-l1.invalid',
+        twaVersionName: '0.3.5-l1', twaVersionCode: '1', twaUnsignedL1: 'true'].asImmutable()
+    static final Set IDENTITY = ['appId', 'twaHost', 'versionName', 'versionCode'] as Set
+    static final Set CONFIG = IDENTITY + ['keystorePath', 'keystoreAlias', 'keystorePasswordFile', 'keyPasswordFile']
+    static final Set MANIFEST = IDENTITY + ['previousVersionCode']
+
+    static String selector(Map cli, Map env, Map effective) {
+        // Reject implicit Gradle properties and Android Studio signing/version overrides.
+        if (effective == cli) {
+            if (env.isEmpty() && cli == L1) return null
+            if (env.isEmpty() && cli.keySet() == ['twaConfig'] as Set && !cli.twaConfig.isBlank()) {
+                return cli.twaConfig
+            }
+            if (cli.isEmpty() && env.keySet() == ['DF_TWA_BUILD_CONFIG'] as Set && !env.DF_TWA_BUILD_CONFIG.isBlank()) {
+                return env.DF_TWA_BUILD_CONFIG
+            }
+        }
+        throw new GradleException('Select one private TWA config or pass only the complete unsigned L1 tuple.')
+    }
+
+    static Map parse(String text, Set required) {
+        def properties = new UniqueProperties()
+        properties.load(new StringReader(text))
+        if (properties.keySet() != required || properties.values().any {
+            it.isBlank() || it != it.strip() || it.find(/\p{Cntrl}/)
+        }) throw new GradleException('Invalid private property set.')
+        return properties
+    }
+
+    static void validateRelease(Map config, Map approved) {
+        String app = config.appId
+        String host = config.twaHost
+        def labels = host.split(/\./, -1)
+        if (app.size() > 223 || !(app ==~ /[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+/) ||
+            !SourceVersion.isName(app) || host.size() > 253 || labels.size() < 2 ||
+            labels.any { !(it ==~ /[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?/) } ||
+            !labels.last().find(/[a-z]/) || [app, host].any { it.find(/(?i)l1test|\.invalid|-l1/) }) {
+            throw new GradleException('Invalid release DAL identity.')
+        }
+        if (IDENTITY.any { config[it] != approved[it] } || config.versionName != '0.3.5' ||
+            config.versionCode != '3005' || !(approved.previousVersionCode ==~ /0|[1-9][0-9]{0,9}/) ||
+            approved.previousVersionCode.toLong() >= config.versionCode.toLong()) {
+            throw new GradleException('Release identity, version or monotonicity check failed.')
+        }
+    }
+
+    static Map privateAttributes(Path path) {
+        def attrs = Files.readAttributes(path, 'unix:isRegularFile,mode,uid,nlink,size,fileKey,ctime', LinkOption.NOFOLLOW_LINKS)
+        if (!attrs.isRegularFile || (attrs.mode & 07777) != 0600 || attrs.uid != new UnixSystem().uid ||
+            attrs.nlink != 1 || attrs.size == 0 || path.toRealPath() != path) {
+            throw new GradleException('Expected a nonempty owner-only 0600 regular file without links.')
+        }
+        return attrs
+    }
+
+    static Path privatePath(String raw, Path checkout) {
+        Path path = Path.of(raw)
+        if (!path.isAbsolute() || path.startsWith(checkout) || path.normalize() != path || path.toRealPath() != path) {
+            throw new GradleException('Expected an absolute external path without links or traversal.')
+        }
+        // .git may be a directory, a worktree file or a link. Also exclude bare repositories.
+        for (Path dir = path.parent; dir != null; dir = dir.parent) {
+            if (!Files.notExists(dir.resolve('.git'), LinkOption.NOFOLLOW_LINKS) ||
+                (Files.exists(dir.resolve('HEAD')) && Files.isDirectory(dir.resolve('objects')))) {
+                throw new GradleException('Private inputs must be outside Git.')
+            }
+        }
+        return path
+    }
+
+    static String readPrivate(Path path) {
+        def before = privateAttributes(path)
+        byte[] data = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS).withCloseable { it.readNBytes(65537) }
+        if (data.length > 65536 || data.length != before.size || privateAttributes(path) != before) {
+            throw new GradleException('Oversized or changing private input.')
+        }
+        return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(data)).toString()
+    }
+
+    static String password(String text) {
+        String value = text.replaceFirst(/\r?\n\z/, '')
+        if (value.isBlank() || value.find(/[\r\n\x00]/)) throw new GradleException('Invalid password file.')
+        return value
+    }
+
+    static Map release(String selector, Path checkout) {
+        try {
+            Path file = privatePath(selector, checkout)
+            def config = parse(readPrivate(file), CONFIG)
+            // The owner's separate, approved DAL/release manifest is a fixed sibling,
+            // never a second selector. It records the last shipped code, not the last build.
+            Path manifest = privatePath(file.resolveSibling('twa-release.properties').toString(), checkout)
+            validateRelease(config, parse(readPrivate(manifest), MANIFEST))
+            Path store = privatePath(config.keystorePath, checkout)
+            privateAttributes(store)
+            return [appId: config.appId, twaHost: config.twaHost, versionName: config.versionName,
+                versionCode: config.versionCode, store: store.toFile(), alias: config.keystoreAlias,
+                storePass: password(readPrivate(privatePath(config.keystorePasswordFile, checkout))),
+                keyPass: password(readPrivate(privatePath(config.keyPasswordFile, checkout)))]
+        } catch (Exception ignored) {
+            // Neither the input nor an underlying I/O/decoder exception belongs in a build log.
+            throw new GradleException('Invalid private TWA config, release manifest or signing input.')
+        }
+    }
+}
+
+def effective = providers.gradlePropertiesPrefixedBy('').get().findAll { key, value ->
+    key.startsWith('twa') || key.startsWith('android.injected.') || key in TwaInputs.CONFIG ||
+        key in ['storePassword', 'keyPassword', 'keystorePassword']
+}
+def selector = TwaInputs.selector(gradle.startParameter.projectProperties,
+    providers.environmentVariablesPrefixedBy('DF_TWA_').get(), effective)
+def unsignedL1 = selector == null
+if (!unsignedL1 && (!gradle.startParameter.offline || gradle.startParameter.buildCacheEnabled ||
+        objects.newInstance(BuildServices).features.configurationCache.active.get())) {
+    throw new GradleException('Private builds require --offline and disabled configuration and build caches.')
+}
+def twa = unsignedL1 ? [appId: TwaInputs.L1.twaAppId, twaHost: TwaInputs.L1.twaHost,
+    versionName: TwaInputs.L1.twaVersionName, versionCode: TwaInputs.L1.twaVersionCode] :
+    TwaInputs.release(selector, rootDir.parentFile.parentFile.toPath().toRealPath())
+def origin = "https://${twa.twaHost}".toString()
+def statements = JsonOutput.toJson([[relation: ['delegate_permission/common.handle_all_urls'],
+    target: [namespace: 'web', site: origin]]])
+
+pluginManager.apply('com.android.application')
+android {
+    namespace = twa.appId
+    compileSdk = 36
+    buildToolsVersion = '36.0.0'
+    buildFeatures { resValues = true }
+    defaultConfig {
+        applicationId = twa.appId
+        minSdk = 24
+        targetSdk = 36
+        versionName = twa.versionName
+        versionCode = twa.versionCode.toInteger()
+        manifestPlaceholders = [twaHost: twa.twaHost, defaultUrl: origin + '/']
+        resValue 'string', 'asset_statements', statements.replace('"', '\\"')
+    }
+    if (!unsignedL1) {
+        signingConfigs {
+            release {
+                setStoreFile(twa.store)
+                setStorePassword(twa.storePass)
+                setKeyAlias(twa.alias)
+                setKeyPassword(twa.keyPass)
+            }
+        }
+    }
+    buildTypes {
+        debug { signingConfig = null }
+        release {
+            minifyEnabled = true
+            shrinkResources = false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt')
+            signingConfig = unsignedL1 ? null : signingConfigs.release
+        }
+    }
+}
+
+dependencies {
+    implementation 'com.google.androidbrowserhelper:androidbrowserhelper:2.8.0'
+}
+
+apply from: 'icons.gradle'
+
+tasks.configureEach {
+    if (name == 'signingReport' || (unsignedL1 && name.startsWithAny('install', 'publish', 'upload'))) {
+        enabled = false
+    }
+}
+
+// Run with the unsigned tuple: :app:checkTwa needs neither a manifest nor private inputs.
+if (unsignedL1) {
+    def checkTwa = tasks.register('checkTwa') {
+        group = 'verification'
+        dependsOn 'generateDebugLauncherIcons', 'generateReleaseLauncherIcons'
+        doLast {
+            def reject = { Closure test ->
+                try { test() } catch (GradleException expected) { return }
+                throw new GradleException('TWA validation accepted a negative test.')
+            }
+            def l1 = TwaInputs.L1
+            def env = [DF_TWA_BUILD_CONFIG: '/fixture']
+            def cli = [twaConfig: '/fixture']
+            assert TwaInputs.selector(l1, [:], l1) == null
+            assert TwaInputs.selector(cli, [:], cli) == cli.twaConfig
+            assert TwaInputs.selector([:], env, [:]) == cli.twaConfig
+            l1.each { key, value ->
+                [l1 - [(key): value], l1 + [(key): value + 'x']].each { bad ->
+                    reject { TwaInputs.selector(bad, [:], bad) }
+                }
+            }
+            reject { TwaInputs.selector([:], [:], [:]) }
+            reject { TwaInputs.selector(cli, env, cli) }
+            reject { TwaInputs.selector(l1, env, l1) }
+            reject { TwaInputs.selector(l1 + cli, [:], l1 + cli) }
+            reject { TwaInputs.selector(l1, [:], l1 + ['android.injected.signing.key.alias': 'x']) }
+            assert android.buildTypes.every { it.signingConfig == null }
+
+            def identity = [appId: 'org.example.app', twaHost: 'hub.example.test', versionName: '0.3.5', versionCode: '3005']
+            def fixture = TwaInputs.CONFIG.collectEntries { [(it): 'fixture'] } + identity
+            def encode = { map -> map.collect { k, v -> "${k}=${v}\n" }.join() }
+            def parse = { text -> TwaInputs.parse(text, TwaInputs.CONFIG) }
+            def approved = TwaInputs.parse(encode(identity + [previousVersionCode: '3004']), TwaInputs.MANIFEST)
+            TwaInputs.validateRelease(parse(encode(fixture)), approved)
+            fixture.each { key, value ->
+                reject { parse(encode(fixture - [(key): value])) }
+                reject { parse(encode(fixture + [(key): ''])) }
+                reject { parse(encode(fixture) + "${key}: ${value}") }
+            }
+            reject { parse(encode(fixture) + 'unknown=extra') }
+            reject { parse(encode(fixture) + 'app\\u0049d=duplicate') }
+            identity.each { key, value -> reject { TwaInputs.validateRelease(fixture, approved + [(key): value + 'x']) } }
+            ['3005', '3006', '-1', '00'].each { code ->
+                reject { TwaInputs.validateRelease(fixture, approved + [previousVersionCode: code]) }
+            }
+            [appId: ['bad', 'a.1', 'a.class', l1.twaAppId], versionCode: ['03005', '3006'], versionName: ['0.3.6'],
+             twaHost: ['host', 'a..b', '127.0.0.1', 'https://a.b', 'a.b:443', '-a.b', 'a.invalid', 'a-l1.test']].each { key, bad ->
+                bad.each { value -> reject { TwaInputs.validateRelease(fixture + [(key): value], approved + [(key): value]) } }
+            }
+            assert TwaInputs.password(' a b \r\n') == ' a b '
+            ['', '\n', 'a\nb', 'a\n\n'].each { value -> reject { TwaInputs.password(value) } }
+
+            // Disposable non-secret fixture in the Gradle task's own scratch directory.
+            Path dir = Files.createTempDirectory(temporaryDir.toPath(), 'file-check')
+            try {
+                Path file = Files.createTempFile(dir, 'input', null)
+                reject { TwaInputs.readPrivate(file) }
+                Files.writeString(file, 'fixture')
+                assert TwaInputs.readPrivate(file) == 'fixture'
+                reject { TwaInputs.privatePath('relative', dir) }
+                reject { TwaInputs.privatePath(file.toString(), dir) }
+                reject { TwaInputs.privatePath(file.toString(), dir.resolve('other')) } // Git ancestor
+                Files.setPosixFilePermissions(file, PosixFilePermissions.fromString('rw-r-----'))
+                reject { TwaInputs.readPrivate(file) }
+                Files.setPosixFilePermissions(file, PosixFilePermissions.fromString('rw-------'))
+                Path link = Files.createLink(dir.resolve('other'), file)
+                reject { TwaInputs.readPrivate(file) }
+                Files.delete(link)
+                // Simulate swapping a checked input for a symlink before the read.
+                TwaInputs.privateAttributes(file)
+                Files.move(file, link)
+                Files.createSymbolicLink(file, link)
+                reject { TwaInputs.readPrivate(file) }
+            } finally {
+                dir.toFile().deleteDir()
+            }
+        }
+    }
+    tasks.named('check') { dependsOn checkTwa }
+}

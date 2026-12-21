@@ -1,0 +1,28 @@
+# IDE, SDK and generated resources/outputs
+.gradle/
+.android/
+sdk/
+.kotlin/
+.idea/
+*.iml
+.cxx/
+.externalNativeBuild/
+build/
+/app/release/
+*.apk
+*.apks
+*.idsig
+*.aab
+*.png
+
+# Local SDK paths, build manifests and signing material belong outside Git.
+*.properties
+!/gradle.properties
+*.jks
+*.keystore
+*.p12
+*.pkcs12
+*.pfx
+*.pem
+*.key
+*.pass*

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name" translatable="false">Darkfactory</string>
+    <color name="color_primary">#f4f4f2</color>
+    <color name="color_primary_dark">#171719</color>
+    <color name="navigation_color">@color/color_primary</color>
+    <color name="navigation_color_dark">@color/color_primary_dark</color>
+    <color name="splash_background">@color/ic_launcher_background</color>
+    <integer name="splash_screen_fade_out_duration">300</integer>
+</resources>
