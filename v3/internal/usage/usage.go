@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"sync"
 	"unicode"
 	"unicode/utf8"
@@ -40,11 +41,11 @@ var (
 	// ErrUntrusted marks evidence that cannot be authenticated as host origin.
 	ErrUntrusted = errors.New("USAGE_UNTRUSTED")
 	// ErrDuplicateConflict marks a reused record ID with different content.
-	ErrDuplicateConflict = errors.New("USAGE_UNTRUSTED: duplicate conflicting record")
+	ErrDuplicateConflict = fmt.Errorf("%w: duplicate conflicting record", ErrUntrusted)
 	// ErrAttestation marks a missing, malformed or bad host attestation.
-	ErrAttestation = errors.New("USAGE_UNTRUSTED: invalid attestation")
+	ErrAttestation = fmt.Errorf("%w: invalid attestation", ErrUntrusted)
 	// ErrScope marks a malformed or mismatched launch scope.
-	ErrScope = errors.New("USAGE_UNTRUSTED: invalid scope")
+	ErrScope = fmt.Errorf("%w: invalid scope", ErrUntrusted)
 )
 
 func platformMaxInt() int64 {
@@ -253,6 +254,11 @@ type Cost struct {
 	Source       Source `json:"source"`
 	RateVersion  string `json:"rate_version,omitempty"`
 	TariffDigest string `json:"tariff_digest,omitempty"`
+	// ExactNum and ExactDen carry the reduced exact rational micro-USD amount
+	// when it is not an integer. They are empty when Micro itself is exact.
+	// When present, half-up rounding ExactNum/ExactDen must equal Micro.
+	ExactNum string `json:"exact_micro_num,omitempty"`
+	ExactDen string `json:"exact_micro_den,omitempty"`
 }
 
 // Validate rejects inconsistent source/presence combinations and malformed
@@ -277,6 +283,9 @@ func (c Cost) Validate() error {
 		if c.RateVersion != "" || c.TariffDigest != "" {
 			return fmt.Errorf("%w: unknown cost carries tariff provenance", ErrMalformed)
 		}
+		if c.ExactNum != "" || c.ExactDen != "" {
+			return fmt.Errorf("%w: unknown cost carries exact amount", ErrMalformed)
+		}
 		return nil
 	}
 	switch c.Source {
@@ -300,6 +309,22 @@ func (c Cost) Validate() error {
 		}
 		if !isLowerHex64(c.TariffDigest) {
 			return fmt.Errorf("%w: tariff cost requires lowercase sha256 tariff digest", ErrMalformed)
+		}
+	}
+	if (c.ExactNum == "") != (c.ExactDen == "") {
+		return fmt.Errorf("%w: exact cost requires both numerator and denominator", ErrMalformed)
+	}
+	if c.ExactNum != "" {
+		rat, err := parseExactRatio(c.ExactNum, c.ExactDen)
+		if err != nil {
+			return err
+		}
+		rounded, err := roundRatHalfUp(rat)
+		if err != nil {
+			return err
+		}
+		if rounded != c.Micro {
+			return fmt.Errorf("%w: exact cost does not round to cost_micro", ErrMalformed)
 		}
 	}
 	return nil
@@ -454,9 +479,11 @@ func (s *Signer) KeyID() string {
 	return s.keyID
 }
 
-func canonicalBytes(id string, scope Scope, accounting Accounting) []byte {
+func canonicalBytes(keyID, version, id string, scope Scope, accounting Accounting) []byte {
 	var b bytes.Buffer
 	writeField(&b, "df3-usage-attestation-v1")
+	writeField(&b, keyID)
+	writeField(&b, version)
 	writeField(&b, id)
 	writeField(&b, scope.RunID)
 	writeInt64Field(&b, scope.Attempt)
@@ -480,6 +507,8 @@ func canonicalBytes(id string, scope Scope, accounting Accounting) []byte {
 	writeField(&b, string(accounting.Cost.Source))
 	writeField(&b, accounting.Cost.RateVersion)
 	writeField(&b, accounting.Cost.TariffDigest)
+	writeField(&b, accounting.Cost.ExactNum)
+	writeField(&b, accounting.Cost.ExactDen)
 
 	writeBoolField(&b, accounting.Charge.Known)
 	writeInt64Field(&b, accounting.Charge.Micro)
@@ -501,7 +530,7 @@ func (s *Signer) SignRecord(id string, scope Scope, accounting Accounting) (Reco
 		return Record{}, err
 	}
 	mac := hmac.New(sha256.New, s.key)
-	mac.Write(canonicalBytes(id, scope, accounting))
+	mac.Write(canonicalBytes(s.keyID, AttestationVersion, id, scope, accounting))
 	signature := hex.EncodeToString(mac.Sum(nil))
 	return Record{
 		ID:         id,
@@ -543,7 +572,7 @@ func (s *Signer) VerifyRecord(record Record) error {
 		return fmt.Errorf("%w: malformed signature encoding", ErrAttestation)
 	}
 	mac := hmac.New(sha256.New, s.key)
-	mac.Write(canonicalBytes(record.ID, record.Scope, record.Accounting))
+	mac.Write(canonicalBytes(record.Attestation.KeyID, record.Attestation.Version, record.ID, record.Scope, record.Accounting))
 	expected := mac.Sum(nil)
 	if !hmac.Equal(provided, expected) {
 		return fmt.Errorf("%w: signature mismatch", ErrAttestation)
@@ -553,7 +582,9 @@ func (s *Signer) VerifyRecord(record Record) error {
 
 // Totals is an additive roll-up over accepted records. Known*Records counts
 // show partial coverage for each measured field, so partial sums are never
-// presented as complete totals.
+// presented as complete totals. When conflicting evidence invalidates a
+// measurement dimension, its contribution is removed and the matching
+// *Untrusted flag is set permanently while unrelated records remain intact.
 type Totals struct {
 	Records            int64 `json:"records"`
 	KnownTokenRecords  int64 `json:"known_token_records"`
@@ -566,6 +597,10 @@ type Totals struct {
 	CacheWriteTokens   int64 `json:"cache_write_tokens"`
 	CostMicro          int64 `json:"cost_micro"`
 	ChargeMicro        int64 `json:"charge_micro"`
+	DisputedRecords    int64 `json:"disputed_records,omitempty"`
+	TokensUntrusted    bool  `json:"tokens_untrusted,omitempty"`
+	CostUntrusted      bool  `json:"cost_untrusted,omitempty"`
+	ChargeUntrusted    bool  `json:"charge_untrusted,omitempty"`
 }
 
 func addCount(current int64) (int64, error) {
@@ -579,60 +614,148 @@ func addCount(current int64) (int64, error) {
 	return next, nil
 }
 
-func (t Totals) add(a Accounting) (Totals, error) {
+func addAccountingTotals(t Totals, costSum *big.Rat, a Accounting) (Totals, *big.Rat, error) {
 	next := t
+	nextCost := new(big.Rat)
+	if costSum != nil {
+		nextCost.Set(costSum)
+	}
 	var err error
 	if next.Records, err = addCount(next.Records); err != nil {
-		return Totals{}, err
+		return Totals{}, nil, err
 	}
 	if a.Tokens.Known {
 		if next.KnownTokenRecords, err = addCount(next.KnownTokenRecords); err != nil {
-			return Totals{}, err
+			return Totals{}, nil, err
 		}
 		if next.InputTokens, err = checkedAddInt64(next.InputTokens, a.Tokens.In, "tokens_in total"); err != nil {
-			return Totals{}, err
+			return Totals{}, nil, err
 		}
 		if next.OutputTokens, err = checkedAddInt64(next.OutputTokens, a.Tokens.Out, "tokens_out total"); err != nil {
-			return Totals{}, err
+			return Totals{}, nil, err
 		}
 		if a.Tokens.CacheKnown {
 			if next.KnownCacheRecords, err = addCount(next.KnownCacheRecords); err != nil {
-				return Totals{}, err
+				return Totals{}, nil, err
 			}
 			if next.CacheReadTokens, err = checkedAddInt64(next.CacheReadTokens, a.Tokens.Cached, "cached_tokens total"); err != nil {
-				return Totals{}, err
+				return Totals{}, nil, err
 			}
 			if next.CacheWriteTokens, err = checkedAddInt64(next.CacheWriteTokens, a.Tokens.CacheWrite, "cache_write_tokens total"); err != nil {
-				return Totals{}, err
+				return Totals{}, nil, err
 			}
 		}
 	}
 	if a.Cost.Known {
 		if next.KnownCostRecords, err = addCount(next.KnownCostRecords); err != nil {
-			return Totals{}, err
+			return Totals{}, nil, err
 		}
-		if next.CostMicro, err = checkedAddInt64(next.CostMicro, a.Cost.Micro, "cost_micro total"); err != nil {
-			return Totals{}, err
+		exact, err := costExactMicro(a.Cost)
+		if err != nil {
+			return Totals{}, nil, err
+		}
+		nextCost.Add(nextCost, exact)
+		if next.CostMicro, err = roundRatHalfUp(nextCost); err != nil {
+			return Totals{}, nil, err
 		}
 	}
 	if a.Charge.Known {
 		if next.KnownChargeRecords, err = addCount(next.KnownChargeRecords); err != nil {
-			return Totals{}, err
+			return Totals{}, nil, err
 		}
 		if next.ChargeMicro, err = checkedAddInt64(next.ChargeMicro, a.Charge.Micro, "charge_micro total"); err != nil {
-			return Totals{}, err
+			return Totals{}, nil, err
 		}
 	}
-	return next, nil
+	return next, nextCost, nil
+}
+
+func removeAccountingTotals(t Totals, costSum *big.Rat, a Accounting) (Totals, *big.Rat, error) {
+	next := t
+	nextCost := new(big.Rat)
+	if costSum != nil {
+		nextCost.Set(costSum)
+	}
+	if next.Records <= 0 {
+		return Totals{}, nil, fmt.Errorf("%w: ledger record underflow", ErrMalformed)
+	}
+	next.Records--
+	if a.Tokens.Known {
+		if next.KnownTokenRecords <= 0 || next.InputTokens < a.Tokens.In || next.OutputTokens < a.Tokens.Out {
+			return Totals{}, nil, fmt.Errorf("%w: ledger token underflow", ErrMalformed)
+		}
+		next.KnownTokenRecords--
+		next.InputTokens -= a.Tokens.In
+		next.OutputTokens -= a.Tokens.Out
+		if a.Tokens.CacheKnown {
+			if next.KnownCacheRecords <= 0 || next.CacheReadTokens < a.Tokens.Cached || next.CacheWriteTokens < a.Tokens.CacheWrite {
+				return Totals{}, nil, fmt.Errorf("%w: ledger cache underflow", ErrMalformed)
+			}
+			next.KnownCacheRecords--
+			next.CacheReadTokens -= a.Tokens.Cached
+			next.CacheWriteTokens -= a.Tokens.CacheWrite
+		}
+	}
+	if a.Cost.Known {
+		if next.KnownCostRecords <= 0 {
+			return Totals{}, nil, fmt.Errorf("%w: ledger cost underflow", ErrMalformed)
+		}
+		exact, err := costExactMicro(a.Cost)
+		if err != nil {
+			return Totals{}, nil, err
+		}
+		next.KnownCostRecords--
+		nextCost.Sub(nextCost, exact)
+		if nextCost.Sign() < 0 {
+			return Totals{}, nil, fmt.Errorf("%w: ledger exact cost underflow", ErrMalformed)
+		}
+		var errRound error
+		if next.CostMicro, errRound = roundRatHalfUp(nextCost); errRound != nil {
+			return Totals{}, nil, errRound
+		}
+	}
+	if a.Charge.Known {
+		if next.KnownChargeRecords <= 0 || next.ChargeMicro < a.Charge.Micro {
+			return Totals{}, nil, fmt.Errorf("%w: ledger charge underflow", ErrMalformed)
+		}
+		next.KnownChargeRecords--
+		next.ChargeMicro -= a.Charge.Micro
+	}
+	return next, nextCost, nil
+}
+
+func pinnedLaunchMatches(existing, candidate Scope) bool {
+	return existing.RunID == candidate.RunID &&
+		existing.Attempt == candidate.Attempt &&
+		existing.Backend == candidate.Backend &&
+		existing.Model == candidate.Model &&
+		existing.Session == candidate.Session &&
+		existing.StartOffset == candidate.StartOffset &&
+		existing.StartMS == candidate.StartMS
+}
+
+func scopesOverlap(a, b Scope) bool {
+	return a.StartMS <= b.EndMS && b.StartMS <= a.EndMS
+}
+
+type ledgerEntry struct {
+	digest     string
+	scope      Scope
+	accounting Accounting
 }
 
 // Ledger verifies signed records, makes exact duplicate record IDs idempotent,
-// rejects conflicting duplicates, and maintains deterministic totals.
+// rejects conflicting duplicates, enforces launch pinning and non-overlapping
+// sessions, and maintains deterministic totals. A conflicting duplicate
+// permanently invalidates that record ID, removes its contribution and marks
+// affected measurement dimensions untrusted.
 type Ledger struct {
-	mu     sync.Mutex
-	signer *Signer
-	seen   map[string]string
-	totals Totals
+	mu        sync.Mutex
+	signer    *Signer
+	seen      map[string]ledgerEntry
+	disputed  map[string]struct{}
+	costExact *big.Rat
+	totals    Totals
 }
 
 // NewLedger creates a ledger bound to one host signer.
@@ -640,12 +763,19 @@ func NewLedger(signer *Signer) (*Ledger, error) {
 	if signer == nil {
 		return nil, fmt.Errorf("%w: signer is required", ErrMalformed)
 	}
-	return &Ledger{signer: signer, seen: make(map[string]string)}, nil
+	return &Ledger{
+		signer:    signer,
+		seen:      make(map[string]ledgerEntry),
+		disputed:  make(map[string]struct{}),
+		costExact: new(big.Rat),
+	}, nil
 }
 
 // Apply verifies record and adds it once. It returns duplicate=true only for an
-// identical previously accepted record. Conflicting duplicates and
-// unverifiable records leave the ledger unchanged.
+// identical previously accepted record. A conflicting duplicate permanently
+// invalidates that record ID, removes its contribution and returns
+// ErrDuplicateConflict. Re-applying a disputed ID stays rejected. Unverifiable
+// records leave the ledger unchanged.
 func (l *Ledger) Apply(record Record) (duplicate bool, err error) {
 	if l == nil || l.signer == nil {
 		return false, fmt.Errorf("%w: nil ledger", ErrMalformed)
@@ -653,24 +783,74 @@ func (l *Ledger) Apply(record Record) (duplicate bool, err error) {
 	if err := l.signer.VerifyRecord(record); err != nil {
 		return false, err
 	}
-	payload := canonicalBytes(record.ID, record.Scope, record.Accounting)
+	payload := canonicalBytes(record.Attestation.KeyID, record.Attestation.Version, record.ID, record.Scope, record.Accounting)
 	digest := sha256.Sum256(payload)
 	recordDigest := hex.EncodeToString(digest[:])
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.seen == nil {
+		l.seen = make(map[string]ledgerEntry)
+	}
+	if l.disputed == nil {
+		l.disputed = make(map[string]struct{})
+	}
+	if l.costExact == nil {
+		l.costExact = new(big.Rat)
+	}
+	if _, ok := l.disputed[record.ID]; ok {
+		return false, fmt.Errorf("%w: record %q is disputed", ErrDuplicateConflict, record.ID)
+	}
 	if existing, ok := l.seen[record.ID]; ok {
-		if existing == recordDigest {
+		if existing.digest == recordDigest {
 			return true, nil
 		}
+		// Conflicting duplicate: permanently invalidate this record ID, remove
+		// its previously accepted contribution and distrust affected dimensions.
+		nextTotals, nextCost, err := removeAccountingTotals(l.totals, l.costExact, existing.accounting)
+		if err != nil {
+			return false, err
+		}
+		if nextTotals.DisputedRecords, err = addCount(nextTotals.DisputedRecords); err != nil {
+			return false, err
+		}
+		if existing.accounting.Tokens.Known || record.Accounting.Tokens.Known {
+			nextTotals.TokensUntrusted = true
+		}
+		if existing.accounting.Cost.Known || record.Accounting.Cost.Known {
+			nextTotals.CostUntrusted = true
+		}
+		if existing.accounting.Charge.Known || record.Accounting.Charge.Known {
+			nextTotals.ChargeUntrusted = true
+		}
+		delete(l.seen, record.ID)
+		l.disputed[record.ID] = struct{}{}
+		l.totals = nextTotals
+		l.costExact = nextCost
 		return false, fmt.Errorf("%w: record %q", ErrDuplicateConflict, record.ID)
 	}
-	next, err := l.totals.add(record.Accounting)
+
+	for _, existing := range l.seen {
+		if existing.scope.LaunchNonce == record.Scope.LaunchNonce {
+			if !pinnedLaunchMatches(existing.scope, record.Scope) {
+				return false, fmt.Errorf("%w: launch nonce %q scope mismatch", ErrScope, record.Scope.LaunchNonce)
+			}
+			continue
+		}
+		if existing.scope.Backend == record.Scope.Backend && existing.scope.Session == record.Scope.Session {
+			if existing.scope.StartOffset == record.Scope.StartOffset || scopesOverlap(existing.scope, record.Scope) {
+				return false, fmt.Errorf("%w: overlapping launch session for backend %q session %q", ErrScope, record.Scope.Backend, record.Scope.Session)
+			}
+		}
+	}
+
+	nextTotals, nextCost, err := addAccountingTotals(l.totals, l.costExact, record.Accounting)
 	if err != nil {
 		return false, err
 	}
-	l.seen[record.ID] = recordDigest
-	l.totals = next
+	l.seen[record.ID] = ledgerEntry{digest: recordDigest, scope: record.Scope, accounting: record.Accounting}
+	l.totals = nextTotals
+	l.costExact = nextCost
 	return false, nil
 }
 

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"strings"
 	"sync"
@@ -176,30 +177,27 @@ func (r Rates) normalized() (Rates, error) {
 	if !r.Output.Present() {
 		return Rates{}, fmt.Errorf("%w: output", ErrMissingDimension)
 	}
-	canonical := func(name string, in Rate, required bool) (Rate, error) {
+	canonical := func(name string, in Rate) (Rate, error) {
 		if !in.Present() {
-			if required {
-				return Rate{}, fmt.Errorf("%w: %s", ErrMissingDimension, name)
-			}
 			return Rate{}, nil
 		}
 		rate, err := in.Canonical()
 		if err != nil {
-			return Rate{}, fmt.Errorf("%w: %s rate: %v", ErrMalformed, name, err)
+			return Rate{}, fmt.Errorf("%w: %s rate: %w", ErrMalformed, name, err)
 		}
 		return rate, nil
 	}
 	var err error
-	if out.UncachedInput, err = canonical("uncached input", r.UncachedInput, true); err != nil {
+	if out.UncachedInput, err = canonical("uncached input", r.UncachedInput); err != nil {
 		return Rates{}, err
 	}
-	if out.CacheRead, err = canonical("cache read", r.CacheRead, false); err != nil {
+	if out.CacheRead, err = canonical("cache read", r.CacheRead); err != nil {
 		return Rates{}, err
 	}
-	if out.CacheWrite, err = canonical("cache write", r.CacheWrite, false); err != nil {
+	if out.CacheWrite, err = canonical("cache write", r.CacheWrite); err != nil {
 		return Rates{}, err
 	}
-	if out.Output, err = canonical("output", r.Output, true); err != nil {
+	if out.Output, err = canonical("output", r.Output); err != nil {
 		return Rates{}, err
 	}
 	return out, nil
@@ -452,17 +450,202 @@ func roundRatHalfUp(value *big.Rat) (int64, error) {
 	return micro, nil
 }
 
-// PriceTariff computes exact integer micro-USD from a validated tariff and
-// normalized tokens. Every measured dimension contributes an exact rational
-// term; terms are summed before the single half-up micro-USD rounding.
-func PriceTariff(tariff Tariff, tokens Tokens) (Cost, error) {
-	n, err := tariff.normalized()
+// parseCanonicalUint parses a canonical nonnegative base-10 integer string with
+// no sign and no leading zeros.
+func parseCanonicalUint(s string) (*big.Int, error) {
+	if s == "" || (len(s) > 1 && s[0] == '0') {
+		return nil, fmt.Errorf("%w: non-canonical integer %q", ErrMalformed, s)
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return nil, fmt.Errorf("%w: non-canonical integer %q", ErrMalformed, s)
+		}
+	}
+	z, ok := new(big.Int).SetString(s, 10)
+	if !ok {
+		return nil, fmt.Errorf("%w: non-canonical integer %q", ErrMalformed, s)
+	}
+	return z, nil
+}
+
+// parseExactRatio validates a canonical reduced non-integer rational micro-USD
+// representation. Integer amounts are carried directly in Cost.Micro.
+func parseExactRatio(numStr, denStr string) (*big.Rat, error) {
+	num, err := parseCanonicalUint(numStr)
+	if err != nil {
+		return nil, err
+	}
+	den, err := parseCanonicalUint(denStr)
+	if err != nil {
+		return nil, err
+	}
+	if den.Sign() <= 0 {
+		return nil, fmt.Errorf("%w: exact cost denominator must be positive", ErrMalformed)
+	}
+	if den.Cmp(big.NewInt(1)) == 0 {
+		return nil, fmt.Errorf("%w: integer exact cost belongs in cost_micro", ErrMalformed)
+	}
+	g := new(big.Int).GCD(nil, nil, num, den)
+	if g.Cmp(big.NewInt(1)) != 0 {
+		return nil, fmt.Errorf("%w: exact cost ratio is not reduced", ErrMalformed)
+	}
+	return new(big.Rat).SetFrac(num, den), nil
+}
+
+// costExactMicro returns the exact rational micro-USD contribution of a
+// validated known Cost. Unknown costs contribute nil.
+func costExactMicro(c Cost) (*big.Rat, error) {
+	if !c.Known {
+		return nil, nil
+	}
+	if c.ExactDen != "" {
+		return parseExactRatio(c.ExactNum, c.ExactDen)
+	}
+	return new(big.Rat).SetInt64(c.Micro), nil
+}
+
+func formatExactRatio(rat *big.Rat) (string, string) {
+	if rat.Denom().Cmp(big.NewInt(1)) == 0 {
+		return "", ""
+	}
+	return rat.Num().String(), rat.Denom().String()
+}
+
+// ExactCost is an exact unrounded cost in micro-USD with full provenance.
+// Callers can sum ExactCost values before rounding half-up once through Cost or
+// Aggregate.
+type ExactCost struct {
+	Known        bool
+	MicroUSD     *big.Rat
+	Source       Source
+	RateVersion  string
+	TariffDigest string
+}
+
+// rat returns a defensive copy of the exact micro-USD amount.
+func (e ExactCost) rat() (*big.Rat, error) {
+	if !e.Known || e.MicroUSD == nil {
+		return nil, fmt.Errorf("%w: known exact cost requires an amount", ErrIncomplete)
+	}
+	if e.MicroUSD.Sign() < 0 {
+		return nil, fmt.Errorf("%w: negative exact cost", ErrMalformed)
+	}
+	return new(big.Rat).Set(e.MicroUSD), nil
+}
+
+// Cost rounds the exact micro-USD amount half-up once to an integer Cost,
+// preserving the exact non-integer rational for later aggregation.
+func (e ExactCost) Cost() (Cost, error) {
+	rat, err := e.rat()
 	if err != nil {
 		return Cost{}, err
 	}
-	inputs, err := tokens.PricingInputs()
+	micro, err := roundRatHalfUp(rat)
 	if err != nil {
 		return Cost{}, err
+	}
+	num, den := formatExactRatio(rat)
+	cost := Cost{
+		Known:        true,
+		Micro:        micro,
+		Source:       e.Source,
+		RateVersion:  e.RateVersion,
+		TariffDigest: e.TariffDigest,
+		ExactNum:     num,
+		ExactDen:     den,
+	}
+	if err := cost.Validate(); err != nil {
+		return Cost{}, err
+	}
+	return cost, nil
+}
+
+// Aggregate sums exact monetary costs and rounds half-up once to micro-USD at
+// the run boundary, so rounding never happens per record.
+type Aggregate struct {
+	known int64
+	sum   *big.Rat
+}
+
+// Add accumulates one exact known cost. Unknown costs are ignored.
+func (a *Aggregate) Add(cost ExactCost) error {
+	if a == nil {
+		return fmt.Errorf("%w: nil aggregate", ErrMalformed)
+	}
+	if !cost.Known {
+		if cost.MicroUSD != nil && cost.MicroUSD.Sign() != 0 {
+			return fmt.Errorf("%w: unknown exact cost carries amount", ErrMalformed)
+		}
+		return nil
+	}
+	rat, err := cost.rat()
+	if err != nil {
+		return err
+	}
+	if a.sum == nil {
+		a.sum = new(big.Rat)
+	}
+	a.sum.Add(a.sum, rat)
+	if a.known == math.MaxInt64 || a.known+1 > platformMaxInt() {
+		return fmt.Errorf("%w: aggregate record count overflow", ErrOverflow)
+	}
+	a.known++
+	return nil
+}
+
+// AddCost accumulates a validated known Cost using its exact contribution.
+func (a *Aggregate) AddCost(cost Cost) error {
+	if a == nil {
+		return fmt.Errorf("%w: nil aggregate", ErrMalformed)
+	}
+	if err := cost.Validate(); err != nil {
+		return err
+	}
+	if !cost.Known {
+		return nil
+	}
+	rat, err := costExactMicro(cost)
+	if err != nil {
+		return err
+	}
+	if a.sum == nil {
+		a.sum = new(big.Rat)
+	}
+	a.sum.Add(a.sum, rat)
+	if a.known == math.MaxInt64 || a.known+1 > platformMaxInt() {
+		return fmt.Errorf("%w: aggregate record count overflow", ErrOverflow)
+	}
+	a.known++
+	return nil
+}
+
+// KnownCostRecords returns the count of known costs accumulated.
+func (a *Aggregate) KnownCostRecords() int64 {
+	if a == nil {
+		return 0
+	}
+	return a.known
+}
+
+// MicroUSD rounds the exact accumulated total half-up once to int64 micro-USD.
+func (a *Aggregate) MicroUSD() (int64, error) {
+	if a == nil || a.sum == nil {
+		return 0, nil
+	}
+	return roundRatHalfUp(a.sum)
+}
+
+// PriceTariffExact computes the exact unrounded rational micro-USD cost from a
+// validated tariff and normalized tokens. Every measured dimension contributes
+// an exact rational term.
+func PriceTariffExact(tariff Tariff, tokens Tokens) (ExactCost, error) {
+	n, err := tariff.normalized()
+	if err != nil {
+		return ExactCost{}, err
+	}
+	inputs, err := tokens.PricingInputs()
+	if err != nil {
+		return ExactCost{}, err
 	}
 	total := new(big.Rat)
 	addDimension := func(name string, count int64, rate Rate) error {
@@ -478,43 +661,64 @@ func PriceTariff(tariff Tariff, tokens Tokens) (Cost, error) {
 		return nil
 	}
 	if err := addDimension("uncached input", inputs.UncachedInput, n.Rates.UncachedInput); err != nil {
-		return Cost{}, err
+		return ExactCost{}, err
 	}
 	if err := addDimension("cache read", inputs.CacheRead, n.Rates.CacheRead); err != nil {
-		return Cost{}, err
+		return ExactCost{}, err
 	}
 	if err := addDimension("cache write", inputs.CacheWrite, n.Rates.CacheWrite); err != nil {
-		return Cost{}, err
+		return ExactCost{}, err
 	}
 	if err := addDimension("output", inputs.Output, n.Rates.Output); err != nil {
-		return Cost{}, err
+		return ExactCost{}, err
 	}
-	micro, err := roundRatHalfUp(total)
-	if err != nil {
-		return Cost{}, err
+	if _, err := roundRatHalfUp(total); err != nil {
+		return ExactCost{}, err
 	}
-	cost := Cost{
+	return ExactCost{
 		Known:        true,
-		Micro:        micro,
+		MicroUSD:     total,
 		Source:       SourceTariff,
 		RateVersion:  n.Version,
 		TariffDigest: tariffDigest(n),
-	}
-	if err := cost.Validate(); err != nil {
+	}, nil
+}
+
+// PriceTariff computes exact integer micro-USD from a validated tariff and
+// normalized tokens. Every measured dimension contributes an exact rational
+// term; terms are summed before the single half-up micro-USD rounding.
+func PriceTariff(tariff Tariff, tokens Tokens) (Cost, error) {
+	exact, err := PriceTariffExact(tariff, tokens)
+	if err != nil {
 		return Cost{}, err
 	}
-	return cost, nil
+	return exact.Cost()
+}
+
+// ProviderCostExact converts provider-reported billed USD to an exact
+// unrounded micro-USD cost.
+func ProviderCostExact(usd USD) (ExactCost, error) {
+	exact := usd.value()
+	exact.Mul(exact, big.NewRat(1_000_000, 1))
+	if _, err := roundRatHalfUp(exact); err != nil {
+		return ExactCost{}, err
+	}
+	return ExactCost{
+		Known:    true,
+		MicroUSD: exact,
+		Source:   SourceProvider,
+	}, nil
 }
 
 // ProviderCost converts provider-reported billed USD to the measured cost
 // allocation. Provider-reported cost takes precedence over tariff estimates.
 func ProviderCost(usd USD) (Cost, error) {
-	micro, err := usd.MicroUSD()
+	exact, err := ProviderCostExact(usd)
 	if err != nil {
 		return Cost{}, err
 	}
-	cost := Cost{Known: true, Micro: micro, Source: SourceProvider}
-	if err := cost.Validate(); err != nil {
+	cost, err := exact.Cost()
+	if err != nil {
 		return Cost{}, err
 	}
 	return cost, nil

@@ -198,6 +198,8 @@ func TestCostChargeValidationAndSeparation(t *testing.T) {
 		{Known: true, Micro: 0, Source: SourceProvider, RateVersion: "provider-schema-1"},
 		{Known: true, Micro: 0, Source: SourceTariff, RateVersion: "v1", TariffDigest: digest},
 		{Known: true, Micro: 12, Source: SourceTariff, RateVersion: "v1", TariffDigest: digest},
+		{Known: true, Micro: 0, Source: SourceProvider, ExactNum: "2", ExactDen: "5"},
+		{Known: true, Micro: 1, Source: SourceProvider, ExactNum: "1", ExactDen: "2"},
 		{Known: false, Source: SourceUnknown},
 	}
 	for i, c := range validCosts {
@@ -227,6 +229,15 @@ func TestCostChargeValidationAndSeparation(t *testing.T) {
 		{"tariff uppercase digest", Cost{Known: true, Source: SourceTariff, RateVersion: "v1", TariffDigest: strings.Repeat("A", 64)}, ErrMalformed},
 		{"tariff nonhex digest", Cost{Known: true, Source: SourceTariff, RateVersion: "v1", TariffDigest: strings.Repeat("g", 64)}, ErrMalformed},
 		{"provider whitespace version", Cost{Known: true, Source: SourceProvider, RateVersion: "bad version"}, ErrMalformed},
+		{"unknown with exact", Cost{Source: SourceUnknown, ExactNum: "2", ExactDen: "5"}, ErrMalformed},
+		{"exact missing den", Cost{Known: true, Micro: 0, Source: SourceProvider, ExactNum: "1"}, ErrMalformed},
+		{"exact missing num", Cost{Known: true, Micro: 0, Source: SourceProvider, ExactDen: "2"}, ErrMalformed},
+		{"exact leading zero", Cost{Known: true, Micro: 0, Source: SourceProvider, ExactNum: "02", ExactDen: "5"}, ErrMalformed},
+		{"exact zero den", Cost{Known: true, Micro: 0, Source: SourceProvider, ExactNum: "1", ExactDen: "0"}, ErrMalformed},
+		{"exact unreduced", Cost{Known: true, Micro: 0, Source: SourceProvider, ExactNum: "2", ExactDen: "4"}, ErrMalformed},
+		{"exact integer den", Cost{Known: true, Micro: 0, Source: SourceProvider, ExactNum: "0", ExactDen: "1"}, ErrMalformed},
+		{"exact negative sign", Cost{Known: true, Micro: 0, Source: SourceProvider, ExactNum: "-1", ExactDen: "2"}, ErrMalformed},
+		{"exact rounds to other micro", Cost{Known: true, Micro: 0, Source: SourceProvider, ExactNum: "1", ExactDen: "2"}, ErrMalformed},
 	}
 	for _, tc := range invalidCosts {
 		if err := tc.cost.Validate(); !errors.Is(err, tc.want) {
@@ -405,6 +416,33 @@ func TestSignerAttestationScopeAndTamper(t *testing.T) {
 	if again.Attestation.MAC != record.Attestation.MAC {
 		t.Fatalf("signature is not deterministic")
 	}
+	// KeyID and AttestationVersion are bound directly into the HMAC input.
+	sameKeyOtherID, err := NewSigner("host-key-2", bytes.Repeat([]byte{0x11}, 32))
+	if err != nil {
+		t.Fatalf("NewSigner same key other id: %v", err)
+	}
+	otherIDRecord, err := sameKeyOtherID.SignRecord("record-0001", scope, accounting)
+	if err != nil {
+		t.Fatalf("SignRecord other id: %v", err)
+	}
+	if otherIDRecord.Attestation.MAC == record.Attestation.MAC {
+		t.Fatalf("key id must be bound into canonical bytes")
+	}
+	canonical := canonicalBytes("host-key-1", AttestationVersion, "record-0001", scope, accounting)
+	otherVersion := canonicalBytes("host-key-1", "usage-v2", "record-0001", scope, accounting)
+	if bytes.Equal(canonical, otherVersion) {
+		t.Fatalf("attestation version must be bound into canonical bytes")
+	}
+	otherKeyID := canonicalBytes("host-key-2", AttestationVersion, "record-0001", scope, accounting)
+	if bytes.Equal(canonical, otherKeyID) {
+		t.Fatalf("key id must be bound into canonical bytes")
+	}
+	// Untrusted error sentinels compose with ErrUntrusted.
+	for _, sentinel := range []error{ErrDuplicateConflict, ErrAttestation, ErrScope} {
+		if !errors.Is(sentinel, ErrUntrusted) {
+			t.Fatalf("%v does not wrap ErrUntrusted", sentinel)
+		}
+	}
 
 	if _, err := (*Signer)(nil).SignRecord("record-0001", scope, accounting); !errors.Is(err, ErrMalformed) {
 		t.Fatalf("nil signer sign: got %v", err)
@@ -462,6 +500,24 @@ func TestSignerAttestationScopeAndTamper(t *testing.T) {
 		if err := signer.VerifyRecord(tampered); !errors.Is(err, ErrAttestation) {
 			t.Fatalf("tamper %s: got %v, want ErrAttestation", tc.name, err)
 		}
+	}
+
+	// Exact rational cost provenance is validated and bound into the HMAC.
+	exactAccounting := accounting
+	exactAccounting.Cost = Cost{Known: true, Micro: 0, Source: SourceProvider, ExactNum: "1", ExactDen: "3"}
+	exactRecord, err := signer.SignRecord("record-exact", scope, exactAccounting)
+	if err != nil {
+		t.Fatalf("SignRecord exact: %v", err)
+	}
+	if err := signer.VerifyRecord(exactRecord); err != nil {
+		t.Fatalf("VerifyRecord exact: %v", err)
+	}
+	tamperedExact := exactRecord
+	// 1/4 also rounds half-up to 0 micro, so only the MAC can catch this swap.
+	tamperedExact.Accounting.Cost.ExactNum = "1"
+	tamperedExact.Accounting.Cost.ExactDen = "4"
+	if err := signer.VerifyRecord(tamperedExact); !errors.Is(err, ErrAttestation) {
+		t.Fatalf("exact provenance tamper: got %v, want ErrAttestation", err)
 	}
 
 	attTampers := []struct {
@@ -581,24 +637,6 @@ func TestLedgerIdempotencyConflictsAndTotals(t *testing.T) {
 		t.Fatalf("duplicate changed totals: %+v", got)
 	}
 
-	// Same ID with different valid accounting is a conflicting duplicate.
-	conflictAccounting := firstAccounting
-	conflictAccounting.Charge.Micro++
-	conflict := signedTestRecord(t, signer, "record-1", validScope(), conflictAccounting)
-	if _, err := ledger.Apply(conflict); !errors.Is(err, ErrDuplicateConflict) {
-		t.Fatalf("conflicting duplicate: got %v, want ErrDuplicateConflict", err)
-	}
-	// Same ID with different scope is also a conflicting duplicate.
-	otherScope := validScope()
-	otherScope.Session = "session-other"
-	conflictScope := signedTestRecord(t, signer, "record-1", otherScope, firstAccounting)
-	if _, err := ledger.Apply(conflictScope); !errors.Is(err, ErrDuplicateConflict) {
-		t.Fatalf("scope duplicate: got %v, want ErrDuplicateConflict", err)
-	}
-	if got := ledger.Totals(); got != want {
-		t.Fatalf("conflict changed totals: %+v", got)
-	}
-
 	// A tampered record with a fresh ID is rejected without changing totals.
 	forged := signedTestRecord(t, signer, "record-forged", validScope(), firstAccounting)
 	forged.Accounting.Charge.Micro++
@@ -644,6 +682,351 @@ func TestLedgerIdempotencyConflictsAndTotals(t *testing.T) {
 	var nilLedger *Ledger
 	if nilLedger.Totals() != (Totals{}) {
 		t.Fatalf("nil ledger totals must be zero")
+	}
+}
+
+func TestLedgerConflictingDuplicateInvalidatesDisputedMeasurements(t *testing.T) {
+	signer := testSigner(t)
+	ledger, err := NewLedger(signer)
+	if err != nil {
+		t.Fatalf("NewLedger: %v", err)
+	}
+
+	keepAccounting := Accounting{
+		Tokens: Tokens{Known: true, In: 10, Out: 5, CacheKnown: true, Cached: 2, CacheWrite: 1},
+		Cost:   Cost{Known: true, Micro: 100, Source: SourceProvider},
+		Charge: Charge{Known: true, Micro: 50},
+	}
+	keep := signedTestRecord(t, signer, "keep-1", validScope(), keepAccounting)
+	if _, err := ledger.Apply(keep); err != nil {
+		t.Fatalf("keep apply: %v", err)
+	}
+
+	dupAccounting := Accounting{
+		Tokens: Tokens{Known: true, In: 20, Out: 10, CacheKnown: true, Cached: 4, CacheWrite: 2},
+		Cost:   Cost{Known: true, Micro: 200, Source: SourceProvider},
+		Charge: Charge{Known: true, Micro: 80},
+	}
+	firstDup := signedTestRecord(t, signer, "dup-1", validScope(), dupAccounting)
+	if duplicate, err := ledger.Apply(firstDup); err != nil || duplicate {
+		t.Fatalf("dup first apply: duplicate=%v err=%v", duplicate, err)
+	}
+	beforeConflict := ledger.Totals()
+	if beforeConflict.Records != 2 || beforeConflict.InputTokens != 30 || beforeConflict.CostMicro != 300 || beforeConflict.ChargeMicro != 130 {
+		t.Fatalf("totals before conflict = %+v", beforeConflict)
+	}
+
+	conflictAccounting := dupAccounting
+	conflictAccounting.Charge.Micro = 81
+	conflict := signedTestRecord(t, signer, "dup-1", validScope(), conflictAccounting)
+	if _, err := ledger.Apply(conflict); !errors.Is(err, ErrDuplicateConflict) || !errors.Is(err, ErrUntrusted) {
+		t.Fatalf("conflicting duplicate: got %v, want ErrDuplicateConflict wrapping ErrUntrusted", err)
+	}
+	wantDisputed := Totals{
+		Records:            1,
+		KnownTokenRecords:  1,
+		KnownCacheRecords:  1,
+		KnownCostRecords:   1,
+		KnownChargeRecords: 1,
+		InputTokens:        10,
+		OutputTokens:       5,
+		CacheReadTokens:    2,
+		CacheWriteTokens:   1,
+		CostMicro:          100,
+		ChargeMicro:        50,
+		DisputedRecords:    1,
+		TokensUntrusted:    true,
+		CostUntrusted:      true,
+		ChargeUntrusted:    true,
+	}
+	if got := ledger.Totals(); got != wantDisputed {
+		t.Fatalf("totals after conflict = %+v, want %+v", got, wantDisputed)
+	}
+
+	// Replays of the disputed ID stay rejected forever, identical or not.
+	if _, err := ledger.Apply(firstDup); !errors.Is(err, ErrDuplicateConflict) {
+		t.Fatalf("replay accepted record of disputed id: got %v, want ErrDuplicateConflict", err)
+	}
+	if _, err := ledger.Apply(conflict); !errors.Is(err, ErrDuplicateConflict) {
+		t.Fatalf("replay conflicting record of disputed id: got %v, want ErrDuplicateConflict", err)
+	}
+	third := signedTestRecord(t, signer, "dup-1", validScope(), keepAccounting)
+	if _, err := ledger.Apply(third); !errors.Is(err, ErrDuplicateConflict) {
+		t.Fatalf("third variant of disputed id: got %v, want ErrDuplicateConflict", err)
+	}
+	if got := ledger.Totals(); got != wantDisputed {
+		t.Fatalf("replays changed totals: %+v", got)
+	}
+
+	// Unrelated uncontested records remain intact while untrusted flags persist.
+	after := signedTestRecord(t, signer, "after-1", validScope(), Accounting{
+		Cost:   Cost{Known: true, Micro: 7, Source: SourceProvider},
+		Charge: Charge{Known: true, Micro: 0},
+	})
+	if _, err := ledger.Apply(after); err != nil {
+		t.Fatalf("after apply: %v", err)
+	}
+	wantAfter := wantDisputed
+	wantAfter.Records = 2
+	wantAfter.KnownCostRecords = 2
+	wantAfter.KnownChargeRecords = 2
+	wantAfter.CostMicro = 107
+	if got := ledger.Totals(); got != wantAfter {
+		t.Fatalf("totals after uncontested record = %+v, want %+v", got, wantAfter)
+	}
+
+	// Scope-only conflicts invalidate only dimensions the disputed record measured.
+	scopeLedger, err := NewLedger(signer)
+	if err != nil {
+		t.Fatalf("NewLedger scope: %v", err)
+	}
+	tokenOnly := Accounting{Tokens: validTokens(), Cost: Cost{Source: SourceUnknown}}
+	scopeRecord := signedTestRecord(t, signer, "scope-dup", validScope(), tokenOnly)
+	if _, err := scopeLedger.Apply(scopeRecord); err != nil {
+		t.Fatalf("scope record apply: %v", err)
+	}
+	changedScope := validScope()
+	changedScope.Model = "model-beta"
+	scopeConflict := signedTestRecord(t, signer, "scope-dup", changedScope, tokenOnly)
+	if _, err := scopeLedger.Apply(scopeConflict); !errors.Is(err, ErrDuplicateConflict) {
+		t.Fatalf("scope conflict: got %v, want ErrDuplicateConflict", err)
+	}
+	gotScope := scopeLedger.Totals()
+	if gotScope != (Totals{DisputedRecords: 1, TokensUntrusted: true}) {
+		t.Fatalf("scope conflict totals = %+v", gotScope)
+	}
+}
+
+func TestLedgerLaunchScopePinningAndOverlappingSessions(t *testing.T) {
+	signer := testSigner(t)
+	ledger, err := NewLedger(signer)
+	if err != nil {
+		t.Fatalf("NewLedger: %v", err)
+	}
+	acct := Accounting{
+		Tokens: Tokens{Known: true, In: 100, Out: 20, CacheKnown: true},
+		Cost:   Cost{Known: true, Micro: 10, Source: SourceProvider},
+	}
+	baseScope := Scope{
+		RunID:       "run-0001",
+		Attempt:     1,
+		LaunchNonce: "nonce-0001",
+		Backend:     "pi",
+		Model:       "model-alpha",
+		Session:     "session-0001",
+		StartOffset: 100,
+		StartMS:     1_000,
+		EndMS:       3_000,
+	}
+	first := signedTestRecord(t, signer, "seg-1", baseScope, acct)
+	if _, err := ledger.Apply(first); err != nil {
+		t.Fatalf("first apply: %v", err)
+	}
+	// Legitimate multiple records bound to the same launch nonce are allowed.
+	second := signedTestRecord(t, signer, "seg-2", baseScope, acct)
+	if _, err := ledger.Apply(second); err != nil {
+		t.Fatalf("same launch second record: %v", err)
+	}
+	if got := ledger.Totals(); got.Records != 2 || got.InputTokens != 200 {
+		t.Fatalf("totals after same-launch records = %+v", got)
+	}
+
+	// Same launch nonce with a rebound pinned scope identity is rejected.
+	rebound := baseScope
+	rebound.RunID = "run-0002"
+	reboundRec := signedTestRecord(t, signer, "seg-rebound", rebound, acct)
+	if _, err := ledger.Apply(reboundRec); !errors.Is(err, ErrScope) || !errors.Is(err, ErrUntrusted) {
+		t.Fatalf("rebound launch scope: got %v, want ErrScope wrapping ErrUntrusted", err)
+	}
+
+	// Different launch nonce, same (backend, session), overlapping interval.
+	overlap := baseScope
+	overlap.LaunchNonce = "nonce-0002"
+	overlap.StartOffset = 200
+	overlap.StartMS = 2_000
+	overlap.EndMS = 4_000
+	overlapRec := signedTestRecord(t, signer, "seg-overlap", overlap, acct)
+	if _, err := ledger.Apply(overlapRec); !errors.Is(err, ErrScope) || !errors.Is(err, ErrUntrusted) {
+		t.Fatalf("overlapping session: got %v, want ErrScope wrapping ErrUntrusted", err)
+	}
+
+	// Different launch nonce with the same start offset is also rejected even
+	// when its interval is disjoint.
+	sameOffset := baseScope
+	sameOffset.LaunchNonce = "nonce-0003"
+	sameOffset.StartMS = 5_000
+	sameOffset.EndMS = 6_000
+	sameOffsetRec := signedTestRecord(t, signer, "seg-offset", sameOffset, acct)
+	if _, err := ledger.Apply(sameOffsetRec); !errors.Is(err, ErrScope) {
+		t.Fatalf("matching start offset: got %v, want ErrScope", err)
+	}
+
+	if got := ledger.Totals(); got.Records != 2 || got.InputTokens != 200 || got.CostMicro != 20 {
+		t.Fatalf("rejected sessions mutated totals: %+v", got)
+	}
+
+	// A subsequent non-overlapping segment on the same session with a distinct
+	// launch nonce and start offset is accepted.
+	later := baseScope
+	later.LaunchNonce = "nonce-0004"
+	later.StartOffset = 300
+	later.StartMS = 3_001
+	later.EndMS = 5_000
+	laterRec := signedTestRecord(t, signer, "seg-later", later, acct)
+	if _, err := ledger.Apply(laterRec); err != nil {
+		t.Fatalf("non-overlapping subsequent segment: %v", err)
+	}
+	if got := ledger.Totals(); got.Records != 3 || got.InputTokens != 300 || got.CostMicro != 30 {
+		t.Fatalf("totals after later segment = %+v", got)
+	}
+
+	// The same session name under another backend is a distinct session key.
+	otherBackend := baseScope
+	otherBackend.LaunchNonce = "nonce-0005"
+	otherBackend.Backend = "codex"
+	otherBackend.StartOffset = 400
+	otherBackend.StartMS = 2_000
+	otherBackend.EndMS = 4_000
+	otherBackendRec := signedTestRecord(t, signer, "seg-other-backend", otherBackend, acct)
+	if _, err := ledger.Apply(otherBackendRec); err != nil {
+		t.Fatalf("other backend same session name: %v", err)
+	}
+}
+
+func TestLedgerExactCostAggregationBeforeRounding(t *testing.T) {
+	signer := testSigner(t)
+	tariff := testTariff(t)
+	tariff.Rates.CacheRead = Rate{}
+	tariff.Rates.CacheWrite = Rate{}
+
+	for _, tc := range []struct {
+		name        string
+		prefix      string
+		rate        string
+		recordMicro int64
+		wantSum     int64
+	}{
+		// 0.4 + 0.4 micro-USD = 0.8 -> 1; rounding each record first gives 0.
+		{"sub-half pair", "subhalf", "0.4", 0, 1},
+		// 0.5 + 0.5 micro-USD = 1; rounding each record first gives 2.
+		{"half pair", "halfpair", "0.5", 1, 1},
+	} {
+		priceTariff := tariff
+		priceTariff.Rates.UncachedInput = mustRate(t, tc.rate)
+		tokens := Tokens{Known: true, In: 1, CacheKnown: true}
+		cost, err := PriceTariff(priceTariff, tokens)
+		if err != nil {
+			t.Fatalf("%s PriceTariff: %v", tc.name, err)
+		}
+		if cost.Micro != tc.recordMicro {
+			t.Fatalf("%s per-record Micro = %d, want %d", tc.name, cost.Micro, tc.recordMicro)
+		}
+		ledger, err := NewLedger(signer)
+		if err != nil {
+			t.Fatalf("%s NewLedger: %v", tc.name, err)
+		}
+		acct := Accounting{Tokens: tokens, Cost: cost}
+		scope := validScope()
+		scope.Model = tariff.Model
+		for i := 0; i < 2; i++ {
+			rec := signedTestRecord(t, signer, tc.prefix+"-"+string(rune('a'+i)), scope, acct)
+			if _, err := ledger.Apply(rec); err != nil {
+				t.Fatalf("%s apply %d: %v", tc.name, i, err)
+			}
+		}
+		totals := ledger.Totals()
+		if totals.Records != 2 || totals.KnownCostRecords != 2 || totals.CostMicro != tc.wantSum {
+			t.Fatalf("%s totals = %+v, want CostMicro=%d", tc.name, totals, tc.wantSum)
+		}
+	}
+
+	// Exact rational exposure and Aggregate API cover provider USD as well.
+	exactProvider, err := ProviderCostExact(mustUSD(t, "0.0000004"))
+	if err != nil {
+		t.Fatalf("ProviderCostExact: %v", err)
+	}
+	if !exactProvider.Known || exactProvider.MicroUSD == nil || exactProvider.MicroUSD.RatString() != "2/5" {
+		t.Fatalf("exact provider cost = %+v", exactProvider)
+	}
+	agg := &Aggregate{}
+	for i := 0; i < 2; i++ {
+		if err := agg.Add(exactProvider); err != nil {
+			t.Fatalf("Aggregate.Add 0.4: %v", err)
+		}
+	}
+	if agg.KnownCostRecords() != 2 {
+		t.Fatalf("aggregate known records = %d", agg.KnownCostRecords())
+	}
+	if got, err := agg.MicroUSD(); err != nil || got != 1 {
+		t.Fatalf("aggregate 0.4+0.4 = %d, %v; want 1", got, err)
+	}
+	halfProvider, err := ProviderCostExact(mustUSD(t, "0.0000005"))
+	if err != nil {
+		t.Fatalf("ProviderCostExact half: %v", err)
+	}
+	halfAgg := &Aggregate{}
+	for i := 0; i < 2; i++ {
+		if err := halfAgg.Add(halfProvider); err != nil {
+			t.Fatalf("Aggregate.Add 0.5: %v", err)
+		}
+	}
+	if got, err := halfAgg.MicroUSD(); err != nil || got != 1 {
+		t.Fatalf("aggregate 0.5+0.5 = %d, %v; want 1", got, err)
+	}
+	providerCost, err := exactProvider.Cost()
+	if err != nil {
+		t.Fatalf("exactProvider.Cost: %v", err)
+	}
+	if providerCost.Micro != 0 || providerCost.ExactNum != "2" || providerCost.ExactDen != "5" {
+		t.Fatalf("provider Cost exact fields = %+v", providerCost)
+	}
+	if err := (&Aggregate{}).AddCost(providerCost); err != nil {
+		t.Fatalf("Aggregate.AddCost: %v", err)
+	}
+
+	// Disputing one exact record removes its exact rational contribution and
+	// rounds the remaining uncontested total once.
+	ledger, err := NewLedger(signer)
+	if err != nil {
+		t.Fatalf("NewLedger exact invalidate: %v", err)
+	}
+	tariffSmall := tariff
+	tariffSmall.Rates.UncachedInput = mustRate(t, "0.4")
+	tokens := Tokens{Known: true, In: 1, CacheKnown: true}
+	costSmall, err := PriceTariff(tariffSmall, tokens)
+	if err != nil {
+		t.Fatalf("PriceTariff small: %v", err)
+	}
+	acctSmall := Accounting{Tokens: tokens, Cost: costSmall}
+	scopeSmall := validScope()
+	scopeSmall.Model = tariff.Model
+	recA := signedTestRecord(t, signer, "exact-a", scopeSmall, acctSmall)
+	recB := signedTestRecord(t, signer, "exact-b", scopeSmall, acctSmall)
+	if _, err := ledger.Apply(recA); err != nil {
+		t.Fatalf("apply exact-a: %v", err)
+	}
+	if _, err := ledger.Apply(recB); err != nil {
+		t.Fatalf("apply exact-b: %v", err)
+	}
+	if got := ledger.Totals().CostMicro; got != 1 {
+		t.Fatalf("exact pair total = %d, want 1", got)
+	}
+	// Conflicting exact-b invalidates only exact-b: remaining 0.4 rounds to 0.
+	conflictB := signedTestRecord(t, signer, "exact-b", scopeSmall, Accounting{
+		Tokens: tokens,
+		Cost: Cost{
+			Known:        true,
+			Micro:        1,
+			Source:       SourceTariff,
+			RateVersion:  tariff.Version,
+			TariffDigest: costSmall.TariffDigest,
+		},
+	})
+	if _, err := ledger.Apply(conflictB); !errors.Is(err, ErrDuplicateConflict) {
+		t.Fatalf("conflict exact-b: got %v", err)
+	}
+	if got := ledger.Totals().CostMicro; got != 0 {
+		t.Fatalf("remaining exact 0.4 total = %d, want 0", got)
 	}
 }
 
@@ -1058,26 +1441,26 @@ func TestTariffSetLookupAndAmbiguity(t *testing.T) {
 	if err := set.Add(overlap); !errors.Is(err, ErrAmbiguousTariff) {
 		t.Fatalf("overlap: got %v, want ErrAmbiguousTariff", err)
 	}
-	// A tariff may touch at the boundary (start == previous end).
-	touching := base
-	touching.Version = "tariff-touch"
-	touching.EffectiveFromMS = 2000
-	touching.EffectiveToMS = 3000
-	// It still overlaps v2 [2000,4000), so use a disjoint range after v2.
-	touching.EffectiveFromMS = 4000
-	touching.EffectiveToMS = 4000
-	if err := set.Add(touching); !errors.Is(err, ErrMalformed) {
+	// Boundary touching (v1 ends at 2000, v2 starts at 2000) is non-overlapping
+	// and already verified by the lookups above. An empty interval is malformed.
+	emptyRange := base
+	emptyRange.Version = "tariff-touch"
+	emptyRange.EffectiveFromMS = 4000
+	emptyRange.EffectiveToMS = 4000
+	if err := set.Add(emptyRange); !errors.Is(err, ErrMalformed) {
 		t.Fatalf("empty touching range: got %v, want ErrMalformed", err)
 	}
-	touching.EffectiveToMS = 5000
-	if err := set.Add(touching); !errors.Is(err, ErrAmbiguousTariff) {
+	// Open-ended v3 starts at 4000, so [4000,5000) overlaps it.
+	touchingV3 := emptyRange
+	touchingV3.EffectiveToMS = 5000
+	if err := set.Add(touchingV3); !errors.Is(err, ErrAmbiguousTariff) {
 		t.Fatalf("touching v3 start: got %v, want ErrAmbiguousTariff", err)
 	}
-	touching.EffectiveFromMS = 2000
-	touching.EffectiveToMS = 4000
-	// Same version conflict is checked before overlap for unique version.
-	// A new version with exact v2 interval overlaps.
-	if err := set.Add(touching); !errors.Is(err, ErrAmbiguousTariff) {
+	// A new version with the exact v2 interval [2000,4000) overlaps v2.
+	sameInterval := emptyRange
+	sameInterval.EffectiveFromMS = 2000
+	sameInterval.EffectiveToMS = 4000
+	if err := set.Add(sameInterval); !errors.Is(err, ErrAmbiguousTariff) {
 		t.Fatalf("same interval: got %v, want ErrAmbiguousTariff", err)
 	}
 	if _, err := set.Lookup("provider-a", "model-alpha", BillingMeteredAPI, 1500); err != nil {
@@ -1095,10 +1478,16 @@ func TestTariffSetLookupAndAmbiguity(t *testing.T) {
 		t.Fatalf("nil set add: got %v, want ErrMalformed", err)
 	}
 
-	// Concurrent reads and disjoint writes are race-free.
+	// Concurrent reads and disjoint writes overlap truly in time.
 	concurrent, err := NewTariffSet()
 	if err != nil {
 		t.Fatalf("NewTariffSet concurrent: %v", err)
+	}
+	seed := base
+	seed.Version = "tariff-read"
+	seed.Model = "model-read"
+	if err := concurrent.Add(seed); err != nil {
+		t.Fatalf("seed concurrent tariff: %v", err)
 	}
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
@@ -1125,15 +1514,19 @@ func TestTariffSetLookupAndAmbiguity(t *testing.T) {
 			}
 		}(i)
 	}
-	wg.Wait()
-	for i := 0; i < 8; i++ {
+	for i := 0; i < 16; i++ {
 		wg.Add(1)
-		go func(i int) {
+		go func() {
 			defer wg.Done()
-			if _, err := concurrent.Lookup("provider-a", "model-concurrent-"+string(rune('a'+i)), BillingMeteredAPI, 1500); err != nil {
-				t.Errorf("concurrent lookup %d: %v", i, err)
+			got, err := concurrent.Lookup("provider-a", "model-read", BillingMeteredAPI, 1500)
+			if err != nil {
+				t.Errorf("concurrent lookup: %v", err)
+				return
 			}
-		}(i)
+			if got.Version != "tariff-read" {
+				t.Errorf("concurrent lookup version = %q", got.Version)
+			}
+		}()
 	}
 	wg.Wait()
 }
