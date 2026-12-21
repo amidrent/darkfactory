@@ -833,23 +833,30 @@ func TestEventsSinceIndexReplacedChain(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if _, err := b.EventsSince(0, 0, 50); err != nil {
+		t.Fatal(err)
+	}
+	// Replace the chain in place. Only the reader may have pinned the old
+	// head; open the replacement writer on a complete, canonical genesis.
+	if _, err := b.db.Exec(`DROP TRIGGER permanent; DELETE FROM book_events`); err != nil {
+		t.Fatal(err)
+	}
+	p, err := marshalProjection(State{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.db.Exec(`UPDATE book_state SET format=?,seq=0,head_sha256='',state_json=?,state_sha256=?,updated_at_ms=0 WHERE singleton=1`,
+		projectionFormat, p, projectionDigest(projectionFormat, 0, "", 0, p)); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureBookObjects(b.db); err != nil {
+		t.Fatal(err)
+	}
 	writer, err := OpenExisting(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer writer.Close()
-	if _, err := b.db.Exec(`DROP TRIGGER permanent;
-		CREATE TRIGGER permanent BEFORE DELETE ON book_events BEGIN SELECT 1; END`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := b.EventsSince(0, 0, 50); err != nil {
-		t.Fatal(err)
-	}
-	// Replace every row, preserving the schema, chain length and timestamps.
-	// The writer has never replayed the original chain.
-	if _, err := b.db.Exec(`DELETE FROM book_events`); err != nil {
-		t.Fatal(err)
-	}
 	for i := 1; i <= 3; i++ {
 		if err := writer.Change(int64(i*1000), "done", func(x *Tx) error {
 			x.Put(Task{ID: fmt.Sprintf("R%d", i), Status: "done", FastTrack: true})
@@ -4445,7 +4452,19 @@ assert n == int(sys.argv[2]), f"count={n} want={sys.argv[2]}"`,
 			t.Fatalf("primary -wal lost after rejected hard-link opens: %v", err)
 		}
 
-		// Process A commits event 2 and closes cleanly.
+		// Even a live pooled connection must refuse the multiply-linked file.
+		if err := a.Change(2000, "ev2", func(*Tx) error {
+			t.Fatal("writer admitted alias")
+			return nil
+		}); !errors.Is(err, ErrDenied) {
+			a.Close()
+			t.Fatalf("expected hard-link rejection on live writer: %v", err)
+		}
+		if err := os.Remove(altPath); err != nil {
+			a.Close()
+			t.Fatalf("Remove(%s): %v", altPath, err)
+		}
+		// Process A can commit event 2 once the alias is gone.
 		if err := a.Change(2000, "ev2", func(x *Tx) error {
 			x.Put(Project{ID: "p2", Name: "p2", Rank: 1, Slots: 1})
 			return nil
@@ -4455,7 +4474,10 @@ assert n == int(sys.argv[2]), f"count={n} want={sys.argv[2]}"`,
 		}
 		a.Close()
 
-		// While the hard link remains, reopening primary via OpenExisting must still fail closed.
+		// A cold open must also reject an alias, without relying on any live pins.
+		if err := os.Link(path, altPath); err != nil {
+			t.Fatal(err)
+		}
 		if stillBad, err := OpenExisting(path); err == nil {
 			stillBad.Close()
 			t.Fatal("OpenExisting(primary) unexpectedly succeeded while alias still existed")

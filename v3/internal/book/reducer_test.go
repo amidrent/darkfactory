@@ -227,20 +227,36 @@ func TestReducerRejectsUnsupportedPatches(t *testing.T) {
 }
 
 func TestReducerRejectsEntireInvalidTail(t *testing.T) {
+	start := func(t *testing.T) (*Book, State) {
+		t.Helper()
+		b, _ := openTestBook(t)
+		if err := b.Change(1, "start", func(x *Tx) error { x.Put(Task{ID: "T", Status: "queued"}); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		before, err := b.View(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b, before
+	}
+	t.Run("valid tail", func(t *testing.T) {
+		b, before := start(t)
+		if err := b.Change(2, "finish", func(x *Tx) error { x.Put(Task{ID: "T", Status: "done"}); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := b.View(1); err != nil || !reflect.DeepEqual(got, before) {
+			t.Fatalf("valid second event changed earlier prefix: %v", err)
+		}
+	})
 	for name, payload := range map[string]string{
 		"unknown":         `{"Tasks":{"T":{"ID":"T","Status":"done"}},"Future":{"F":{}}}`,
 		"late validation": `{"Tasks":{"T":{"ID":"T","Status":"done"}},"Signals":{"decision_consumed:D":{"ID":"decision_consumed:D","Kind":"decision_consumed","Ref":"plan"}}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			b, _ := openTestBook(t)
-			if err := b.Change(1, "start", func(x *Tx) error { x.Put(Task{ID: "T", Status: "queued"}); return nil }); err != nil {
-				t.Fatal(err)
+			b, _ := start(t)
+			if err := appendRawEvent(t, b, "book.Task", "T", "heartbeat", []byte(payload)); err == nil {
+				t.Fatal("full replay accepted invalid tail")
 			}
-			before, err := b.View(0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			appendRawEvent(t, b, "book.Task", "T", "heartbeat", []byte(payload))
 			for _, cut := range []int64{0, 2, 0} {
 				if got, err := b.View(cut); err == nil || !reflect.DeepEqual(got, State{}) {
 					t.Fatalf("view(%d) exposed a partial transaction: %v", cut, err)
@@ -252,8 +268,8 @@ func TestReducerRejectsEntireInvalidTail(t *testing.T) {
 			if err := b.Change(3, "after", func(*Tx) error { t.Fatal("callback saw a corrupt prefix"); return nil }); err == nil {
 				t.Fatal("writer accepted invalid tail")
 			}
-			if got, err := b.View(1); err != nil || !reflect.DeepEqual(got, before) {
-				t.Fatalf("earlier prefix changed: %v", err)
+			if got, err := b.View(1); err == nil || !reflect.DeepEqual(got, State{}) {
+				t.Fatalf("historical view exposed a prefix despite corrupt tail: %v", err)
 			}
 		})
 	}
@@ -294,12 +310,15 @@ func TestReducerWriteFencesAndRollback(t *testing.T) {
 	if err := b.Change(2, "lossy", func(x *Tx) error { x.Put(Task{ID: "\xff"}); return nil }); err == nil {
 		t.Fatal("silently replaced invalid UTF-8 in a fact ID")
 	}
-	// An ignored insert must not publish the reduced candidate to the cache.
+	// Reject an insert-suppressing trigger before it can hide a write.
 	if _, err := b.db.Exec(`CREATE TRIGGER skip BEFORE INSERT ON book_events BEGIN SELECT RAISE(IGNORE); END`); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Change(2, "skip", func(x *Tx) error { x.Put(Task{ID: "ghost"}); return nil }); err == nil {
-		t.Fatal("ignored insert reported success")
+	if err := b.Change(2, "skip", func(*Tx) error { t.Fatal("callback ran with altered schema"); return nil }); !errors.Is(err, errBookSchema) {
+		t.Fatalf("expected schema rejection: %v", err)
+	}
+	if _, err := b.db.Exec(`DROP TRIGGER skip`); err != nil {
+		t.Fatal(err)
 	}
 	if got, err := b.View(0); err != nil || !reflect.DeepEqual(got, before) {
 		t.Fatalf("rejected state escaped: %v", err)

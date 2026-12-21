@@ -14,10 +14,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
-// Only tamper fixtures (TestInspectCursorIndexRechecksHistory) may reinstall
-// dropped objects. Neither production opener ever repairs a Book.
+// Only tamper fixtures may reinstall dropped objects. Neither production
+// opener ever repairs a Book.
 func ensureBookObjects(db *sql.DB) error {
 	for _, ddl := range eventDDL[1:] {
 		parts := strings.SplitN(ddl, " ", 3)
@@ -323,41 +325,19 @@ func TestProjectionStrictLegacyReader(t *testing.T) {
 	}
 }
 
-// appendProjectedEvent imports original historical bytes, bypassing only the
-// live admission policy. Unlike appendRawEvent (corruption fixtures), the
-// imported event and its reduced singleton must be committed together.
-func appendProjectedEvent(t *testing.T, b *Book, typ, id, kind string, payload []byte) {
-	t.Helper()
-	tx, err := b.db.Begin()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	s, prev, err := replayFrom(tx, State{}, "", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	old := projectionHead{seq: s.Seq, hash: prev, last: s.Last}
-	m := Mark{At: s.Last + 1, Kind: kind, ID: id}
-	if err := reduceEvent(&s, old.seq+1, m, typ, payload, reduceReplay); err != nil {
-		t.Fatal(err)
-	}
-	hash := digest(s.Seq, m, typ, prev, payload)
-	if err := execOne(tx, `INSERT INTO book_events VALUES(?,?,?,?,?,?,?,?)`, s.Seq, m.At, typ, id, kind, payload, prev, hash); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := advanceProjection(tx, old, s, hash); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestProjectionHistoricalImportAndContinuation(t *testing.T) {
 	b, path := openTestBook(t)
-	appendProjectedEvent(t, b, "book.SpecReview", "SR1", "legacy", []byte(`{"Projects":{"df":{"ID":"df"}},"SpecReviews":{"SR1":{"ID":"SR1","Project":"df","CaseID":"legacy","Round":1,"SpecPath":"old.md","Status":"pass","RunID":"historical","At":1}}}`))
-	appendProjectedEvent(t, b, "book.Task", "T1", "task", []byte(`{"tasks":{"T1":{"ID":"T1","Status":"queued"}}}`))
+	if err := appendRawEvent(t, b, "book.SpecReview", "SR1", "legacy", []byte(`{"Projects":{"df":{"ID":"df"}},"SpecReviews":{"SR1":{"ID":"SR1","Project":"df","CaseID":"legacy","Round":1,"SpecPath":"old.md","Status":"pass","RunID":"historical","At":1}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	before := assertProjection(t, b, 1)
+	if err := appendRawEvent(t, b, "book.Task", "T1", "task", []byte(`{"tasks":{"T1":{"ID":"T1","Status":"queued"}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	current := assertProjection(t, b, 2)
+	if got, err := b.View(1); err != nil || !reflect.DeepEqual(got, before) || !reflect.DeepEqual(b.live, current) || b.verified.seq != 2 {
+		t.Fatalf("historical view must return the prefix but cache the current head: %v", err)
+	}
 	if got, err := b.View(0); err != nil || got.SpecReviews["SR1"].RunID != "historical" || len(got.Changes) != 1 || got.Changes[0] != (Transition{"T1", "queued", 2}) {
 		t.Fatalf("historical import not visible: %v", err)
 	}
@@ -413,6 +393,19 @@ func TestProjectionCanonicalBytes(t *testing.T) {
 	}
 }
 
+func rejectProjectionViews(t *testing.T, b *Book) {
+	t.Helper()
+	pinned := b.verified
+	for _, at := range []int64{1, 0} {
+		if got, err := b.View(at); err == nil || !reflect.DeepEqual(got, State{}) {
+			t.Fatalf("View(%d) exposed a damaged Book: seq=%d err=%v", at, got.Seq, err)
+		}
+		if b.schema != 0 || !reflect.DeepEqual(b.live, State{}) || b.verified != pinned {
+			t.Fatalf("View(%d) retained suspect state or lost the continuity pin", at)
+		}
+	}
+}
+
 func rejectProjectionChange(t *testing.T, b *Book) {
 	t.Helper()
 	calls := 0
@@ -454,9 +447,11 @@ func TestProjectionRejectsSchemaDamage(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			b, path := openTestBook(t)
+			seedProjection(t, b, 2)
 			if _, err := b.db.Exec(stmt); err != nil {
 				t.Fatal(err)
 			}
+			rejectProjectionViews(t, b)
 			rejectProjectionOpen(t, path)
 			rejectProjectionChange(t, b)
 			if _, _, err := ReadLegacy(path); err == nil {
@@ -512,13 +507,23 @@ func TestProjectionRequiresRealTail(t *testing.T) {
 		"predecessor": `DROP TRIGGER immutable; UPDATE book_events SET payload_json=x'7b7d' WHERE seq=2`,
 		"gap":         `DROP TRIGGER permanent; DELETE FROM book_events WHERE seq=2`,
 		"truncated":   `DROP TRIGGER permanent; DELETE FROM book_events`,
+		"snapshot":    `UPDATE book_state SET state_json=x'7b7d'`,
 		"stale":       "",
 	} {
 		t.Run(name, func(t *testing.T) {
 			b, path := openTestBook(t)
 			seedProjection(t, b, 3)
 			if stmt == "" {
-				appendRawEvent(t, b, "book.Task", "unpaired", "seed", []byte(`{"Tasks":{"unpaired":{"ID":"unpaired"}}}`))
+				// A replayable event without its matching singleton is still a split head.
+				tx, err := b.db.Begin()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tx.Rollback()
+				insertRawEvent(t, tx, "book.Task", "unpaired", "seed", []byte(`{"Tasks":{"unpaired":{"ID":"unpaired"}}}`))
+				if err := tx.Commit(); err != nil {
+					t.Fatal(err)
+				}
 			} else {
 				if _, err := b.db.Exec(stmt); err != nil {
 					t.Fatal(err)
@@ -527,6 +532,7 @@ func TestProjectionRequiresRealTail(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			rejectProjectionViews(t, b)
 			rejectProjectionOpen(t, path)
 			rejectProjectionChange(t, b)
 		})
@@ -592,6 +598,33 @@ func TestProjectionChecksAllUnseenEvents(t *testing.T) {
 			rejectProjectionChange(t, b)
 		})
 	}
+}
+
+func TestProjectionViewsRecheckFile(t *testing.T) {
+	t.Run("path", func(t *testing.T) {
+		b, path := openTestBook(t)
+		seedProjection(t, b, 2)
+		if err := os.Link(path, path+".alias"); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.checkProjectionPath(); !errors.Is(err, ErrDenied) {
+			t.Fatalf("multiply-linked path accepted: %v", err)
+		}
+		rejectProjectionViews(t, b)
+	})
+	t.Run("pooled FD", func(t *testing.T) {
+		b, _ := openTestBook(t)
+		seedProjection(t, b, 2)
+		// Simulate a link appearing only during inspection of the SQLite FD.
+		stat := fstatBookFD
+		defer func() { fstatBookFD = stat }()
+		fstatBookFD = func(fd int, st *unix.Stat_t) error {
+			err := stat(fd, st)
+			st.Nlink = 2
+			return err
+		}
+		rejectProjectionViews(t, b)
+	})
 }
 
 func TestProjectionNoSplitOnPathChange(t *testing.T) {

@@ -3,6 +3,7 @@ package book
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,27 +24,40 @@ func openTestBook(t *testing.T) (*Book, string) {
 	return b, p
 }
 
-func appendRawEvent(t *testing.T, b *Book, typ, id, kind string, payload []byte) {
+func insertRawEvent(t *testing.T, tx *sql.Tx, typ, id, kind string, payload []byte) projectionHead {
 	t.Helper()
-	var seq int
-	var last int64
-	var prev string
-	err := b.db.QueryRow(`SELECT coalesce(max(seq),0), coalesce(max(ts),0) FROM book_events`).Scan(&seq, &last)
+	var old projectionHead
+	if err := tx.QueryRow(`SELECT seq,head_sha256,updated_at_ms FROM book_state WHERE singleton=1`).Scan(&old.seq, &old.hash, &old.last); err != nil {
+		t.Fatal(err)
+	}
+	m := Mark{At: old.last + 1, Kind: kind, ID: id}
+	h := digest(old.seq+1, m, typ, old.hash, payload)
+	if err := execOne(tx, `INSERT INTO book_events VALUES(?,?,?,?,?,?,?,?)`, old.seq+1, m.At, typ, id, kind, payload, old.hash, h); err != nil {
+		t.Fatal(err)
+	}
+	return old
+}
+
+// Historical facts bypass live admission, not replay. Commit a matching snapshot
+// for valid imports, but leave deliberately invalid tails unprojected.
+func appendRawEvent(t *testing.T, b *Book, typ, id, kind string, payload []byte) error {
+	t.Helper()
+	tx, err := b.db.Begin()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if seq > 0 {
-		if err := b.db.QueryRow(`SELECT sha256 FROM book_events WHERE seq=?`, seq).Scan(&prev); err != nil {
+	defer tx.Rollback()
+	old := insertRawEvent(t, tx, typ, id, kind, payload)
+	s, head, replayErr := replayFrom(tx, State{}, "", 0)
+	if replayErr == nil {
+		if _, err := advanceProjection(tx, old, s, head); err != nil {
 			t.Fatal(err)
 		}
 	}
-	nextSeq := seq + 1
-	nextAt := last + 1
-	m := Mark{At: nextAt, Kind: kind, ID: id}
-	h := digest(nextSeq, m, typ, prev, payload)
-	if _, err := b.db.Exec(`INSERT INTO book_events VALUES(?,?,?,?,?,?,?,?)`, nextSeq, nextAt, typ, id, kind, payload, prev, h); err != nil {
+	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
+	return replayErr
 }
 
 func TestCleanDocument(t *testing.T) {
@@ -643,7 +657,9 @@ func TestSpecReviewLegacyReplayAndLiveWriteFence(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			appendRawEvent(t, b, "book.SpecReview", id, "legacy", payload)
+			if err := appendRawEvent(t, b, "book.SpecReview", id, "legacy", payload); err != nil {
+				t.Fatal(err)
+			}
 			prev = id
 		}
 	}
@@ -729,7 +745,9 @@ func TestSpecReviewLegacyThreeRoundHandoffIsReplayOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	appendRawEvent(t, b, "book.SpecReview", first.ID, "legacy", raw)
+	if err := appendRawEvent(t, b, "book.SpecReview", first.ID, "legacy", raw); err != nil {
+		t.Fatal(err)
+	}
 	b.Close()
 	cold, err := OpenExisting(path)
 	if err != nil {
@@ -895,7 +913,9 @@ func TestPanelBookReplayAndIsolation(t *testing.T) {
 		strings.Contains(string(raw), "FoundBy") || strings.Contains(string(raw), "RunIDs") {
 		t.Fatal("legacy wire format changed", err, string(raw))
 	}
-	appendRawEvent(t, b, "book.SpecReview", "SR1", "legacy", raw)
+	if err := appendRawEvent(t, b, "book.SpecReview", "SR1", "legacy", raw); err != nil {
+		t.Fatal(err)
+	}
 	mutate := func(v SpecReview) {
 		v.Members[0].Model = "other"
 		v.Findings[0].FoundBy[0] = "other"
@@ -1286,7 +1306,9 @@ func TestReplaySafetyAlternateCaseAndNullMaps(t *testing.T) {
 	for _, tc := range badPayloads {
 		t.Run(tc.name, func(t *testing.T) {
 			b := setupBase(t)
-			appendRawEvent(t, b, "book.State", "tamper", "tamper", []byte(tc.payload))
+			if err := appendRawEvent(t, b, "book.State", "tamper", "tamper", []byte(tc.payload)); err == nil {
+				t.Fatal("full replay accepted invalid payload")
+			}
 			if _, err := b.View(0); err == nil {
 				t.Fatalf("expected replay to reject %s (%s)", tc.name, tc.payload)
 			}
@@ -1295,7 +1317,9 @@ func TestReplaySafetyAlternateCaseAndNullMaps(t *testing.T) {
 
 	// Verify alternate-case "tasks" still records transition in s.Changes (no bytes.Contains gating).
 	b := setupBase(t)
-	appendRawEvent(t, b, "book.Task", "T1", "task", []byte(`{"tasks":{"T1":{"ID":"T1","Status":"queued"}}}`))
+	if err := appendRawEvent(t, b, "book.Task", "T1", "task", []byte(`{"tasks":{"T1":{"ID":"T1","Status":"queued"}}}`)); err != nil {
+		t.Fatal(err)
+	}
 	s, err := b.View(0)
 	if err != nil {
 		t.Fatalf("valid alt-case tasks payload should replay: %v", err)

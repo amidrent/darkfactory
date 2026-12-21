@@ -11,7 +11,6 @@ import (
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -330,6 +329,12 @@ func (b *Book) readProjection(tx *sql.Tx) (projectionCache, error) {
 	if err := tx.QueryRow(`PRAGMA main.schema_version`).Scan(&schema); err != nil {
 		return projectionCache{}, err
 	}
+	cached := b.schema != 0 && schema == b.schema
+	if !cached {
+		if err := checkBookSchema(tx, projectionFormat); err != nil {
+			return projectionCache{}, err
+		}
+	}
 	if err := tx.QueryRow(`PRAGMA main.user_version`).Scan(&version); err != nil {
 		return projectionCache{}, err
 	}
@@ -358,7 +363,6 @@ func (b *Book) readProjection(tx *sql.Tx) (projectionCache, error) {
 	if h.seq < old.seq || h.seq == old.seq && h != old {
 		return projectionCache{}, errBookHead
 	}
-	cached := b.schema != 0 && schema == b.schema
 	if cached && h == old {
 		return b.projectionCache, nil
 	}
@@ -389,17 +393,14 @@ func (b *Book) checkProjectionPath() error {
 	if _, err := validateExistingDirPath(filepath.Dir(b.path), &b.dirID); err != nil {
 		return err
 	}
-	fi, err := os.Lstat(b.path)
-	id, ok := fileIdentityFromInfo(fi)
-	if err != nil || !ok || id != b.fileID || fi.Mode() != 0600 {
+	if _, err := validateExistingFilePathAllowEmpty(b.path, &b.fileID, true); err != nil {
 		return ErrDenied
 	}
 	return nil
 }
 
-// Recheck the physical connection before using it, including after a pool
-// reconnect. A new alias cannot be opened; the already pinned original can
-// still finish its work without dropping process-wide POSIX locks.
+// Recheck both the path and the physical connection on every checkout.
+// A hard link invalidates even an already pinned SQLite handle.
 func (b *Book) projectionConn(create bool) (*sql.Conn, error) {
 	if err := b.checkProjectionPath(); err != nil {
 		return nil, err
@@ -418,7 +419,7 @@ func (b *Book) projectionConn(create bool) (*sql.Conn, error) {
 		}
 		fd, moved, err := inspectSQLiteConnMainFD(dc)
 		var st unix.Stat_t
-		if err != nil || moved || fd < 0 || fstatBookFD(fd, &st) != nil ||
+		if err != nil || moved || fd < 0 || fstatBookFD(fd, &st) != nil || st.Nlink != 1 ||
 			(fileIdentity{uint64(st.Dev), st.Ino}) != b.fileID || st.Mode != unix.S_IFREG|0600 || create != (st.Size == 0) {
 			return ErrDenied
 		}
@@ -460,17 +461,14 @@ func (b *Book) openProjection(create bool) error {
 			return err
 		}
 	}
-	if err := checkBookSchema(tx, projectionFormat); err != nil {
-		return err
-	}
-	return b.commitSnapshot(tx)
-}
-
-func (b *Book) commitSnapshot(tx *sql.Tx) error {
 	snapshot, err := b.readProjection(tx)
 	if err != nil {
 		return err
 	}
+	return b.commitSnapshot(tx, snapshot)
+}
+
+func (b *Book) commitSnapshot(tx *sql.Tx, snapshot projectionCache) error {
 	if err := b.checkProjectionPath(); err != nil {
 		return err
 	}
@@ -481,21 +479,43 @@ func (b *Book) commitSnapshot(tx *sql.Tx) error {
 	return nil
 }
 
-func (b *Book) viewProjection() (s State, err error) {
+func (b *Book) viewProjection(at int64) (s State, err error) {
 	defer func() {
 		if err != nil {
 			b.dropProjectionCache()
 		}
 	}()
-	tx, err := b.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if at < 0 {
+		return State{}, ErrDenied
+	}
+	conn, err := b.projectionConn(false)
+	if err != nil {
+		return State{}, err
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return State{}, err
 	}
 	defer tx.Rollback()
-	if err := b.commitSnapshot(tx); err != nil {
+	snapshot, err := b.readProjection(tx)
+	if err != nil {
 		return State{}, err
 	}
-	return cloneState(b.live), nil
+	// A historical cut is valid only within the same verified current Book.
+	if at > 0 {
+		s, _, err = replayFrom(tx, State{}, "", at)
+		if err != nil {
+			return State{}, err
+		}
+	}
+	if err := b.commitSnapshot(tx, snapshot); err != nil {
+		return State{}, err
+	}
+	if at == 0 {
+		s = cloneState(b.live)
+	}
+	return s, nil
 }
 
 // ReadLegacy is the explicit offline import reader. It accepts only a complete

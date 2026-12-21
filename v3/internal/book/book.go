@@ -2014,14 +2014,7 @@ func (b *Book) Count() (int, error) {
 func (b *Book) View(at int64) (State, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if at < 0 {
-		return State{}, ErrDenied
-	}
-	if at > 0 {
-		s, _, err := replayFrom(b.db, State{}, "", at)
-		return s, err
-	}
-	return b.viewProjection()
+	return b.viewProjection(at)
 }
 
 // Change invokes fn once, under the SQLite writer lock. Callbacks must not do
