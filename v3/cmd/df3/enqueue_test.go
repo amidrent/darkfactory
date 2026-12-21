@@ -4,6 +4,7 @@ import (
 	"df3/internal/book"
 	"df3/internal/engine"
 	"df3/internal/runtime"
+	"df3/internal/specreview"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -68,5 +69,349 @@ func TestEnqueueSimplifyCLI(t *testing.T) {
 	}
 	if err := runEnqueue(t.Context(), args, &out); err == nil || !strings.HasPrefix(err.Error(), "ENQUEUE_CONFLICT") {
 		t.Fatalf("missing CLI flag conflict: %v", err)
+	}
+}
+
+func writeEnqueueCLIEnrollment(t *testing.T, dir, defaultProfile string, publish bool) (string, string) {
+	t.Helper()
+	for _, args := range [][]string{
+		{"init", "-b", "main"},
+		{"config", "user.name", "Test"},
+		{"config", "user.email", "test@localhost"},
+		{"commit", "--allow-empty", "-m", "base"},
+	} {
+		if _, err := runtime.Git(dir, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db := filepath.Join(dir, "private", "book.db")
+	b, err := book.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = b.Change(0, "enroll", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "demo", Slots: 1, DefaultProfile: defaultProfile})
+		return nil
+	})
+	b.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fleet := filepath.Join(dir, "fleet.yaml")
+	policy := fmt.Sprintf("projects:\n  - project: demo\n    repo: %q\n    default_profile: %s\n    publish: %t\n    seats: [{provider: agy, family: google, model: gemini-4-neon}]\n", dir, defaultProfile, publish)
+	if err := os.WriteFile(fleet, []byte(policy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return db, fleet
+}
+
+func bookEventCount(t *testing.T, db string) int {
+	t.Helper()
+	b, err := book.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	n, err := b.Count()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestEnqueueDraftCLIStrictResolutionAndNoBook(t *testing.T) {
+	dir := t.TempDir()
+	fleet := filepath.Join(dir, "fleet.yaml")
+	policy := fmt.Sprintf("projects:\n  - project: demo\n    repo: %q\n    default_profile: feature\n    publish: false\n    seats: [{provider: agy, family: google, model: gemini-4-neon}]\n", dir)
+	if err := os.WriteFile(fleet, []byte(policy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	bookPath := filepath.Join(dir, "private", "book.db")
+	minimal := `{"plan_id":"cli-draft-01","outcome":"Fix report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Fix report","dod":"Report tests pass","allowed_paths":["report.go"],"stack":"go"}]}`
+
+	var out strings.Builder
+	if err := runEnqueueWithInput(t.Context(), []string{"--draft", "--fleet", fleet, "--project", "demo", "--input", "-", "--json"}, &out, strings.NewReader(minimal)); err != nil {
+		t.Fatalf("draft CLI: %v", err)
+	}
+	var plan engine.EnqueuePlan
+	if err := json.Unmarshal([]byte(out.String()), &plan); err != nil {
+		t.Fatalf("draft output must be one strict plan JSON: %v (%s)", err, out.String())
+	}
+	if plan.PlanID != "cli-draft-01" || plan.Project != "demo" || plan.Profile != book.ProfileFeature || plan.Simplify == nil || !*plan.Simplify {
+		t.Fatalf("unexpected drafted plan: %+v", plan)
+	}
+	if len(plan.Tickets) != 1 || plan.Tickets[0].Deps == nil || len(plan.Tickets[0].Deps) != 0 || plan.Tickets[0].Priority != 2 || plan.Tickets[0].Field != "brownfield" || plan.Tickets[0].ReviewMode != "dual" {
+		t.Fatalf("unexpected drafted ticket defaults: %+v", plan.Tickets)
+	}
+	if _, err := os.Stat(bookPath); !os.IsNotExist(err) {
+		t.Fatalf("draft must not create or open Book: stat err=%v", err)
+	}
+
+	privateEmail := "secret" + "@" + "example.com"
+	bad := []struct {
+		name  string
+		args  []string
+		input string
+		code  string
+	}{
+		{"draft_write_conflict", []string{"--draft", "--write", "--fleet", fleet, "--project", "demo", "--input", "-", "--json"}, minimal, "ENQUEUE_FLAGS"},
+		{"draft_book_conflict", []string{"--draft", "--book", bookPath, "--fleet", fleet, "--project", "demo", "--input", "-", "--json"}, minimal, "ENQUEUE_FLAGS"},
+		{"draft_fast_track_conflict", []string{"--draft", "--fast-track", "--fleet", fleet, "--project", "demo", "--input", "-", "--json"}, minimal, "ENQUEUE_FLAGS"},
+		{"draft_input_path", []string{"--draft", "--fleet", fleet, "--project", "demo", "--input", "plan.json", "--json"}, minimal, "ENQUEUE_FLAGS"},
+		{"draft_missing_input", []string{"--draft", "--fleet", fleet, "--project", "demo", "--json"}, minimal, "ENQUEUE_FLAGS"},
+		{"draft_profile_conflict", []string{"--draft", "--fleet", fleet, "--project", "demo", "--profile", "quick", "--input", "-", "--json"}, `{"plan_id":"cli-draft-01","profile":"feature","outcome":"Fix report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Fix report","dod":"D","allowed_paths":["report.go"],"stack":"go"}]}`, "PROFILE_CONFLICT"},
+		{"draft_profile_downgrade", []string{"--draft", "--fleet", fleet, "--project", "demo", "--profile", "quick", "--input", "-", "--json"}, minimal, "PROFILE_DOWNGRADE"},
+		{"draft_oversize", []string{"--draft", "--fleet", fleet, "--project", "demo", "--input", "-", "--json"}, strings.Repeat(" ", maxEnqueueInputBytes+1), "PLAN_JSON"},
+		{"draft_pii_no_echo", []string{"--draft", "--fleet", fleet, "--project", "demo", "--input", "-", "--json"}, fmt.Sprintf(`{"plan_id":"cli-draft-01","outcome":"Fix report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"contact %s","dod":"D","allowed_paths":["report.go"],"stack":"go"}]}`, privateEmail), "HYGIENE_PLAN_DRAFT"},
+		{"draft_invalid_model_no_echo", []string{"--draft", "--fleet", fleet, "--project", "demo", "--input", "-", "--json"}, `{"plan_id":"cli-draft-01","outcome":"Fix report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Use gpt-9.9-unknown here","dod":"D","allowed_paths":["report.go"],"stack":"go"}]}`, "PLAN_TITLE"},
+	}
+	for _, tc := range bad {
+		t.Run(tc.name, func(t *testing.T) {
+			var got strings.Builder
+			err := runEnqueueWithInput(t.Context(), tc.args, &got, strings.NewReader(tc.input))
+			assertCLIFaultCode(t, err, tc.code)
+			if strings.Contains(err.Error(), privateEmail) || strings.Contains(err.Error(), "gpt-9.9-unknown") {
+				t.Fatalf("error leaked raw input: %v", err)
+			}
+			if tc.name == "draft_write_conflict" && got.Len() != 0 {
+				t.Fatalf("failed draft wrote output: %s", got.String())
+			}
+		})
+	}
+	if _, err := os.Stat(bookPath); !os.IsNotExist(err) {
+		t.Fatalf("draft errors must not create Book: stat err=%v", err)
+	}
+}
+
+func TestEnqueueValidateCLIReadOnlyFastTrackReplay(t *testing.T) {
+	dir := t.TempDir()
+	db, fleet := writeEnqueueCLIEnrollment(t, dir, book.ProfileFeature, false)
+	plan := `{"plan_id":"cli-validate-01","project":"demo","profile":"feature","outcome":"Fix typo","tickets":[{"id_ref":"typo","title":"Fix typo","dod":"Tests pass","allowed_paths":["README.md"],"deps":[],"priority":2,"stack":"go","field":"brownfield","review_mode":"code_only"}]}`
+	if err := os.WriteFile(filepath.Join(dir, "plan.json"), []byte(plan), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--validate", "--book", db, "--fleet", fleet, "--project", "demo", "--plan-file", "plan.json", "--fast-track", "--fast-track-reason", "small typo", "--json"}
+	before := bookEventCount(t, db)
+	var out strings.Builder
+	if err := runEnqueueWithInput(t.Context(), args, &out, strings.NewReader("")); err != nil {
+		t.Fatalf("validate CLI: %v", err)
+	}
+	var diag engine.EnqueueDiagnostics
+	if err := json.Unmarshal([]byte(out.String()), &diag); err != nil {
+		t.Fatalf("validate JSON: %v (%s)", err, out.String())
+	}
+	if !diag.Valid || diag.Idempotent || diag.Project != "demo" || diag.PlanID != "cli-validate-01" || diag.Profile != book.ProfileFeature || diag.Simplify || !diag.FastTrack || !diag.Stage3Required || len(diag.Gates) != 1 {
+		t.Fatalf("unexpected validate diagnostics: %+v", diag)
+	}
+	if diag.Gates[0].Role != "worker" || diag.Gates[0].FastTrack != true || diag.Gates[0].RequireSpecReview || diag.Gates[0].Simplify {
+		t.Fatalf("unexpected fast-track gate: %+v", diag.Gates[0])
+	}
+	if after := bookEventCount(t, db); after != before {
+		t.Fatalf("validate mutated Book: before=%d after=%d", before, after)
+	}
+
+	bad := []struct {
+		name string
+		args []string
+		code string
+	}{
+		{"validate_write_conflict", append(append([]string{}, args...), "--write"), "ENQUEUE_FLAGS"},
+		{"draft_validate_conflict", []string{"--draft", "--validate", "--book", db, "--fleet", fleet, "--project", "demo", "--plan-file", "plan.json", "--json"}, "ENQUEUE_FLAGS"},
+		{"validate_profile_flag", append(append([]string{}, args...), "--profile", "feature"), "ENQUEUE_FLAGS"},
+		{"validate_missing_review", []string{"--validate", "--book", db, "--fleet", fleet, "--project", "demo", "--plan-file", "plan.json", "--json"}, "SPEC_REVIEW_REQUIRED"},
+		{"validate_fasttrack_missing_reason", []string{"--validate", "--book", db, "--fleet", fleet, "--project", "demo", "--plan-file", "plan.json", "--fast-track", "--json"}, "FAST_TRACK_REASON"},
+	}
+	for _, tc := range bad {
+		t.Run(tc.name, func(t *testing.T) {
+			var got strings.Builder
+			err := runEnqueueWithInput(t.Context(), tc.args, &got, strings.NewReader(""))
+			assertCLIFaultCode(t, err, tc.code)
+		})
+	}
+
+	var enqOut strings.Builder
+	enqArgs := []string{"--write", "--book", db, "--fleet", fleet, "--project", "demo", "--plan-file", "plan.json", "--fast-track", "--fast-track-reason", "small typo", "--json"}
+	if err := runEnqueueWithInput(t.Context(), enqArgs, &enqOut, strings.NewReader("")); err != nil {
+		t.Fatalf("enqueue CLI: %v", err)
+	}
+	var res engine.EnqueueResult
+	if err := json.Unmarshal([]byte(enqOut.String()), &res); err != nil || res.Idempotent || len(res.Tasks) != 1 || res.Digest != diag.Digest {
+		t.Fatalf("unexpected enqueue result: %+v, %v", res, err)
+	}
+	afterEnqueue := bookEventCount(t, db)
+	if afterEnqueue <= before {
+		t.Fatalf("enqueue did not append facts")
+	}
+
+	var replayOut strings.Builder
+	if err := runEnqueueWithInput(t.Context(), args, &replayOut, strings.NewReader("")); err != nil {
+		t.Fatalf("validate replay: %v", err)
+	}
+	var replayDiag engine.EnqueueDiagnostics
+	if err := json.Unmarshal([]byte(replayOut.String()), &replayDiag); err != nil || !replayDiag.Idempotent || replayDiag.Digest != res.Digest {
+		t.Fatalf("unexpected replay diagnostics: %+v, %v", replayDiag, err)
+	}
+	if after := bookEventCount(t, db); after != afterEnqueue {
+		t.Fatalf("validate replay mutated Book: before=%d after=%d", afterEnqueue, after)
+	}
+
+	conflictArgs := []string{"--validate", "--book", db, "--fleet", fleet, "--project", "demo", "--plan-file", "plan.json", "--fast-track", "--fast-track-reason", "different reason", "--json"}
+	var conflictOut strings.Builder
+	err := runEnqueueWithInput(t.Context(), conflictArgs, &conflictOut, strings.NewReader(""))
+	assertCLIFaultCode(t, err, "ENQUEUE_CONFLICT")
+	if after := bookEventCount(t, db); after != afterEnqueue {
+		t.Fatalf("validate conflict mutated Book: before=%d after=%d", afterEnqueue, after)
+	}
+}
+
+func TestEnqueueValidateCLINormalSpecReviewAndDigestDrift(t *testing.T) {
+	dir := t.TempDir()
+	db, fleet := writeEnqueueCLIEnrollment(t, dir, book.ProfileFeature, false)
+	home, err := os.MkdirTemp(".", ".enqueue-test-home-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
+	home, err = filepath.Abs(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	if err := os.MkdirAll(filepath.Join(dir, "docs"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	spec := []byte("# Reviewed Spec\n")
+	plan := engine.EnqueuePlan{
+		PlanID:   "cli-reviewed-01",
+		Project:  "demo",
+		Profile:  book.ProfileFeature,
+		Outcome:  "Ship reviewed feature",
+		SpecPath: "docs/spec.md",
+		Tickets: []engine.EnqueueTicket{{
+			IDRef:        "impl",
+			Title:        "Implement feature",
+			DoD:          "Tests pass",
+			AllowedPaths: []string{"report.go"},
+			Priority:     2,
+			Stack:        "go",
+			Field:        "brownfield",
+			ReviewMode:   "dual",
+		}},
+	}
+	planBytes, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "docs", "spec.md"), spec, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "docs", "plan.json"), planBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+	pkt, err := specreview.ReadPacket(dir, "demo", "docs/spec.md", "docs/plan.json", "")
+	if err != nil {
+		t.Fatalf("ReadPacket: %v", err)
+	}
+	storeDir := filepath.Join(home, ".local", "state", "df-live", "spec-reviews")
+	if err := os.MkdirAll(storeDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	caseID := book.SpecReviewCaseID("demo", pkt.SpecPath)
+	reportPayload := []byte(fmt.Sprintf(`{"case_id":%q,"round":1,"status":"pass"}`, caseID))
+	stored, err := specreview.WriteArtifacts(storeDir, false, pkt, caseID, 1, reportPayload)
+	if err != nil {
+		t.Fatalf("WriteArtifacts: %v", err)
+	}
+	b, err := book.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sr book.SpecReview
+	err = b.Change(0, "spec_review", func(x *book.Tx) error {
+		var rErr error
+		sr, rErr = x.RecordSpecReview(book.SpecReview{
+			CaseID:         caseID,
+			Project:        "demo",
+			Round:          1,
+			SpecPath:       pkt.SpecPath,
+			PlanPath:       pkt.PlanPath,
+			Profile:        book.ProfileFeature,
+			SpecSHA256:     pkt.SpecSHA256,
+			PlanSHA256:     pkt.PlanSHA256,
+			ManifestSHA256: pkt.ManifestSHA256,
+			ReportRelPath:  stored.ReportRelPath,
+			ReportSHA256:   stored.ReportSHA256,
+			Status:         "pass",
+			OpenFindings:   0,
+			Summary:        "blind review",
+		})
+		return rErr
+	})
+	b.Close()
+	if err != nil {
+		t.Fatalf("RecordSpecReview: %v", err)
+	}
+
+	validateArgs := []string{"--validate", "--book", db, "--fleet", fleet, "--project", "demo", "--plan-file", "docs/plan.json", "--spec-review-id", sr.ID, "--json"}
+	before := bookEventCount(t, db)
+	var out strings.Builder
+	if err := runEnqueueWithInput(t.Context(), validateArgs, &out, strings.NewReader("")); err != nil {
+		t.Fatalf("validate reviewed plan: %v", err)
+	}
+	var diag engine.EnqueueDiagnostics
+	if err := json.Unmarshal([]byte(out.String()), &diag); err != nil || !diag.Valid || diag.Idempotent || diag.SpecReviewID != sr.ID || diag.Profile != book.ProfileFeature || !diag.Simplify || len(diag.Gates) != 1 || !diag.Gates[0].RequireSpecReview {
+		t.Fatalf("unexpected reviewed validate diagnostics: %+v, %v", diag, err)
+	}
+	if after := bookEventCount(t, db); after != before {
+		t.Fatalf("validate reviewed plan mutated Book: before=%d after=%d", before, after)
+	}
+
+	enqArgs := []string{"--write", "--book", db, "--fleet", fleet, "--project", "demo", "--plan-file", "docs/plan.json", "--spec-review-id", sr.ID, "--json"}
+	var enqOut strings.Builder
+	if err := runEnqueueWithInput(t.Context(), enqArgs, &enqOut, strings.NewReader("")); err != nil {
+		t.Fatalf("enqueue reviewed plan: %v", err)
+	}
+	var res engine.EnqueueResult
+	if err := json.Unmarshal([]byte(enqOut.String()), &res); err != nil || res.Idempotent || len(res.Tasks) != 1 || !res.Tasks[0].RequireSpecReview || !res.Tasks[0].Simplify || !res.Tasks[0].Stage3Required || res.Digest != diag.Digest {
+		t.Fatalf("unexpected reviewed enqueue result: %+v, %v", res, err)
+	}
+	afterEnqueue := bookEventCount(t, db)
+	if afterEnqueue <= before {
+		t.Fatalf("reviewed enqueue did not append facts")
+	}
+
+	var replayOut strings.Builder
+	if err := runEnqueueWithInput(t.Context(), validateArgs, &replayOut, strings.NewReader("")); err != nil {
+		t.Fatalf("validate reviewed replay: %v", err)
+	}
+	var replayDiag engine.EnqueueDiagnostics
+	if err := json.Unmarshal([]byte(replayOut.String()), &replayDiag); err != nil || !replayDiag.Idempotent || replayDiag.Digest != res.Digest {
+		t.Fatalf("unexpected reviewed replay diagnostics: %+v, %v", replayDiag, err)
+	}
+
+	drifted := plan
+	drifted.Outcome = "Changed after reviewed bytes"
+	driftedBytes, err := json.Marshal(drifted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "docs", "plan.json"), driftedBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+	var driftOut strings.Builder
+	err = runEnqueueWithInput(t.Context(), validateArgs, &driftOut, strings.NewReader(""))
+	assertCLIFaultCode(t, err, "ENQUEUE_CONFLICT")
+	if after := bookEventCount(t, db); after != afterEnqueue {
+		t.Fatalf("drift validate mutated Book: before=%d after=%d", afterEnqueue, after)
+	}
+}
+
+func assertCLIFaultCode(t *testing.T, err error, want string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("expected fault %q, got nil", want)
+	}
+	if !strings.HasPrefix(err.Error(), want) {
+		t.Fatalf("expected fault %q, got %v", want, err)
 	}
 }

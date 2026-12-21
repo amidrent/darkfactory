@@ -1503,3 +1503,489 @@ func TestEnqueueReviewBundleContinuityAndFailClosed(t *testing.T) {
 		assertFaultCode(t, err, "STORE_DIR_TMP")
 	})
 }
+
+func TestDraftResolvesStrictDefaultsProfilesAndDiagnostics(t *testing.T) {
+	seats := []runtime.Seat{
+		{Provider: "agy", Family: "google", Model: "gemini-4-neon"},
+		{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"},
+	}
+	baseCfg := DraftConfig{Project: "demo", Seats: seats}
+	minimal := []byte(`{"plan_id":"draft-one","outcome":"Add report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Add report","dod":"Report tests pass","allowed_paths":["report.go"],"stack":"go"}]}`)
+
+	res, err := Draft(baseCfg, DraftRequest{Input: minimal})
+	if err != nil {
+		t.Fatalf("Draft minimal: %v", err)
+	}
+	plan := res.Plan
+	if plan.Project != "demo" || plan.Profile != book.ProfileFeature || plan.Simplify == nil || !*plan.Simplify {
+		t.Fatalf("resolved profile/simplify mismatch: %+v", plan)
+	}
+	if len(plan.Tickets) != 1 {
+		t.Fatalf("ticket count = %d", len(plan.Tickets))
+	}
+	tk := plan.Tickets[0]
+	if tk.Deps == nil || len(tk.Deps) != 0 || tk.Priority != 2 || tk.Field != "brownfield" || tk.ReviewMode != "dual" || tk.Stack != "go" {
+		t.Fatalf("ticket defaults mismatch: %+v", tk)
+	}
+	raw, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"deps":[]`) {
+		t.Fatalf("complete plan must emit explicit empty deps: %s", raw)
+	}
+	decoded, err := decodeStrictPlan(raw)
+	if err != nil {
+		t.Fatalf("draft output must decode as strict plan: %v", err)
+	}
+	if _, err := validatePlan("demo", decoded, false, workerEligibleSeats(seats, nil), false, ""); err != nil {
+		t.Fatalf("draft output must pass shared validation: %v", err)
+	}
+	if !res.Diagnostics.Valid || res.Diagnostics.Profile != book.ProfileFeature || !res.Diagnostics.Simplify || !res.Diagnostics.Stage3Required || len(res.Diagnostics.Gates) != 1 {
+		t.Fatalf("diagnostics mismatch: %+v", res.Diagnostics)
+	}
+	gate := res.Diagnostics.Gates[0]
+	if gate.IDRef != "t1" || gate.Role != "worker" || gate.ReviewMode != "dual" || !gate.RequireSpecReview || gate.SecurityAudit || gate.FastTrack || gate.UrgentIncident || !gate.Simplify {
+		t.Fatalf("gate mismatch: %+v", gate)
+	}
+
+	// Enrolled default_profile applies when input and flag omit profile.
+	hardCfg := DraftConfig{Project: "demo", DefaultProfile: book.ProfileHardened, Seats: seats}
+	hardRes, err := Draft(hardCfg, DraftRequest{Input: minimal})
+	if err != nil {
+		t.Fatalf("Draft with hardened default: %v", err)
+	}
+	if hardRes.Plan.Profile != book.ProfileHardened || !*hardRes.Plan.Simplify || !hardRes.Diagnostics.Gates[0].RequireSpecReview {
+		t.Fatalf("hardened diagnostics mismatch: %+v", hardRes)
+	}
+
+	// Explicit input and flag profile must match and resolve research as a code profile.
+	researchIn := []byte(`{"plan_id":"draft-one","profile":"research","outcome":"Add report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Add report","dod":"Report tests pass","allowed_paths":["report.go"],"stack":"go"}]}`)
+	researchRes, err := Draft(baseCfg, DraftRequest{Input: researchIn, Profile: "research"})
+	if err != nil {
+		t.Fatalf("Draft research: %v", err)
+	}
+	if researchRes.Plan.Profile != book.ProfileResearch || *researchRes.Plan.Simplify || researchRes.Diagnostics.Simplify {
+		t.Fatalf("research profile or simplify mismatch: %+v", researchRes)
+	}
+	featureMatch := []byte(`{"plan_id":"draft-one","profile":"feature","outcome":"Add report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Add report","dod":"Report tests pass","allowed_paths":["report.go"],"stack":"go"}]}`)
+	if _, err := Draft(DraftConfig{Project: "demo", DefaultProfile: book.ProfileFeature, Seats: seats}, DraftRequest{Input: featureMatch, Profile: "feature"}); err != nil {
+		t.Fatalf("matching input/flag profile rejected: %v", err)
+	}
+
+	// Explicit simplify overrides before Stage 3 and stays in emitted bytes.
+	noSimplify := []byte(`{"plan_id":"draft-one","simplify":false,"outcome":"Add report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Add report","dod":"Report tests pass","allowed_paths":["report.go"],"stack":"go"}]}`)
+	noSimpRes, err := Draft(baseCfg, DraftRequest{Input: noSimplify})
+	if err != nil || noSimpRes.Plan.Simplify == nil || *noSimpRes.Plan.Simplify || noSimpRes.Diagnostics.Simplify {
+		t.Fatalf("explicit simplify=false not resolved: %+v, %v", noSimpRes, err)
+	}
+	flagSimplify, err := Draft(DraftConfig{Project: "demo", Seats: seats, Simplify: true}, DraftRequest{Input: researchIn, Profile: "research"})
+	if err != nil || !*flagSimplify.Plan.Simplify || !flagSimplify.Diagnostics.Simplify {
+		t.Fatalf("--simplify flag not resolved: %+v, %v", flagSimplify, err)
+	}
+	ticketOverride := []byte(`{"plan_id":"draft-one","outcome":"Add report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","simplify":false,"title":"Add report","dod":"Report tests pass","allowed_paths":["report.go"],"stack":"go"}]}`)
+	ticketRes, err := Draft(baseCfg, DraftRequest{Input: ticketOverride})
+	if err != nil || !ticketRes.Diagnostics.Simplify || ticketRes.Diagnostics.Gates[0].Simplify {
+		t.Fatalf("ticket simplify override mismatch: %+v, %v", ticketRes, err)
+	}
+
+	retiredModel := "claude-" + "sonnet"
+	privateEmail := "secret" + "@" + "example.com"
+	retiredInput := []byte(fmt.Sprintf(`{"plan_id":"draft-one","outcome":"Use %s here","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Add report","dod":"D","allowed_paths":["a.go"],"stack":"go"}]}`, retiredModel))
+	privateInput := []byte(fmt.Sprintf(`{"plan_id":"draft-one","outcome":"Contact %s","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Add report","dod":"D","allowed_paths":["a.go"],"stack":"go"}]}`, privateEmail))
+	cases := []struct {
+		name string
+		cfg  DraftConfig
+		req  DraftRequest
+		code string
+	}{
+		{"profile_conflict", baseCfg, DraftRequest{Input: featureMatch, Profile: "quick"}, "PROFILE_CONFLICT"},
+		{"invalid_input_profile", baseCfg, DraftRequest{Input: []byte(`{"plan_id":"draft-one","profile":"bogus","outcome":"Add report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Add report","dod":"D","allowed_paths":["a.go"],"stack":"go"}]}`)}, "PLAN_PROFILE"},
+		{"invalid_flag_profile", baseCfg, DraftRequest{Input: minimal, Profile: "bogus"}, "PLAN_PROFILE"},
+		{"invalid_enrolled_default", DraftConfig{Project: "demo", DefaultProfile: "bogus", Seats: seats}, DraftRequest{Input: minimal}, "PLAN_PROFILE"},
+		{"downgrade_hardened", hardCfg, DraftRequest{Input: []byte(`{"plan_id":"draft-one","profile":"quick","outcome":"Add report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Add report","dod":"D","allowed_paths":["a.go"],"stack":"go"}]}`)}, "PROFILE_DOWNGRADE"},
+		{"downgrade_feature_flag", hardCfg, DraftRequest{Input: minimal, Profile: "feature"}, "PROFILE_DOWNGRADE"},
+		{"downgrade_feature_default", DraftConfig{Project: "demo", DefaultProfile: book.ProfileFeature, Seats: seats}, DraftRequest{Input: []byte(`{"plan_id":"draft-one","profile":"quick","outcome":"Add report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Add report","dod":"D","allowed_paths":["a.go"],"stack":"go"}]}`)}, "PROFILE_DOWNGRADE"},
+		{"project_mismatch", baseCfg, DraftRequest{Input: []byte(`{"plan_id":"draft-one","project":"other","outcome":"Add report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Add report","dod":"D","allowed_paths":["a.go"],"stack":"go"}]}`)}, "PLAN_PROJECT_MISMATCH"},
+		{"duplicate_key", baseCfg, DraftRequest{Input: []byte(`{"plan_id":"a","plan_id":"b","outcome":"Add report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Add report","dod":"D","allowed_paths":["a.go"],"stack":"go"}]}`)}, "PLAN_JSON"},
+		{"unknown_fast_track_field", baseCfg, DraftRequest{Input: []byte(`{"plan_id":"draft-one","fast_track":true,"outcome":"Add report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Add report","dod":"D","allowed_paths":["a.go"],"stack":"go"}]}`)}, "PLAN_JSON"},
+		{"unknown_ticket_field", baseCfg, DraftRequest{Input: []byte(`{"plan_id":"draft-one","outcome":"Add report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Add report","dod":"D","allowed_paths":["a.go"],"stack":"go","rogue":true}]}`)}, "PLAN_JSON"},
+		{"retired_model_outcome", baseCfg, DraftRequest{Input: retiredInput}, "HYGIENE_PLAN_DRAFT"},
+		{"private_input", baseCfg, DraftRequest{Input: privateInput}, "HYGIENE_PLAN_DRAFT"},
+		{"empty_input", baseCfg, DraftRequest{Input: nil}, "PLAN_JSON"},
+		{"oversize_input", baseCfg, DraftRequest{Input: append(append([]byte(nil), minimal...), make([]byte, maxEnqueueDraftInputBytes)...)}, "PLAN_JSON"},
+		{"missing_plan_id", baseCfg, DraftRequest{Input: []byte(`{"outcome":"Add report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Add report","dod":"D","allowed_paths":["a.go"],"stack":"go"}]}`)}, "PLAN_ID"},
+		{"missing_outcome", baseCfg, DraftRequest{Input: []byte(`{"plan_id":"draft-one","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Add report","dod":"D","allowed_paths":["a.go"],"stack":"go"}]}`)}, "PLAN_OUTCOME"},
+		{"missing_spec", baseCfg, DraftRequest{Input: []byte(`{"plan_id":"draft-one","outcome":"Add report","tickets":[{"id_ref":"t1","title":"Add report","dod":"D","allowed_paths":["a.go"],"stack":"go"}]}`)}, "PLAN_SPEC_PATH"},
+		{"missing_tickets", baseCfg, DraftRequest{Input: []byte(`{"plan_id":"draft-one","outcome":"Add report","spec_path":"docs/spec.md"}`)}, "PLAN_TICKETS"},
+		{"missing_id_ref", baseCfg, DraftRequest{Input: []byte(`{"plan_id":"draft-one","outcome":"Add report","spec_path":"docs/spec.md","tickets":[{"title":"Add report","dod":"D","allowed_paths":["a.go"],"stack":"go"}]}`)}, "PLAN_ID_REF"},
+		{"missing_title", baseCfg, DraftRequest{Input: []byte(`{"plan_id":"draft-one","outcome":"Add report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","dod":"D","allowed_paths":["a.go"],"stack":"go"}]}`)}, "PLAN_TITLE"},
+		{"missing_dod", baseCfg, DraftRequest{Input: []byte(`{"plan_id":"draft-one","outcome":"Add report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Add report","allowed_paths":["a.go"],"stack":"go"}]}`)}, "PLAN_DOD"},
+		{"missing_allowed_paths", baseCfg, DraftRequest{Input: []byte(`{"plan_id":"draft-one","outcome":"Add report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Add report","dod":"D","stack":"go"}]}`)}, "PLAN_ALLOWED_PATHS"},
+		{"invalid_allowed_path", baseCfg, DraftRequest{Input: []byte(`{"plan_id":"draft-one","outcome":"Add report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Add report","dod":"D","allowed_paths":["/etc/passwd"],"stack":"go"}]}`)}, "PLAN_ALLOWED_PATHS"},
+		{"missing_stack", baseCfg, DraftRequest{Input: []byte(`{"plan_id":"draft-one","outcome":"Add report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Add report","dod":"D","allowed_paths":["a.go"]}]}`)}, "PLAN_EFFORT"},
+		{"explicit_zero_priority", baseCfg, DraftRequest{Input: []byte(`{"plan_id":"draft-one","outcome":"Add report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","priority":0,"title":"Add report","dod":"D","allowed_paths":["a.go"],"stack":"go"}]}`)}, "PLAN_PRIORITY"},
+		{"bad_review_mode", baseCfg, DraftRequest{Input: []byte(`{"plan_id":"draft-one","outcome":"Add report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","review_mode":"triple","title":"Add report","dod":"D","allowed_paths":["a.go"],"stack":"go"}]}`)}, "PLAN_REVIEW_MODE"},
+		{"self_cycle", baseCfg, DraftRequest{Input: []byte(`{"plan_id":"draft-one","outcome":"Add report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","deps":["t1"],"title":"Add report","dod":"D","allowed_paths":["a.go"],"stack":"go"}]}`)}, "PLAN_CYCLE"},
+		{"unknown_dep", baseCfg, DraftRequest{Input: []byte(`{"plan_id":"draft-one","outcome":"Add report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","deps":["missing"],"title":"Add report","dod":"D","allowed_paths":["a.go"],"stack":"go"}]}`)}, "PLAN_DEPS"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Draft(tc.cfg, tc.req)
+			assertFaultCode(t, err, tc.code)
+		})
+	}
+}
+
+func TestEnqueueSharedScopePublishPolicyAndMissingReview(t *testing.T) {
+	t.Run("publish_single_guard_before_mutation", func(t *testing.T) {
+		env := newEnqueueTestEnv(t)
+		cfg := env.cfg()
+		cfg.Publish = true
+		plan := validNormalPlan()
+		env.writeRepoFile("docs/plan.json", marshalPlan(t, plan))
+		before, _ := env.book.Count()
+		req := EnqueueRequest{PlanFile: "docs/plan.json", SpecReviewID: "SR1"}
+
+		_, err := Enqueue(cfg, req)
+		assertFaultCode(t, err, "PUBLISH_SINGLE_REQUIRED")
+		state, _ := env.book.View(0)
+		_, err = Validate(cfg, state, req)
+		assertFaultCode(t, err, "PUBLISH_SINGLE_REQUIRED")
+		after, _ := env.book.Count()
+		if after != before {
+			t.Fatalf("publish guard mutated Book: before=%d after=%d", before, after)
+		}
+
+		multiInput := []byte(`{"plan_id":"pub-multi","outcome":"Publish work","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"One","dod":"D","allowed_paths":["a.go"],"stack":"go"},{"id_ref":"t2","deps":["t1"],"title":"Two","dod":"D","allowed_paths":["b.go"],"stack":"go"}]}`)
+		_, err = Draft(DraftConfig{Project: "demo", Seats: env.seats, Publish: true}, DraftRequest{Input: multiInput})
+		assertFaultCode(t, err, "PUBLISH_SINGLE_REQUIRED")
+
+		singleInput := []byte(`{"plan_id":"pub-one","outcome":"Publish work","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"One","dod":"D","allowed_paths":["a.go"],"stack":"go"}]}`)
+		res, err := Draft(DraftConfig{Project: "demo", Seats: env.seats, Publish: true}, DraftRequest{Input: singleInput})
+		if err != nil || len(res.Diagnostics.Gates) != 1 || res.Diagnostics.Gates[0].Role != "release" || !res.Diagnostics.Gates[0].RequireSpecReview {
+			t.Fatalf("single publish draft gate mismatch: %+v, %v", res, err)
+		}
+	})
+
+	t.Run("scope_omission_shared_validation", func(t *testing.T) {
+		env := newEnqueueTestEnv(t)
+		plan := validNormalPlan()
+		plan.Tickets[0].AllowedPaths = nil
+		env.writeRepoFile("docs/plan.json", marshalPlan(t, plan))
+		before, _ := env.book.Count()
+		req := EnqueueRequest{PlanFile: "docs/plan.json", SpecReviewID: "SR1"}
+		_, err := Enqueue(env.cfg(), req)
+		assertFaultCode(t, err, "PLAN_ALLOWED_PATHS")
+		state, _ := env.book.View(0)
+		_, err = Validate(env.cfg(), state, req)
+		assertFaultCode(t, err, "PLAN_ALLOWED_PATHS")
+		after, _ := env.book.Count()
+		if after != before {
+			t.Fatalf("scope omission mutated Book: before=%d after=%d", before, after)
+		}
+	})
+
+	t.Run("profile_downgrade_validate_and_enqueue", func(t *testing.T) {
+		env := newEnqueueTestEnv(t)
+		cfg := env.cfg()
+		cfg.DefaultProfile = book.ProfileFeature
+		plan := validNormalPlan()
+		plan.Profile = book.ProfileQuick
+		plan.Tickets = plan.Tickets[:1]
+		plan.TicketsPath = ""
+		env.writeRepoFile("docs/spec.md", []byte("# Spec\n"))
+		env.writeRepoFile("docs/plan.json", marshalPlan(t, plan))
+		before, _ := env.book.Count()
+		req := EnqueueRequest{PlanFile: "docs/plan.json", SpecReviewID: "SR1"}
+		_, err := Enqueue(cfg, req)
+		assertFaultCode(t, err, "PROFILE_DOWNGRADE")
+		state, _ := env.book.View(0)
+		_, err = Validate(cfg, state, req)
+		assertFaultCode(t, err, "PROFILE_DOWNGRADE")
+		after, _ := env.book.Count()
+		if after != before {
+			t.Fatalf("profile downgrade mutated Book: before=%d after=%d", before, after)
+		}
+	})
+
+	t.Run("missing_review_and_fast_track_misuse", func(t *testing.T) {
+		env := newEnqueueTestEnv(t)
+		plan := validNormalPlan()
+		plan.Tickets = plan.Tickets[:1]
+		plan.TicketsPath = ""
+		env.writeRepoFile("docs/spec.md", []byte("# Spec\n"))
+		env.writeRepoFile("docs/plan.json", marshalPlan(t, plan))
+		state, _ := env.book.View(0)
+		before, _ := env.book.Count()
+
+		_, err := Validate(env.cfg(), state, EnqueueRequest{PlanFile: "docs/plan.json"})
+		assertFaultCode(t, err, "SPEC_REVIEW_REQUIRED")
+		_, err = Enqueue(env.cfg(), EnqueueRequest{PlanFile: "docs/plan.json"})
+		assertFaultCode(t, err, "SPEC_REVIEW_REQUIRED")
+		_, err = Validate(env.cfg(), state, EnqueueRequest{PlanFile: "docs/plan.json", SpecReviewID: "SR999"})
+		assertFaultCode(t, err, "SPEC_REVIEW_NOT_FOUND")
+
+		badReqs := []struct {
+			name string
+			req  EnqueueRequest
+			code string
+		}{
+			{"fast_no_reason", EnqueueRequest{PlanFile: "docs/plan.json", FastTrack: true}, "FAST_TRACK_REASON"},
+			{"fast_with_review", EnqueueRequest{PlanFile: "docs/plan.json", FastTrack: true, FastTrackReason: "small", SpecReviewID: "SR1"}, "ENQUEUE_MODE"},
+			{"reason_without_fast", EnqueueRequest{PlanFile: "docs/plan.json", FastTrackReason: "small", SpecReviewID: "SR1"}, "ENQUEUE_MODE"},
+			{"urgent_without_fast", EnqueueRequest{PlanFile: "docs/plan.json", UrgentDecisionID: "D1", SpecReviewID: "SR1"}, "ENQUEUE_MODE"},
+		}
+		for _, tc := range badReqs {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := Validate(env.cfg(), state, tc.req)
+				assertFaultCode(t, err, tc.code)
+			})
+		}
+
+		ftWithSpec := plan
+		ftWithSpec.PlanID = "ft-spec"
+		env.writeRepoFile("docs/ft-spec.json", marshalPlan(t, ftWithSpec))
+		_, err = Validate(env.cfg(), state, EnqueueRequest{PlanFile: "docs/ft-spec.json", FastTrack: true, FastTrackReason: "small"})
+		assertFaultCode(t, err, "FAST_TRACK_SPEC_FORBIDDEN")
+
+		ftNoSpec := plan
+		ftNoSpec.PlanID = "ft-ok"
+		ftNoSpec.SpecPath = ""
+		ftNoSpec.Tickets = append(ftNoSpec.Tickets, ftNoSpec.Tickets[0])
+		ftNoSpec.Tickets[1].IDRef = "t2"
+		env.writeRepoFile("docs/ft-multi.json", marshalPlan(t, ftNoSpec))
+		_, err = Validate(env.cfg(), state, EnqueueRequest{PlanFile: "docs/ft-multi.json", FastTrack: true, FastTrackReason: "small"})
+		assertFaultCode(t, err, "FAST_TRACK_TICKETS")
+
+		ftHardened := ftNoSpec
+		ftHardened.PlanID = "ft-hardened"
+		ftHardened.Tickets = ftHardened.Tickets[:1]
+		ftHardened.Profile = book.ProfileHardened
+		env.writeRepoFile("docs/ft-hardened.json", marshalPlan(t, ftHardened))
+		_, err = Validate(env.cfg(), state, EnqueueRequest{PlanFile: "docs/ft-hardened.json", FastTrack: true, FastTrackReason: "small"})
+		assertFaultCode(t, err, "FAST_TRACK_HARDENED")
+
+		ftDual := ftNoSpec
+		ftDual.PlanID = "ft-dual"
+		ftDual.Tickets = ftDual.Tickets[:1]
+		ftDual.Tickets[0].ReviewMode = "dual"
+		env.writeRepoFile("docs/ft-dual.json", marshalPlan(t, ftDual))
+		_, err = Validate(env.cfg(), state, EnqueueRequest{PlanFile: "docs/ft-dual.json", FastTrack: true, FastTrackReason: "small"})
+		assertFaultCode(t, err, "FAST_TRACK_DUAL")
+
+		after, _ := env.book.Count()
+		if after != before {
+			t.Fatalf("validate misuse mutated Book: before=%d after=%d", before, after)
+		}
+	})
+}
+
+func TestValidateReadOnlyPreflightIdempotencyAndUrgentDecision(t *testing.T) {
+	t.Run("normal_review_preflight_and_safe_replay", func(t *testing.T) {
+		env := newEnqueueTestEnv(t)
+		plan := validNormalPlan()
+		env.writeRepoFile("docs/spec.md", []byte("# Spec v1\n"))
+		env.writeRepoFile("docs/tickets.md", []byte("# Tickets v1\n"))
+		env.writeRepoFile("docs/plan.json", marshalPlan(t, plan))
+		sr, _ := env.recordSpecReview("demo", "docs/spec.md", "docs/plan.json", "docs/tickets.md", book.ProfileFeature, "pass", 0, "", "", 1)
+		before, _ := env.book.Count()
+		state, _ := env.book.View(0)
+		req := EnqueueRequest{PlanFile: "docs/plan.json", SpecReviewID: sr.ID}
+
+		diag, err := Validate(env.cfg(), state, req)
+		if err != nil {
+			t.Fatalf("Validate: %v", err)
+		}
+		if !diag.Valid || diag.Idempotent || diag.Project != "demo" || diag.PlanID != plan.PlanID || diag.Profile != book.ProfileFeature || !diag.Simplify || !diag.Stage3Required || len(diag.Gates) != len(plan.Tickets) {
+			t.Fatalf("unexpected diagnostics: %+v", diag)
+		}
+		if diag.ManifestSHA256 == "" || diag.Digest == "" {
+			t.Fatalf("missing manifest/digest diagnostics: %+v", diag)
+		}
+		afterValidate, _ := env.book.Count()
+		if afterValidate != before {
+			t.Fatalf("Validate mutated Book: before=%d after=%d", before, afterValidate)
+		}
+
+		res, err := Enqueue(env.cfg(), req)
+		if err != nil || res.Idempotent || len(res.Tasks) != len(plan.Tickets) {
+			t.Fatalf("Enqueue: %+v, %v", res, err)
+		}
+		if res.Digest != diag.Digest || res.ManifestSHA256 != diag.ManifestSHA256 {
+			t.Fatalf("validate/enqueue digest mismatch: %+v vs %+v", res, diag)
+		}
+		afterEnqueue, _ := env.book.Count()
+		if afterEnqueue <= afterValidate {
+			t.Fatalf("enqueue did not publish facts")
+		}
+
+		state2, _ := env.book.View(0)
+		diag2, err := Validate(env.cfg(), state2, req)
+		if err != nil || !diag2.Valid || !diag2.Idempotent || diag2.Digest != res.Digest {
+			t.Fatalf("idempotent Validate: %+v, %v", diag2, err)
+		}
+		again, err := Enqueue(env.cfg(), req)
+		if err != nil || !again.Idempotent || again.Digest != res.Digest || again.RequestID != res.RequestID {
+			t.Fatalf("idempotent Enqueue: %+v, %v", again, err)
+		}
+		for i := range res.Tasks {
+			if again.Tasks[i].TaskID != res.Tasks[i].TaskID {
+				t.Fatalf("replay task IDs changed: %+v vs %+v", again.Tasks, res.Tasks)
+			}
+		}
+		afterReplay, _ := env.book.Count()
+		if afterReplay != afterEnqueue {
+			t.Fatalf("idempotent replay mutated Book: before=%d after=%d", afterEnqueue, afterReplay)
+		}
+
+		conflictReq := req
+		conflictReq.RequestID = "R999"
+		_, err = Validate(env.cfg(), state2, conflictReq)
+		assertFaultCode(t, err, "ENQUEUE_CONFLICT")
+		conflictSimplify := req
+		conflictSimplify.Simplify = true
+		_, err = Enqueue(env.cfg(), conflictSimplify)
+		assertFaultCode(t, err, "ENQUEUE_CONFLICT")
+		afterConflicts, _ := env.book.Count()
+		if afterConflicts != afterReplay {
+			t.Fatalf("conflicting replay mutated Book: before=%d after=%d", afterReplay, afterConflicts)
+		}
+	})
+
+	t.Run("digest_drift_after_review", func(t *testing.T) {
+		for _, mode := range []string{"plan_drift", "spec_drift"} {
+			t.Run(mode, func(t *testing.T) {
+				env := newEnqueueTestEnv(t)
+				plan := validNormalPlan()
+				plan.Tickets = plan.Tickets[:1]
+				plan.TicketsPath = ""
+				env.writeRepoFile("docs/spec.md", []byte("# Spec v1\n"))
+				env.writeRepoFile("docs/plan.json", marshalPlan(t, plan))
+				sr, _ := env.recordSpecReview("demo", "docs/spec.md", "docs/plan.json", "", book.ProfileFeature, "pass", 0, "", "", 1)
+				if mode == "plan_drift" {
+					drifted := plan
+					drifted.Outcome = "Changed after review"
+					env.writeRepoFile("docs/plan.json", marshalPlan(t, drifted))
+				} else {
+					env.writeRepoFile("docs/spec.md", []byte("# Spec drifted after review\n"))
+				}
+				before, _ := env.book.Count()
+				state, _ := env.book.View(0)
+				req := EnqueueRequest{PlanFile: "docs/plan.json", SpecReviewID: sr.ID}
+				_, err := Validate(env.cfg(), state, req)
+				assertFaultCode(t, err, "SPEC_REVIEW_STALE")
+				_, err = Enqueue(env.cfg(), req)
+				assertFaultCode(t, err, "SPEC_REVIEW_STALE")
+				after, _ := env.book.Count()
+				if after != before {
+					t.Fatalf("drift mutated Book: before=%d after=%d", before, after)
+				}
+			})
+		}
+	})
+
+	t.Run("urgent_validate_does_not_consume", func(t *testing.T) {
+		env := newEnqueueTestEnv(t)
+		ftPlan := EnqueuePlan{
+			PlanID:  "ft-validate",
+			Project: "demo",
+			Profile: book.ProfileQuick,
+			Outcome: "Urgent hotfix",
+			Tickets: []EnqueueTicket{{
+				IDRef:        "fix1",
+				Title:        "Guard nil",
+				DoD:          "Regression test passes",
+				AllowedPaths: []string{"v3/internal/engine/enqueue.go"},
+				Priority:     1,
+				Stack:        "go",
+				Field:        "brownfield",
+			}},
+		}
+		env.writeRepoFile("docs/ft.json", marshalPlan(t, ftPlan))
+		d := env.recordUrgentDecision("demo", ftPlan.PlanID, "approved", env.now+3600_000)
+		req := EnqueueRequest{PlanFile: "docs/ft.json", FastTrack: true, FastTrackReason: "Urgent hotfix", UrgentDecisionID: d.ID}
+		before, _ := env.book.Count()
+		state, _ := env.book.View(0)
+		diag, err := Validate(env.cfg(), state, req)
+		if err != nil || !diag.Valid || diag.Idempotent || !diag.FastTrack {
+			t.Fatalf("Validate urgent: %+v, %v", diag, err)
+		}
+		stateAfterValidate, _ := env.book.View(0)
+		_, _, consumedBy := stateAfterValidate.DecisionStatus(d.ID, env.now)
+		if consumedBy != "" {
+			t.Fatalf("Validate consumed urgent decision by %q", consumedBy)
+		}
+		afterValidate, _ := env.book.Count()
+		if afterValidate != before {
+			t.Fatalf("Validate urgent mutated Book: before=%d after=%d", before, afterValidate)
+		}
+
+		res, err := Enqueue(env.cfg(), req)
+		if err != nil || !res.FastTrack || res.UrgentDecisionID != d.ID {
+			t.Fatalf("Enqueue urgent: %+v, %v", res, err)
+		}
+		stateAfterEnqueue, _ := env.book.View(0)
+		_, _, consumedBy = stateAfterEnqueue.DecisionStatus(d.ID, env.now)
+		if consumedBy != ftPlan.PlanID {
+			t.Fatalf("enqueue did not consume urgent decision: %q", consumedBy)
+		}
+		replayDiag, err := Validate(env.cfg(), stateAfterEnqueue, req)
+		if err != nil || !replayDiag.Idempotent || replayDiag.Digest != res.Digest {
+			t.Fatalf("idempotent urgent Validate: %+v, %v", replayDiag, err)
+		}
+
+		reusePlan := ftPlan
+		reusePlan.PlanID = "ft-other"
+		env.writeRepoFile("docs/ft-other.json", marshalPlan(t, reusePlan))
+		reuseReq := req
+		reuseReq.PlanFile = "docs/ft-other.json"
+		stateNow, _ := env.book.View(0)
+		_, err = Validate(env.cfg(), stateNow, reuseReq)
+		assertFaultCode(t, err, "URGENT_DECISION_REUSED")
+	})
+}
+
+func TestDraftOutputRoundTripsThroughReviewedEnqueue(t *testing.T) {
+	env := newEnqueueTestEnv(t)
+	input := []byte(`{"plan_id":"roundtrip-01","outcome":"Ship totals","spec_path":"docs/spec.md","tickets_path":"docs/tickets.md","tickets":[{"id_ref":"core","title":"Core totals","dod":"Core tests pass","allowed_paths":["report.go"],"stack":"go"},{"id_ref":"tests","deps":["core"],"title":"Totals tests","dod":"Report tests pass","allowed_paths":["report_test.go"],"stack":"go"}]}`)
+	draftRes, err := Draft(DraftConfig{Project: "demo", DefaultProfile: book.ProfileFeature, Seats: env.seats}, DraftRequest{Input: input})
+	if err != nil {
+		t.Fatalf("Draft: %v", err)
+	}
+	planBytes, err := json.Marshal(draftRes.Plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.writeRepoFile("docs/spec.md", []byte("# Roundtrip spec\n"))
+	env.writeRepoFile("docs/tickets.md", []byte("# Roundtrip tickets\n"))
+	env.writeRepoFile("docs/plan.json", planBytes)
+	sr, _ := env.recordSpecReview("demo", "docs/spec.md", "docs/plan.json", "docs/tickets.md", draftRes.Plan.Profile, "pass", 0, "", "", 1)
+
+	state, _ := env.book.View(0)
+	diag, err := Validate(env.cfg(), state, EnqueueRequest{PlanFile: "docs/plan.json", SpecReviewID: sr.ID})
+	if err != nil || !diag.Valid || diag.Profile != book.ProfileFeature || !diag.Simplify || len(diag.Gates) != 2 {
+		t.Fatalf("Validate roundtrip: %+v, %v", diag, err)
+	}
+	res, err := Enqueue(env.cfg(), EnqueueRequest{PlanFile: "docs/plan.json", SpecReviewID: sr.ID})
+	if err != nil || len(res.Tasks) != 2 {
+		t.Fatalf("Enqueue roundtrip: %+v, %v", res, err)
+	}
+	for _, task := range res.Tasks {
+		if task.Role != "worker" || task.Simplify != true || task.RequireSpecReview != true || task.Stage3Required != true || task.ReviewMode != "dual" || task.Priority != 2 || task.SecurityAudit || task.FastTrack {
+			t.Fatalf("roundtrip task gates mismatch: %+v", task)
+		}
+	}
+	if res.Tasks[0].IDRef != "core" || res.Tasks[1].IDRef != "tests" || len(res.Tasks[1].Deps) != 1 || res.Tasks[1].Deps[0] != res.Tasks[0].TaskID {
+		t.Fatalf("roundtrip dependency mapping mismatch: %+v", res.Tasks)
+	}
+	saved, err := os.ReadFile(filepath.Join(env.repo, "docs", "plan.json"))
+	if err != nil || string(saved) != string(planBytes) {
+		t.Fatalf("reviewed plan bytes were mutated")
+	}
+	stateAfter, _ := env.book.View(0)
+	diagReplay, err := Validate(env.cfg(), stateAfter, EnqueueRequest{PlanFile: "docs/plan.json", SpecReviewID: sr.ID})
+	if err != nil || !diagReplay.Idempotent || diagReplay.Digest != res.Digest {
+		t.Fatalf("Validate replay after roundtrip: %+v, %v", diagReplay, err)
+	}
+}
