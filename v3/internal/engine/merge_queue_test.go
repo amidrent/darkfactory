@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"database/sql"
 	"df3/internal/book"
 	"df3/internal/release"
 	"df3/internal/runtime"
@@ -740,17 +739,20 @@ func TestMergeQueueIgnoredCollisionBeforeAndAfterIntent(t *testing.T) {
 	})
 }
 
-// Fail the actual Book INSERT, not a mock callback. Once the daemon has
-// released the lease the trigger is inert, including on subsequent attempts.
-func (m *mergeRig) failAcceptance(dbPath string) {
+// Roll back the next staged acceptance after Git has landed, leaving the
+// durable merge intent and Book schema intact for reconciliation.
+func (m *mergeRig) failAcceptance(_ string) {
 	m.t.Helper()
-	db, err := sql.Open("sqlite", dbPath)
-	m.must(err)
-	defer db.Close()
-	_, err = db.Exec(`CREATE TRIGGER fail_accept BEFORE INSERT ON book_events
-		WHEN NEW.event_kind='accepted' AND NOT EXISTS (SELECT 1 FROM book_events WHERE event_kind='merge_pending')
-		BEGIN SELECT RAISE(ABORT, 'interrupted acceptance'); END`)
-	m.must(err)
+	e := m.Engine
+	e.onAcceptWrite = func() error {
+		e.onAcceptWrite = nil
+		return errors.New("interrupted acceptance")
+	}
+	m.t.Cleanup(func() {
+		if e.onAcceptWrite != nil {
+			m.t.Error("did not reach the acceptance write")
+		}
+	})
 }
 
 func (m *mergeRig) interruptedAcceptance() book.Task {

@@ -17,6 +17,15 @@ func dispatchState(t *testing.T, b *book.Book) book.State {
 	return s
 }
 
+func dispatchDecision(t *testing.T, s book.State) book.Queue {
+	t.Helper()
+	q := s.Queues[fmt.Sprint(s.Last)]
+	if got, err := scheduler.DecisionSHA256(s, q); err != nil || got != q.DecisionSHA256 {
+		t.Fatalf("dispatch at %d: recomputed digest %q, stored %q: %v", s.Last, got, q.DecisionSHA256, err)
+	}
+	return q
+}
+
 func TestDispatchForeignWinner(t *testing.T) {
 	root, base, b := setupProfileEnv(t, false)
 	if err := b.Change(0, "seed", func(x *book.Tx) error {
@@ -61,13 +70,10 @@ func TestDispatchForeignWinner(t *testing.T) {
 			}
 		}
 		s := dispatchState(t, b)
-		q := s.Queues[fmt.Sprint(s.Last)]
+		q := dispatchDecision(t, s)
 		if s.Seq != before.Seq+writes || len(s.Leases) != 0 || q.Chosen != "" || q.Expected != "" ||
 			len(q.Rows) != 3 || q.Rows[0].ID != winner || q.Rows[0].Blocked != "" {
 			t.Fatalf("yield to %s: wrote %d events, queue=%+v", winner, s.Seq-before.Seq, q)
-		}
-		if digest, err := scheduler.DecisionSHA256(s, q); err != nil || q.DecisionSHA256 != digest {
-			t.Fatal("yield must use the shared decision key", err)
 		}
 	}
 	yield("first", 1)
@@ -92,7 +98,7 @@ func TestDispatchForeignWinner(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := dispatchState(t, other)
-	q := s.Queues[fmt.Sprint(s.Last)]
+	q := dispatchDecision(t, s)
 	if s.Seq != before.Seq+1 || grant.ID != "local" || grant.Token == "" || s.Leases[grant.ID].Token != grant.Token ||
 		s.Tasks[grant.ID].Status != "running" || q.Expected != grant.ID || q.Chosen != grant.ID {
 		t.Fatalf("local winner not granted exactly once: seq=%d queue=%+v", s.Seq, q)

@@ -116,9 +116,9 @@ func TestPortfolioDecisionSuppression(t *testing.T) {
 			t.Fatalf("free=%d quota=%d: writes=%d launch=%q, want %d/%q", free, quota, s.Seq-before.Seq, launched, writes, chosen)
 		}
 		if writes != 0 {
-			q := s.Queues[fmt.Sprint(s.Last)]
-			if q.DecisionSHA256 == "" || q.Chosen != chosen || s.Projects[e.Project].Slots != 2 {
-				t.Fatalf("missing decision or leaked project mask: %+v", q)
+			q := dispatchDecision(t, s)
+			if q.Chosen != chosen || s.Projects[e.Project].Slots != 2 {
+				t.Fatalf("wrong decision or changed project slots: %+v", q)
 			}
 		}
 		return s
@@ -148,8 +148,11 @@ func TestPortfolioDecisionSuppression(t *testing.T) {
 	}
 	dispatch(8, 90, 0, "") // Quota now sufficient, but RAM still blocks.
 	e.Limits.Killed = true
-	dispatch(8, 90, 1, "") // Effective project slots changed, ranking did not.
-	dispatch(8, 90, 0, "")
+	blocked = dispatch(8, 90, 1, "")
+	if row, ok := latestQueueRow(blocked, "task"); !ok || row.Blocked != "stopped" {
+		t.Fatal("expected project stop to take precedence over RAM", row)
+	}
+	dispatch(20, 90, 0, "") // More RAM cannot unblock a stopped project.
 	e.Limits.Killed = false
 	dispatch(8, 90, 1, "")
 	allocated := dispatch(10, 90, 1, "task")
@@ -168,6 +171,55 @@ func TestPortfolioDecisionSuppression(t *testing.T) {
 	}
 	dispatch(25, 50, 1, "") // Same empty ranking; ownership was released.
 	dispatch(15, 25, 0, "")
+}
+
+func TestPortfolioMultiSlotDecisions(t *testing.T) {
+	root, base, b := setupProfileEnv(t, false)
+	e := makeProfileEngine(root, base, b, &profileHarness{}, false)
+	p := Portfolio{B: b, Members: []Member{{Engine: &e}}, Limits: e.Limits}
+	p.Limits.Slots = 3 // The ready project may use only two of these.
+	if err := b.Change(0, "seed", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "peer", Slots: 1})
+		x.Put(book.Task{ID: "peer", Project: "peer", Branch: "peer", Role: "teamlead", Status: "queued", Priority: 1})
+		for _, id := range []string{"a", "b", "c"} {
+			x.Put(book.Task{ID: id, Project: e.Project, Branch: id, Role: "teamlead", Status: "queued", Priority: 2})
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := dispatchState(t, b)
+	var grants []string
+	var snapshots []int64
+	if err := p.dispatch(10, func(_ *Engine, l book.Lease) {
+		grants = append(grants, l.ID)
+		snapshots = append(snapshots, dispatchState(t, b).Last)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := dispatchState(t, b)
+	if !slices.Equal(grants, []string{"a", "b"}) || s.Seq != before.Seq+3 {
+		t.Fatalf("want two grants and one blocked decision, got %v in %d writes", grants, s.Seq-before.Seq)
+	}
+	// Each grant must replay against its own committed leases, not the final set.
+	want := []string{"a", "b", ""}
+	for i, at := range append(snapshots, s.Last) {
+		state, err := b.View(at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := dispatchDecision(t, state)
+		if state.Seq != before.Seq+i+1 || q.Chosen != want[i] || q.Expected != q.Chosen ||
+			len(q.Rows) == 0 || q.Rows[0].ID != "peer" || q.Rows[0].Blocked != "stopped" {
+			t.Fatalf("unexpected decision at %d: %+v", at, q)
+		}
+	}
+	if row, ok := latestQueueRow(s, "c"); !ok || row.Blocked != "slots" {
+		t.Fatal("expected project slot limit", row)
+	}
+	if err := p.dispatch(20, func(*Engine, book.Lease) { t.Error("overcommit") }); err != nil || dispatchState(t, b).Seq != s.Seq {
+		t.Fatal("repeated blocked decision was not suppressed", err)
+	}
 }
 
 func TestProviderRefresh(t *testing.T) {

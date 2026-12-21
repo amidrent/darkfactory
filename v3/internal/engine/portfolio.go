@@ -86,6 +86,9 @@ func (p *Portfolio) dispatch(free int, launch func(*Engine, book.Lease)) error {
 		maps.Copy(l.Quota, q)
 		ready[e.Project], quotas[e.Project] = e, q
 	}
+	// Pass-local availability belongs in the ranked rows, not in the
+	// registered slot limits used to reconstruct the decision on replay.
+	l.ProjectReady = func(project string) bool { return ready[project] != nil }
 	l.Stage3Ready = func(s book.State, t book.Task) bool {
 		e := ready[t.Project]
 		if e == nil {
@@ -120,15 +123,6 @@ func (p *Portfolio) dispatch(free int, launch func(*Engine, book.Lease)) error {
 	for range l.Slots {
 		var lease book.Lease
 		err := p.B.Change(0, "dispatch", func(x *book.Tx) error {
-			original := x.Projects
-			x.Projects = maps.Clone(original)
-			defer func() { x.Projects = original }()
-			for id, project := range x.Projects {
-				if ready[id] == nil {
-					project.Slots = 0
-					x.Projects[id] = project
-				}
-			}
 			var err error
 			lease, err = scheduler.Tick(x, l, "")
 			return err

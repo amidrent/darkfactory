@@ -141,6 +141,7 @@ func TestTickDecisionTransitions(t *testing.T) {
 	check("last release", true)
 	check("continued idle", false)
 	// A matching older snapshot must not mask a more recent legacy one.
+	x.At++
 	x.Put(book.Queue{ID: "legacy", At: x.At, Slots: l.Slots, SlotMiB: l.SlotMiB})
 	check("missing legacy key", true)
 	check("key established", false)
@@ -208,13 +209,23 @@ func TestTickTenThousandNoOps(t *testing.T) {
 	for i := range 100 {
 		run(2+int64(i+1)*15_001, 100)
 	}
+	b.Close()
+	b, err = book.OpenExisting(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	run(0, 1) // The first tick after restart must also be a no-op.
 	if n, err := b.Count(); err != nil || n != 2 {
 		t.Fatalf("seed + baseline: got %d events: %v", n, err)
 	}
 	s, err := b.View(0)
 	q := s.Queues["2"]
-	if err != nil || s.Seq != 2 || s.Last != 2 || len(q.Rows) != 1 || q.Rows[0].Blocked != "quota" || q.DecisionSHA256 == "" {
+	if err != nil || s.Seq != 2 || s.Last != 2 || len(q.Rows) != 1 || q.Rows[0].Blocked != "quota" {
 		t.Fatalf("unstable baseline: seq=%d last=%d queue=%+v err=%v", s.Seq, s.Last, q, err)
+	}
+	if got, err := DecisionSHA256(s, q); err != nil || got != q.DecisionSHA256 {
+		t.Fatalf("reopened digest %q, stored %q: %v", got, q.DecisionSHA256, err)
 	}
 }
 

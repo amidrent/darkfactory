@@ -61,6 +61,8 @@ type Engine struct {
 	integration sync.Mutex
 	register    sync.Mutex
 	active      sync.Map
+
+	onAcceptWrite func() error // fault injection after staging acceptance, before commit
 }
 
 func (e *Engine) baseBranch() string {
@@ -360,7 +362,13 @@ func (a *attempt) change(kind string, finish bool, fn func(*book.Tx) error) erro
 		if err := scheduler.Renew(x, a.l, finish); err != nil {
 			return err
 		}
-		return fn(x)
+		if err := fn(x); err != nil {
+			return err
+		}
+		if kind == "accepted" && a.onAcceptWrite != nil {
+			return a.onAcceptWrite()
+		}
+		return nil
 	})
 }
 func (a *attempt) fence() error {
