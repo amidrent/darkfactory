@@ -537,6 +537,25 @@ func TestUsageFreshClaimInvalidAfterLockIsRemoved(t *testing.T) {
 	}
 }
 
+func TestUsageDiscardFreshKeepsReplacementClaim(t *testing.T) {
+	c := usageCapture{usageHost: usageHost{dir: t.TempDir()}}
+	c.open.Scope.Backend = "pi"
+	c.open.Scope.Session = "replaced-session"
+	claims, err := c.lockClaims(true)
+	usageMust(t, err)
+	defer claims.Close()
+	path := c.claimPath()
+	replacement := []byte("{\"id\":\"replacement\"}\n")
+	usageMust(t, os.Remove(path))
+	usageMust(t, os.WriteFile(path, replacement, 0600))
+	claims.discardFresh()
+	after, err := os.ReadFile(path)
+	usageMust(t, err)
+	if !bytes.Equal(after, replacement) {
+		t.Fatalf("replacement claim deleted or modified: %q", after)
+	}
+}
+
 func TestUsageUnsupportedRouteRecovery(t *testing.T) {
 	e := usageTestHost(t, usageJSONL)
 	g, j := cliJob(t, Seat{"devin", "devin", "swe-2.1"}, "worker")

@@ -593,9 +593,7 @@ func (c usageCapture) lockClaims(create bool) (*sessionClaims, error) {
 	}
 	if claims.read(c, fresh) != nil {
 		if fresh {
-			if info, statErr := claims.Stat(); statErr == nil && info.Mode().IsRegular() && info.Size() == 0 {
-				claims.discardFresh()
-			}
+			claims.discardFresh()
 		}
 		claims.Close()
 		return nil, usage.ErrUntrusted
@@ -632,6 +630,14 @@ func (s *sessionClaims) read(c usageCapture, fresh bool) error {
 // its exclusive lock is still held. Never remove an existing claim file.
 func (s *sessionClaims) discardFresh() {
 	if !s.fresh {
+		return
+	}
+	fdInfo, err := s.Stat()
+	if err != nil || !fdInfo.Mode().IsRegular() || fdInfo.Size() != 0 {
+		return
+	}
+	pathInfo, err := os.Lstat(s.Name())
+	if err != nil || !os.SameFile(fdInfo, pathInfo) {
 		return
 	}
 	if err := os.Remove(s.Name()); err != nil {
