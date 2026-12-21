@@ -8,11 +8,13 @@
 - `deps` are portfolio gates. Use **one strict single-ticket plan per card**, `plan_id` = lower-case ID prefixed `df035-`, `id_ref` = card ID, `review_mode:dual`, `priority:2`, `field:brownfield` for existing systems, actual stack, title and DoD below. Use `new_service:true` for a new service. Include dossier hashes of satisfied external dependencies in the reviewed intake; within each such plan use `deps:[]`. Never pass cross-request IDs to `engine.Enqueue`, concatenate the whole graph into a plan (limit 25), or rely on a multi-ticket plan creating a publishing role. Run §3.3.1 with project-local spec/plan/tickets and full session, distinct review families and current enrolled model restrictions. New helper flags are usable only after their own activation. Do not invoke code through `track`.
 - A dependency means accepted, integrated, clean prerequisite SHA with proof and any named **live gate** met. For the two locked local-only projects, require pinned local acceptance instead, never an automatic merge or push. IDs are stable labels; dispatch by the graph, not numeric order. Independent branches may run in parallel; integrate under the project lock, reverify actual disjoint diffs, tests and lineage after base movement. Shared files always have ordered writers. Deploy cohesive sets only at the indicated gates; earlier component D-118 criteria are collected there, **not** blockers requiring deployment of an incomplete set. Keep the previously verified controller installed until the replacement can pass its cohort gate. Never install from L1. Unverified code remains `[CODE ONLY — NOT ENABLED LIVE]`.
 - L1 lines are executable from the named repository root on the worker, **in addition** to its enrolled trusted checks, scoped diff, clean SHA and `dfc hygiene-check` (0 hits). Prepare locked dependencies first (`cd v3 && make deps` for Darkfactory), compatible Node with SQLite, Go, browser, and for relevant cards provision private SDK, Java, local jar and Linux namespaces. New scripts/tests and their exact `--self-test` contracts are deliverables, not commands claimed present today. Pin required additional checks to the trusted verifier before dispatch; deny missing tools, empty or skipped mandatory suites and unexpected exits. Run `cd v3 && go vet ./... && go test -race -count=1 ./...` for Darkfactory code, plus `cd v3 && make check` at phase gates. Heavy checks never on hub.
+- Android (M1-52/53): preflight `ANDROID_HOME` (SDK 36, pinned build tools), `JAVA_HOME` (manifest-pinned JDK 17), pinned Gradle on PATH and cached offline Gradle/Maven dependencies. Clean L1 uses only the synthetic unsigned properties below, **no** release config, passwords or keystore. Only an authorized private build may select the §3.5.3 `0600` properties file outside Git via `DF_TWA_BUILD_CONFIG` or `-PtwaConfig=/abs/path` (exactly one). `v3/web/package.json` stays unversioned.
+- Every durable map change extends M1-01's `reducer.go` for ordered validation, deep clone, replay and projection equality. For new internal maps the same ticket must strip them in `api.Project()` before embedding `Snapshot.State` and extend `redaction_test.go` (§5). Seed populated maps; require successful authenticated raw JSON from `/api/state?mode=live` and mini (`mode=mini` projection via `/miniapp/api/state?mode=live`), assert forbidden keys and sentinel values absent, not null, and source maps intact. A denied literal `?mode=mini` query does not count.
 - Rollback below always means isolate failing capability, preserve the Book/outboxes and evidence, return to last compatible signed manifest or use a separately reviewed revert. No force, destructive reset, arbitrary deployment, simultaneous writers or downgrade over new events. Operations cards deliver **tested executable gates/runbooks**; the operator performs the live part outside Git under existing authorization. Every D-118 line requires timestamp, installed SHA/digest, observed outcome and private evidence hash, not a fixture. Never self-approve.
 
 ## Dependency graph
 
-Arrows are all immediate prerequisites, left to right within each branch; forks with a common join are parallel diamonds. Orange nodes mark a longest prerequisite chain by ticket count, **not** a wall-clock estimate. The six project lanes can overlap after their respective gates. M2 has precisely one entrance, M1-67.
+Arrows are all immediate prerequisites, left to right within each branch; forks with a common join are parallel diamonds. Orange nodes mark a longest prerequisite chain by ticket count, **not** a wall-clock estimate. The six project lanes can overlap after their respective gates. `M1-19 → M1-18` and `M1-37 → M1-45` serialize `api/server.go` changes so maps are redacted at introduction, not at activation. M2 has precisely one entrance, M1-67.
 
 ```mermaid
 flowchart TD
@@ -24,8 +26,8 @@ flowchart TD
     M1-09 --> M1-12
     M1-09 & M1-13 --> M1-14
     M1-14 --> M1-15 --> M1-16 --> M1-17
-    M1-11 & M1-12 & M1-17 --> M1-18
     M1-12 & M1-17 & M1-26 --> M1-19
+    M1-11 & M1-12 & M1-17 & M1-19 --> M1-18
     M1-18 & M1-19 --> M1-20
     M1-18 & M1-20 --> M1-21
     M1-03 & M1-09 --> M1-22
@@ -48,7 +50,7 @@ flowchart TD
     M1-36 --> M1-42
     M1-34 & M1-41 & M1-42 --> M1-43
     M1-43 --> M1-44
-    M1-30 & M1-32 --> M1-45
+    M1-30 & M1-32 & M1-37 --> M1-45
     M1-28 & M1-36 & M1-45 --> M1-46
     M1-06 --> M1-47 & M1-50 & M1-52
     M1-06 & M1-32 --> M1-48 & M1-49
@@ -77,7 +79,7 @@ flowchart TD
     M2-13 --> M2-14
   end
   classDef critical stroke:#b45309,stroke-width:3px
-  class M1-01,M1-08,M1-09,M1-14,M1-15,M1-16,M1-17,M1-18,M1-20,M1-32,M1-35,M1-36,M1-38,M1-39,M1-40,M1-41,M1-43,M1-44,M1-61,M1-58,M1-59,M1-67,M2-05,M2-06,M2-08,M2-09,M2-13,M2-14 critical
+  class M1-01,M1-08,M1-09,M1-14,M1-15,M1-16,M1-17,M1-19,M1-18,M1-20,M1-32,M1-35,M1-36,M1-38,M1-39,M1-40,M1-41,M1-43,M1-44,M1-61,M1-58,M1-59,M1-67,M2-05,M2-06,M2-08,M2-09,M2-13,M2-14 critical
 ```
 
 ## M1 — live portfolio cutover
@@ -125,10 +127,10 @@ flowchart TD
 ### M1-06 — Production design tokens and DAG identity
 - Repo: `darkfactory` · Profile: `feature` · deps: []
 - AllowedPaths: `v3/web/DESIGN.md`, `v3/web/src/theme.ts`, `v3/web/src/styles.css`, `v3/web/public/icons/icon.svg`, `v3/web/scripts/gen-pwa-icons.mjs`, `v3/web/src/theme.test.ts` (new)
-- Scope & DoD (§3.5.2, §6): apply recorded presentation decision to four palettes × three modes, dynamic theme and accessible focus. Generate consistent geometric icons, never commit rasters. Default selection waits for the one UDN.
+- Scope & DoD (§3.5.2, §6): apply recorded presentation decision to four palettes × three modes, dynamic theme and accessible focus. Attach the recorded owner decision ID closing the §6 Web v2.1 UDN (logo, palette, inbox layout) before locking production icons or defaults. Generate consistent geometric icons, never commit rasters.
 - L1: `cd v3/web && npm run typecheck && npm test && npm run build`
 - Rollback: restore previous theme resolver and icon manifest together.
-- D-118: installed phone and desktop follow OS changes and match signed icon sources, all modes meet contrast bound.
+- D-118: link the §6 owner decision ID to installed phone and desktop evidence; both follow OS changes and match the approved icons/layout, all modes meet the contrast bound.
 
 ### M1-07 — Repair security-watch and ledger drill contract
 - Repo: `darkfactory` · Profile: `hardened` · deps: []
@@ -149,15 +151,15 @@ flowchart TD
 ### M1-09 — Verified hot reads and maintenance fence
 - Repo: `darkfactory` · Profile: `hardened` · deps: [M1-08]
 - AllowedPaths: `v3/internal/book/book.go`, `v3/internal/book/current.go` (new), `v3/internal/book/current_test.go` (new), `v3/internal/book/events.go`, `v3/internal/book/events_test.go`, `v3/internal/book/book_test.go`
-- Scope & DoD (§3.1.2, §3.1.4): validate schema, inode, head, tail and snapshot on open/write; implement shared read-only current loader and detached `View(0)` cache. Fence maintenance, preserve historical replay, event prefix verification and FD locking. Include `TestRejectProjectionHeadDrift`.
+- Scope & DoD (§3.1.2, §3.1.4): validate schema, inode, head, tail and snapshot on open/write; implement shared read-only current loader and detached `View(0)` cache. Provide a read-only accessor for the pinned Book directory so M1-16/17 can resolve the sibling store without exposing DB handles. Fence maintenance, preserve historical replay, event prefix verification and FD locking. Include `TestRejectProjectionHeadDrift`.
 - L1: `cd v3 && go test -race -count=1 ./internal/book && MODERNC_SQLITE_OFD_LOCK=0 go test -count=1 ./internal/book`
 - Rollback: isolate suspect generation and return to compatible fully verified reader.
 - D-118: 200-read latency/plan report on worker, corrupt copy denied and live history still exact.
 
 ### M1-10 — Make policy-sensitive fixtures explicit
 - Repo: `darkfactory` · Profile: `quick` · deps: []
-- AllowedPaths: `v3/internal/engine/engine_test.go`, `v3/internal/engine/full_lifecycle_test.go`, `v3/internal/engine/merge_queue_test.go`, `v3/internal/engine/simplify_test.go`, `v3/internal/api/server_test.go`, `v3/internal/release/release_test.go`
-- Scope & DoD (§3.4.1): stage positive publication/local-merge fixtures using enrolled IDs on isolated temp remotes; retain negative and historical cases. No production allowlist exceptions, no network writes or weakened assertions.
+- AllowedPaths: `v3/internal/engine/engine_test.go`, `v3/internal/engine/full_lifecycle_test.go`, `v3/internal/engine/merge_queue_test.go`, `v3/internal/engine/simplify_test.go`, `v3/internal/engine/profile_test.go`, `v3/internal/api/server_test.go`, `v3/internal/release/release_test.go`
+- Scope & DoD (§3.4.1): stage positive publication/local-merge fixtures using enrolled IDs on isolated temp remotes. In `profile_test.go` align the publishing helper, intake and bound task IDs when `Push`/`Publish` are true; retain nonpublishing, negative and historical cases. No production allowlist exceptions, no network writes or weakened assertions.
 - L1: `cd v3 && go test -race -count=1 ./internal/engine ./internal/api ./internal/release`
 - Rollback: revert test-only patch as a unit before allowlist change.
 - D-118: acceptance pack links these same scenarios to real allow/deny outcomes at M1-58; tests alone are not live proof.
@@ -202,42 +204,42 @@ flowchart TD
 - Rollback: freeze scheduling, reconcile live owners before restoring prior compatible lease logic.
 - D-118: run beyond several 30 s intervals and restart controller under supervision; no duplicate writer or pure renewal event.
 
-### M1-16 — Move pulses and authenticated meter ingestion
+### M1-16 — Daemon pulses and independent sample acceptor
 - Repo: `darkfactory` · Profile: `hardened` · deps: [M1-15]
 - AllowedPaths: `v3/internal/engine/daemon.go`, `v3/internal/engine/portfolio.go`, `v3/internal/engine/daemon_test.go`, `v3/internal/telemetry/agent.go`, `v3/internal/telemetry/agent_test.go`, `v3/internal/engine/pulse.go` (new)
-- Scope & DoD (§3.1.1, §3.1.3): preserve spool pulse, move operational ticks and samples to independent writer, emit real `miss` facts only. Retain `Accept` compatibility via a store resolver, HMAC, replay and per-run checks; distinguish unavailable from invalid.
-- L1: `cd v3 && go test -race -count=1 ./internal/telemetry/... ./internal/engine ./internal/api`
-- Rollback: stop meter ingress, preserve private spool and recover via fresh signed sample.
-- D-118: real meter advances telemetry revision, not Book seq, and stale/invalid samples do not revive a host.
+- Scope & DoD (§3.1.1, §3.1.3): move `Engine.Run` and `Portfolio.pulse` heartbeats/ticks to `telemetry.db`, preserve atomic spool and real `miss` facts. Implement `telemetry.AcceptToStore` with pinned Book **read** for run checks, HMAC, strict bounds and transactional per-machine replay rejection. Race-test concurrent submissions, invalid vs unavailable, revision vs Book seq and `TestDaemonAdmission` without `pulse:` signals. Keep the old `Accept` caller buildable until M1-18; no HTTP/CLI switch or standalone activation here.
+- L1: `cd v3 && go test -race -count=1 ./internal/telemetry/... ./internal/engine`
+- Rollback: suspend pulse writer, preserve private spool and durable miss evidence.
+- D-118: at M1-21 verify live daemon/spool cadence and telemetry heartbeats without recurring Book pulses. M1-18 owns real meter ingress evidence.
 
 ### M1-17 — Quota capture, attestation and routing parity
 - Repo: `darkfactory` · Profile: `hardened` · deps: [M1-16]
-- AllowedPaths: `v3/internal/engine/collector.go`, `v3/internal/engine/collector_test.go`, `v3/internal/engine/quota.go`, `v3/internal/specreview/controller.go`, `v3/internal/specreview/specreview_test.go`, `v3/internal/telemetry/quota.go` (new)
-- Scope & DoD (§3.1.1–3): persist authenticated latest subscriptions and bucketed quota, retain changed probe signals only. Join private fresh observations for both routing paths; absent seats, stale or forged data never grant a seat. Preserve direct-zero priority.
-- L1: `cd v3 && go test -race -count=1 ./internal/engine ./internal/telemetry/... ./internal/specreview`
+- AllowedPaths: `v3/internal/engine/collector.go`, `v3/internal/engine/collector_test.go`, `v3/internal/engine/portfolio.go`, `v3/internal/engine/portfolio_test.go`, `v3/internal/engine/quota.go`, `v3/internal/engine/quota_test.go`, `v3/internal/specreview/controller.go`, `v3/internal/specreview/specreview_test.go`, `v3/internal/telemetry/quota.go` (new), `v3/cmd/df3/spec_review.go`, `v3/cmd/df3/portfolio_test.go`
+- Scope & DoD (§3.1.1–3): inject the telemetry store into `Portfolio.Run`'s `Collector`, persist latest subscriptions with a host-only MAC and bucketed quota, retain only first/changed probe signals. Wire `spec_review.go`'s `QuotaFile` → `specreview.Config.Quota`/`QuotaAt` and both routing readers to fresh verified observations on detached copies; no unsigned override may grant capacity. Preserve distinct 15 min/1 h windows and direct-zero priority; reject omitted seats, stale, future or forged data. Replace recurring `subscription:` Book expectations in collector, both portfolio, quota and panel tests with store assertions and negative Book checks; retain legacy replay tests.
+- L1: `cd v3 && go test -race -count=1 ./internal/engine ./internal/telemetry/... ./internal/specreview ./cmd/df3`
 - Rollback: pause affected seats and require a fresh trusted probe.
 - D-118: current quotas and cooldowns agree for a real spec panel and worker; no recurring subscription rows in Book.
 
-### M1-18 — Join live and historical Observatory snapshots
-- Repo: `darkfactory` · Profile: `feature` · deps: [M1-11, M1-12, M1-17]
-- AllowedPaths: `v3/internal/api/server.go`, `v3/internal/api/clock_test.go`, `v3/internal/api/telemetry_test.go` (new), `v3/internal/telemetry/read.go` (new), `v3/cmd/df3/status.go`, `v3/cmd/df3/main.go`
-- Scope & DoD (§3.1.3): wire operational store into runtime readers and meter status codes, expose generation/freshness, bounded series, guards and stale state on telemetry loss. Keep `at` isolated and Book-only SSE distinct.
+### M1-18 — Wire signed meter ingress and join Observatory snapshots
+- Repo: `darkfactory` · Profile: `feature` · deps: [M1-11, M1-12, M1-17, M1-19]
+- AllowedPaths: `v3/internal/api/server.go`, `v3/internal/api/clock_test.go`, `v3/internal/api/telemetry_test.go` (new), `v3/internal/telemetry/read.go` (new), `v3/internal/telemetry/agent.go`, `v3/internal/telemetry/agent_test.go`, `v3/cmd/df3/status.go`, `v3/cmd/df3/main.go`, `v3/cmd/df3/meter_test.go`
+- Scope & DoD (§3.1.3): in `dfc serve` open/close the matching store and inject `Server.Telemetry`. Switch loopback `POST /api/sample` to M1-16's `AcceptToStore`, retire the Book-writing `Accept` and test 204 only on commit, 403 invalid and 503 unavailable with no fallback. Test signed meter → live Hosts, revision and unchanged Book seq. Join bounded series, generation/freshness and guards; mark stale on loss. Keep `at` isolated and Book-only SSE distinct.
 - L1: `cd v3 && go test -race -count=1 ./internal/api ./internal/telemetry/... ./cmd/df3`
 - Rollback: present explicit unavailable telemetry, keep trusted current reader.
-- D-118: real live state, historical state and scorecard align without future points or raw operational data.
+- D-118: at M1-21 a real `df-meter` sample advances telemetry revision, not Book seq; stale/invalid samples cannot revive a host. Live state, historical state and scorecard align without future points or raw operational data.
 
 ### M1-19 — One-time compactor and equality gate
 - Repo: `darkfactory` · Profile: `hardened` · deps: [M1-12, M1-17, M1-26]
-- AllowedPaths: `v3/internal/book/migrate.go` (new), `v3/internal/book/migrate_test.go` (new), `v3/internal/book/book.go`, `v3/cmd/df3/book.go` (new), `v3/cmd/df3/migrate.go` (new), `v3/cmd/df3/migrate_test.go` (new)
-- Scope & DoD (§3.1.4): implement offline modes, private verified backup, mixed-patch classifier, deterministic re-chain and telemetry seed, immutable receipt, protected map and proof equality and journaled generation swaps. Reuse queue key; no destructive source edits.
-- L1: `cd v3 && go test -race -count=1 ./internal/book ./cmd/df3`
+- AllowedPaths: `v3/internal/book/migrate.go` (new), `v3/internal/book/migrate_test.go` (new), `v3/internal/book/book.go`, `v3/internal/book/reducer.go` (new), `v3/internal/api/server.go`, `v3/internal/api/redaction_test.go` (new), `v3/cmd/df3/book.go` (new), `v3/cmd/df3/migrate.go` (new), `v3/cmd/df3/migrate_test.go` (new)
+- Scope & DoD (§3.1.4): implement offline modes, private verified backup, mixed-patch classifier, deterministic re-chain and telemetry seed, immutable receipt, protected map and proof equality and journaled generation swaps. Reuse queue key; no destructive source edits. Reduce `MigrationReceipts` and set `s.MigrationReceipts = nil` in `api.Project()` with live/mini JSON-absence tests before M1-18 → M1-20 → M1-21.
+- L1: `cd v3 && go test -race -count=1 ./internal/book ./internal/api ./cmd/df3`
 - Rollback: abort before admission and execute §3.1.4 swap-back; retain both generations.
 - D-118: operator dry-run and rehearsal against real source explain every row and preserve all proof verdicts.
 
 ### M1-20 — Cursor generation handover
 - Repo: `darkfactory` · Profile: `hardened` · deps: [M1-18, M1-19]
-- AllowedPaths: `v3/internal/book/events.go`, `v3/internal/book/events_test.go`, `v3/internal/bridge/bridge.go`, `v3/internal/bridge/bridge_test.go`, `v3/internal/notify/notify.go`, `v3/internal/api/server.go`
-- Scope & DoD (§3.1.4): freeze/drain consumers, map confirmed positions to new generation, require explicit bootstrap after migration even for numerically valid old cursors. Verify retry/ack and no duplicate webhook delivery.
+- AllowedPaths: `v3/internal/book/events.go`, `v3/internal/book/events_test.go`, `v3/internal/bridge/bridge.go`, `v3/internal/bridge/bridge_test.go`, `v3/internal/notify/notify.go`, `v3/internal/api/server.go`, `v3/internal/api/server_test.go`
+- Scope & DoD (§3.1.4 step 5): freeze/drain, map confirmed positions and require rebootstrap even for in-range old cursors. Test loopback API and bridge `GET /api/factory-events` plus every bridge `POST /api/factory-events/ack`. Without `MigrationReceipt`, omit `X-Book-Generation`, accept absent/empty and reject nonempty. After migration bootstrap `0:0` returns `source_head_sha256`; every non-bootstrap GET and every ack requires that single exact header. Missing required, wrong or duplicate → `409 CURSOR_GENERATION`, neither served nor acked cursor advances. Test correct retries, unchanged ack body and no duplicate webhook delivery.
 - L1: `cd v3 && go test -race -count=1 ./internal/book ./internal/bridge ./internal/notify ./internal/api`
 - Rollback: keep pumps paused and restore matching old cursors with previous unopened generation.
 - D-118: actual consumer acknowledges first new event exactly once without replaying prior deliveries.
@@ -248,11 +250,11 @@ flowchart TD
 - Scope & DoD (§3.1, §5): enforce quiescence, free-space, generation, backup, equality, timing, nightly full verification and admission checklist. Rehearse interruption at every phase and report actual p50/p95, event counts and disk bytes. No unit replacement during L1.
 - L1: `bash -n v3/ops/cutover/book-cutover.sh && cd v3 && go test -race -count=1 ./ops/cutover ./internal/book && make check`
 - Rollback: timed <60 s pre-write restoration; after admission preserve tail and repair forward.
-- D-118: actual source → ~5 MiB main, 64/64 original plus all intervening green proofs, full verify, measured ~5 ms hot reads, bounded telemetry, idle and first-task checks. **Live gate.**
+- D-118: actual source → ~5 MiB main, 64/64 original plus all intervening green proofs, full verify, measured ~5 ms hot reads, bounded telemetry, M1-16 daemon pulse and M1-18 signed meter revision/Book-seq evidence, idle and first-task checks. **Live gate.**
 
 ### M1-22 — Backward-compatible measurement fields
 - Repo: `darkfactory` · Profile: `feature` · deps: [M1-03, M1-09]
-- AllowedPaths: `v3/internal/book/book.go`, `v3/internal/book/usage_test.go` (new), `v3/internal/runtime/run.go`, `v3/internal/runtime/provider.go`, `v3/internal/runtime/provider_test.go`
+- AllowedPaths: `v3/internal/book/book.go`, `v3/internal/book/reducer.go` (new), `v3/internal/book/usage_test.go` (new), `v3/internal/runtime/run.go`, `v3/internal/runtime/provider.go`, `v3/internal/runtime/provider_test.go`
 - Scope & DoD (§3.2): add optional cached tokens, presence, charge, provenance and rate fields; strip untrusted gateway content. Legacy serialized events and signed result replay unchanged; known zero remains distinguishable.
 - L1: `cd v3 && go test -race -count=1 ./internal/book ./internal/runtime ./internal/usage`
 - Rollback: leave readers compatible, disable new field emission only.
@@ -260,8 +262,8 @@ flowchart TD
 
 ### M1-23 — Trusted capture across Herdr interactive lifecycle
 - Repo: `darkfactory` · Profile: `hardened` · deps: [M1-04, M1-05, M1-22]
-- AllowedPaths: `v3/internal/runtime/core.go`, `v3/internal/runtime/cli.go`, `v3/internal/runtime/herdr.go`, `v3/internal/runtime/usage.go` (new), `v3/internal/runtime/usage_test.go` (new), `v3/internal/runtime/submit.go`
-- Scope & DoD (§3.2.1): pin actual backend and protected producer, seal usage before final result, bind nonce/session/attempt and verify signed receipt on restart. Reject agent-writable lookalikes, replay, malicious submission counters and final-line truncation.
+- AllowedPaths: `v3/internal/runtime/core.go`, `v3/internal/runtime/cli.go`, `v3/internal/runtime/cli_test.go`, `v3/internal/runtime/persist.go`, `v3/internal/runtime/persist_test.go`, `v3/internal/runtime/runtime_test.go`, `v3/internal/runtime/herdr.go`, `v3/internal/runtime/usage.go` (new), `v3/internal/runtime/usage_test.go` (new), `v3/internal/runtime/submit.go`
+- Scope & DoD (§3.2.1): resolve actual backend including persistent routes; discover the protected host session/artifact stream before `t.start` via host environment and metadata sidecar. Preserve and test exact CLI `Argv` prefixes and prompt placement. Seal usage before final result, bind nonce/session/attempt and verify signed receipt on restart. Reject agent-writable lookalikes, replay, malicious submission counters and final-line truncation.
 - L1: `cd v3 && go test -race -count=1 ./internal/runtime ./internal/usage`
 - Rollback: turn off collector, record unknown rather than inferred usage; preserve submission checks.
 - D-118: live interactive wrapper and native runs reconcile after graceful finish and timeout; no prompt or host identity in results.
@@ -276,17 +278,17 @@ flowchart TD
 
 ### M1-25 — Measure independent Stage 3 panel runs
 - Repo: `darkfactory` · Profile: `hardened` · deps: [M1-17, M1-23]
-- AllowedPaths: `v3/internal/specreview/sandbox.go`, `v3/internal/specreview/controller.go`, `v3/internal/specreview/usage_test.go` (new)
-- Scope & DoD (§3.2.1): apply protected capture to each panel execution, retain per-seat failure accounting and blindness. Distinct panel members cannot share usage or verdict channels.
+- AllowedPaths: `v3/internal/specreview/sandbox.go`, `v3/internal/specreview/controller.go`, `v3/internal/specreview/specreview_test.go`, `v3/internal/specreview/usage_test.go` (new)
+- Scope & DoD (§3.2.1): discover each panel member's protected session/artifact stream on the host before launch using environment and metadata sidecar, not CLI flags. Preserve and test exact `BuildSandboxArgv`/CLI `Argv` prefixes, per-seat failure accounting and blindness. Distinct panel members cannot share usage or verdict channels.
 - L1: `cd v3 && go test -race -count=1 ./internal/specreview ./internal/usage`
 - Rollback: leave panel isolated, suppress unavailable usage only.
 - D-118: real review run IDs in the Book match independently measured member receipts.
 
 ### M1-26 — Validated `TrackRun` transitions
 - Repo: `darkfactory` · Profile: `hardened` · deps: [M1-22]
-- AllowedPaths: `v3/internal/book/book.go`, `v3/internal/book/track.go` (new), `v3/internal/book/track_test.go` (new)
-- Scope & DoD (§3.3.2): durable phase digests, start/terminal validation, ordering, linked continuation, immutable finish, nullable exit, clone and replay. No proof, task, owner or quota authority.
-- L1: `cd v3 && go test -race -count=1 ./internal/book`
+- AllowedPaths: `v3/internal/book/book.go`, `v3/internal/book/reducer.go` (new), `v3/internal/book/track.go` (new), `v3/internal/book/track_test.go` (new), `v3/internal/api/server.go`, `v3/internal/api/redaction_test.go` (new)
+- Scope & DoD (§3.3.2, §5): durable phase digests, start/terminal validation, ordering, linked continuation, immutable finish, nullable exit, clone and replay. No proof, task, owner or quota authority. Set `s.TrackRuns = nil` in `api.Project()` and test raw JSON absence in live and mini from introduction; M1-32 alone adds sanitized owner output.
+- L1: `cd v3 && go test -race -count=1 ./internal/book ./internal/api`
 - Rollback: stop new track writes, retain schema-aware reads.
 - D-118: actual research start/finish survives restart and duplicate resubmission creates no extra event.
 
@@ -332,8 +334,8 @@ flowchart TD
 
 ### M1-32 — Unified scorecard and owner projections
 - Repo: `darkfactory` · Profile: `feature` · deps: [M1-20, M1-24, M1-25]
-- AllowedPaths: `v3/internal/scorecard/scorecard.go`, `v3/internal/scorecard/scorecard_test.go`, `v3/internal/api/server.go`, `v3/internal/api/server_test.go`, `v3/cmd/df3/status.go`, `v3/cmd/df3/status_test.go`
-- Scope & DoD (§3.2.2, §3.3.2): independent known counters, combined time series and scoped project filter, preserve code-only quality, nullable legacy values, sanitized owner tracks and separate status counts. Update exact schema tests.
+- AllowedPaths: `v3/internal/scorecard/scorecard.go`, `v3/internal/scorecard/scorecard_test.go`, `v3/internal/api/server.go`, `v3/internal/api/server_test.go`, `v3/internal/api/redaction_test.go` (new), `v3/cmd/df3/status.go`, `v3/cmd/df3/status_test.go`
+- Scope & DoD (§3.2.2, §3.3.2, §5): independent known counters, combined time series and scoped project filter, preserve code-only quality, nullable legacy values and separate status counts. Keep `s.TrackRuns = nil` in `api.Project()`; add only a separate sanitized live-owner `TrackRuns` projection. Update exact schema and raw JSON tests: owner sees approved fields without receipt digests or host metadata, mini omits `TrackRuns` entirely.
 - L1: `cd v3 && go test -race -count=1 ./internal/scorecard ./internal/api ./cmd/df3`
 - Rollback: hide additive series while preserving stored data and older readers.
 - D-118: CLI, JSON API and Book agree on real partial, unknown and measured runs across windows and projects.
@@ -356,8 +358,8 @@ flowchart TD
 
 ### M1-35 — Deny-by-default publication and remote binding
 - Repo: `darkfactory` · Profile: `hardened` · deps: [M1-32, M1-33]
-- AllowedPaths: `v3/internal/release/release.go`, `v3/internal/release/native.go`, `v3/internal/release/native_test.go`, `v3/internal/release/health_test.go`, `v3/internal/telegram/delivery_test.go`, `v3/internal/demo/story.go`
-- Scope & DoD (§3.4.1): allow exactly eight IDs; bind normalized remote to pinned destination and visibility. Reject private, unknown, redirected, coerced and tag/force targets before I/O. Separate cloud identifiers and update the demo's shipping project plus positive fixtures together (three primary files, three test files); never whitelist demo IDs.
+- AllowedPaths: `v3/internal/release/release.go`, `v3/internal/release/native.go`, `v3/internal/release/native_test.go`, `v3/internal/release/health_test.go`, `v3/internal/release/publication_test.go`, `v3/internal/engine/profile_test.go`, `v3/internal/telegram/delivery_test.go`, `v3/internal/telegram/telegram_test.go`, `v3/internal/demo/story.go`
+- Scope & DoD (§3.4.1): allow exactly eight IDs; bind normalized remote to pinned destination and visibility. Reject `personal-intel`, `optimization`, `moml-course`, all unlisted, redirected, coerced and tag/force targets before I/O. Separate cloud identifiers. In `v3/internal/demo/story.go` change only `"index"` → `"agent-catalog"`; keep `"sound"` and `"atlas"` unchanged for `v3/web/e2e/visual.spec.tsx`, `v3/web/tests/smoke.mjs` and `v3/internal/api/server_test.go`. Match `TestForum`'s project and topic 6 shipment now; M1-55 changes topic policy later. Use enrolled positive publication/remote and delivery fixtures, verify M1-10 profile bindings and add denial coverage for `"demo"`/`"lab"`/`"index"`. No allowlist exceptions or real transport.
 - L1: `cd v3 && go test -race -count=1 ./internal/release ./internal/telegram ./internal/engine ./internal/api ./internal/scorecard`
 - Rollback: switch off native publication fleet-wide, never return to permissive validation.
 - D-118: installed transport preflight allows only registered eight; two private and unlisted projects produce zero remote invocations.
@@ -372,9 +374,9 @@ flowchart TD
 
 ### M1-37 — Durable release intent journal
 - Repo: `darkfactory` · Profile: `hardened` · deps: [M1-35]
-- AllowedPaths: `v3/internal/book/book.go`, `v3/internal/book/release_steps.go` (new), `v3/internal/book/release_steps_test.go` (new), `v3/internal/release/intent.go` (new), `v3/internal/release/intent_test.go` (new)
-- Scope & DoD (§3.4.2): immutable `ReleaseStep`, target manifest, stage keys, candidate binding, pre-effect intent and post-effect evidence. Persist rollback-commit and failure-digest fields with backward reads. Reject out-of-order completion, different digest and duplicate compensation.
-- L1: `cd v3 && go test -race -count=1 ./internal/book ./internal/release`
+- AllowedPaths: `v3/internal/book/book.go`, `v3/internal/book/reducer.go` (new), `v3/internal/api/server.go`, `v3/internal/api/redaction_test.go` (new), `v3/internal/book/release_steps.go` (new), `v3/internal/book/release_steps_test.go` (new), `v3/internal/release/intent.go` (new), `v3/internal/release/intent_test.go` (new)
+- Scope & DoD (§3.4.2): immutable `ReleaseStep`, target manifest, stage keys, candidate binding, pre-effect intent and post-effect evidence. Persist rollback-commit and failure-digest fields with backward reads. Reject out-of-order completion, different digest and duplicate compensation. In `api.Project()` set `s.ReleaseSteps = nil` and test live/mini raw JSON absence before M1-38 effects and M1-43 activation.
+- L1: `cd v3 && go test -race -count=1 ./internal/book ./internal/release ./internal/api`
 - Rollback: freeze incomplete roots, keep schema-aware reader and exact stage evidence.
 - D-118: real rollout stage records replay identically and each external action has one matching prior intent.
 
@@ -435,17 +437,17 @@ flowchart TD
 - D-118: installed controller, separate private drill Book and real disposable transport produce B/S/R evidence, one child and repeat-failure escalation. **Live gate.**
 
 ### M1-45 — Split owner auth and exact DAL handler
-- Repo: `darkfactory` · Profile: `hardened` · deps: [M1-30, M1-32]
-- AllowedPaths: `v3/internal/api/server.go`, `v3/internal/api/server_test.go`, `v3/internal/api/tailnet.go` (new), `v3/internal/api/tailnet_test.go` (new), `v3/internal/api/assetlinks.go` (new), `v3/internal/api/assetlinks_test.go` (new)
-- Scope & DoD (§3.5.1): immutable loopback vs peer-verified tailnet profiles, exact owner match before shell/API, strict Origin/write contract, wire incident acknowledgement from M1-30. Exact GET/HEAD DAL only, no query or encoded aliases, peer/host enforcement, login-free association but no other exception.
-- L1: `cd v3 && go test -race -count=1 ./internal/api`
+- Repo: `darkfactory` · Profile: `hardened` · deps: [M1-30, M1-32, M1-37]
+- AllowedPaths: `v3/internal/api/server.go`, `v3/internal/api/server_test.go`, `v3/cmd/df3/serve_test.go`, `v3/internal/api/tailnet.go` (new), `v3/internal/api/tailnet_test.go` (new), `v3/internal/api/assetlinks.go` (new), `v3/internal/api/assetlinks_test.go` (new)
+- Scope & DoD (§3.5.1): immutable loopback vs peer-verified tailnet profiles, exact owner match before shell/API, strict Origin/write contract, wire incident acknowledgement from M1-30. Exact GET/HEAD DAL only, no query or encoded aliases, peer/host enforcement, login-free association but no other exception. Move existing public-host success tests to verified peer or owner-key loopback as applicable; preserve both machine-key assertions in `serve_test.go` and deny header-only loopback auth.
+- L1: `cd v3 && go test -race -count=1 ./internal/api ./cmd/df3`
 - Rollback: close tailnet routes, retain authenticated local API and signed meter.
 - D-118: authenticated owner succeeds; nonowner and direct-header calls denied, correct JSON/HEAD and no sibling access via real route.
 
 ### M1-46 — Hub relay and worker tailnet listener
 - Repo: `darkfactory` · Profile: `hardened` · deps: [M1-28, M1-36, M1-45]
-- AllowedPaths: `v3/cmd/df3/main.go`, `v3/cmd/df3/tailnet.go` (new), `v3/cmd/df3/tailnet_test.go` (new), `v3/internal/api/relay.go` (new), `v3/internal/api/relay_test.go` (new), `v3/ops/cutover/systemd/df-tailnet-relay.service` (new)
-- Scope & DoD (§3.5.1): pin exact addresses, mTLS peers, isolated Serve-to-relay connection, canonical headers and unbuffered SSE. Refuse collisions, broad binding and fallback; local keys and meter remain loopback only.
+- AllowedPaths: `v3/cmd/df3/main.go`, `v3/cmd/df3/serve_test.go`, `v3/cmd/df3/tailnet.go` (new), `v3/cmd/df3/tailnet_test.go` (new), `v3/internal/api/relay.go` (new), `v3/internal/api/relay_test.go` (new), `v3/ops/cutover/systemd/df-tailnet-relay.service` (new)
+- Scope & DoD (§3.5.1): pin exact addresses, mTLS peers, isolated Serve-to-relay connection, canonical headers and unbuffered SSE. Refuse collisions, broad binding and fallback; local keys and meter remain loopback only. Test `--public-origin` / `DF_PUBLIC_ORIGIN` and `--tailscale-owner` / `DF_TAILSCALE_OWNER` including legacy aliases as assertions only on the pinned `--tailnet-config` listener. Missing config, incompatible/public mode or mismatch → `SERVE_TAILNET_CONFIG` before binding; retain malformed-origin and alias-conflict faults. Loopback rejects unsigned public Host/Origin and never accepts Tailscale header auth.
 - L1: `cd v3 && go test -race -count=1 ./cmd/df3 ./internal/api`
 - Rollback: remove only new hub mapping and stop relay/listener; keep worker HTTPS service and loopback intact.
 - D-118: owner path through hub 443 reaches worker 7313, off-tailnet/direct callers fail, worker 443 unchanged.
@@ -453,7 +455,7 @@ flowchart TD
 ### M1-47 — Structured Inbox and request sheet
 - Repo: `darkfactory` · Profile: `feature` · deps: [M1-06]
 - AllowedPaths: `v3/web/src/components/ActionInbox.tsx`, `v3/web/src/components/SpecReviewActions.tsx`, `v3/web/src/components/RequestSheet.tsx` (new), `v3/web/src/components/ActionInbox.test.tsx`, `v3/web/src/specReviews.test.tsx`, `v3/web/src/inbox.css` (new)
-- Scope & DoD (§3.5.2): three clear consequence sections, accessible archive and revoke grouping, two-line request buttons and proof-linked slide-over. Keep original evidence, supersession, cap, confirmation and focus behavior. No age-based closure.
+- Scope & DoD (§3.5.2): three clear consequence sections, accessible archive and revoke grouping, two-line request buttons and proof-linked slide-over. Classify and group inside the fenced components using existing `model.ts` exports (`actionableSpecReviews`); M1-48 alone edits that file. Keep original evidence, supersession, cap, confirmation and focus behavior. No age-based closure.
 - L1: `cd v3/web && npm run typecheck && npm test`
 - Rollback: restore previous action renderer without changing facts.
 - D-118: owner finds a current decision, old finding and real long request on phone, understands effect before confirmation.
@@ -478,7 +480,7 @@ flowchart TD
 - Repo: `darkfactory` · Profile: `feature` · deps: [M1-06]
 - AllowedPaths: `v3/web/src/components/Shared.tsx`, `v3/web/src/components/NewTaskSheet.tsx`, `v3/web/src/components/DiagnosticsSheet.tsx`, `v3/web/src/components/AppShell.tsx`, `v3/web/src/widgets.css`, `v3/web/e2e/visual.spec.tsx`
 - Scope & DoD (§3.5.2): replace all three native selects; project search and reselection, supported profiles, accessible theme switch, validation, request-on-confirm scrubber and modal keyboard behavior. Keep touch targets and disabled explanations; replace native `selectOption` interactions in the existing browser test in the same change.
-- L1: `cd v3 && make build && cd web && npm run typecheck && npm test && npm run e2e && ! grep -RE '<select([[:space:]>]|$)' src/components --include='*.tsx'`
+- L1: `cd v3 && make build && cd web && npm run typecheck && npm test && npm run e2e && ! grep -RE '<select([[:space:]>]|$)' src --include='*.tsx'`
 - Rollback: restore prior control bundle without changing backend validation.
 - D-118: real project selection, date navigation and return-live work via keyboard and touch with no native select.
 
@@ -493,16 +495,16 @@ flowchart TD
 ### M1-52 — Android resource and Gradle foundation
 - Repo: `darkfactory` · Profile: `feature` · deps: [M1-06]
 - AllowedPaths: `v3/android-twa/settings.gradle` (new), `v3/android-twa/gradle.properties` (new), `v3/android-twa/.gitignore` (new), `v3/android-twa/app/build.gradle` (new), `v3/android-twa/app/icons.gradle` (new), `v3/android-twa/app/src/main/res/values/values.xml` (new)
-- Scope & DoD (§3.5.3): single-app toolchain, release optimization, private substitution inputs, monotone version, generated launcher and adaptive layers from Web artifacts. Exclude keys, SDK state, APK and generated files from Git.
-- L1: `cd v3/web && npm run build && cd ../android-twa && gradle :app:tasks --all`
+- Scope & DoD (§3.5.3): single-app toolchain, release optimization, generated launcher and adaptive layers from Web artifacts. Require exactly one private config selector (`DF_TWA_BUILD_CONFIG` or `-PtwaConfig=/abs/path`) for signed builds: external `0600` properties, exactly `appId`, `twaHost`, `versionName`, `versionCode`, `keystorePath`, `keystoreAlias`, `keystorePasswordFile`, `keyPasswordFile`. Validate against approved manifest (`0.3.5`, monotone `3005`), never `v3/web/package.json`. Reject missing/extra/duplicate keys, unsafe paths and mixed modes. Only the complete unsigned L1 tuple below bypasses private inputs, with signing disabled. No production identity, keys, SDK state, APK or generated files in Git.
+- L1: `cd v3/web && npm run build && cd ../android-twa && gradle --offline -PtwaAppId=io.darkfactory.l1test -PtwaHost=twa-l1.invalid -PtwaVersionName=0.3.5-l1 -PtwaVersionCode=1 -PtwaUnsignedL1=true :app:tasks --all`
 - Rollback: withdraw private build manifest; keep PWA functioning.
 - D-118: private build resolves pinned versions and icon source; owner handset icon and splash match approved design.
 
 ### M1-53 — Private TWA manifest, signing and DAL attestation
 - Repo: `darkfactory` · Profile: `hardened` · deps: [M1-51, M1-52]
 - AllowedPaths: `v3/android-twa/app/src/main/AndroidManifest.xml` (new), `v3/android-twa/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml` (new), `v3/android-twa/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml` (new), `v3/android-twa/app/src/main/res/xml/file_paths.xml` (new), `v3/android-twa/app/src/main/res/xml/data_extraction_rules.xml` (new), `v3/android-twa/verify-release.sh` (new)
-- Scope & DoD (§3.5.3): exact host relationship both ways, minimum exports and splash access, disabled extraction. Validate merged manifest, package, version, DAL template, certificate vs APK hashes and signing workflow. No public distribution.
-- L1: `cd v3/web && npm run build && cd ../android-twa && gradle :app:assembleRelease && bash verify-release.sh --self-test`
+- Scope & DoD (§3.5.3): exact host relationship both ways, minimum exports and splash access, disabled extraction. Validate merged manifest, actual APK package/host/version against M1-52's private config and release manifest, DAL template, certificate vs APK hashes and signing workflow. `verify-release.sh` must fail closed on unsigned mode, missing/invalid signature or any `l1test`/`.invalid`/`-l1` marker, even if signed. Self-test each rejection without production inputs; the L1 APK must never qualify. No public distribution.
+- L1: `cd v3/web && npm run build && cd ../android-twa && gradle --offline -PtwaAppId=io.darkfactory.l1test -PtwaHost=twa-l1.invalid -PtwaVersionName=0.3.5-l1 -PtwaVersionCode=1 -PtwaUnsignedL1=true :app:assembleRelease && bash verify-release.sh --self-test`
 - Rollback: withhold unsigned/unverified APK, preserve prior signing identity and private build.
 - D-118: independently verified privately signed release (~1 MB measured) installed via adb; certificate matches actual DAL response.
 
@@ -516,8 +518,8 @@ flowchart TD
 
 ### M1-55 — Quiet notification allowlist
 - Repo: `darkfactory` · Profile: `hardened` · deps: [M1-30, M1-41]
-- AllowedPaths: `v3/internal/telegram/telegram.go`, `v3/internal/telegram/cards.go`, `v3/internal/telegram/delivery.go`, `v3/internal/telegram/bot.go`, `v3/internal/telegram/delivery_test.go`, `v3/internal/telegram/portfolio_test.go`
-- Scope & DoD (§3.5.3): allow actionable questions/owner stops and verified shipments only. Recheck on retry, deduplicate, no cockpit/probe/task chatter or private links. Inventory downstream consumers and disable duplicate external delivery before enabling.
+- AllowedPaths: `v3/internal/telegram/telegram.go`, `v3/internal/telegram/cards.go`, `v3/internal/telegram/delivery.go`, `v3/internal/telegram/bot.go`, `v3/internal/telegram/delivery_test.go`, `v3/internal/telegram/portfolio_test.go`, `v3/internal/telegram/telegram_test.go`
+- Scope & DoD (§3.5.3): allow actionable questions/owner stops and verified shipments only. Update `TestForum` (after M1-35) and `portfolio_test.go` to assert the exact two-topic allowlist: `#Needs-You` (5) and `#Shipped` (6) only, no Cockpit/Alerts; retain callback, short proof and no-flood checks. Recheck on retry, deduplicate, no cockpit/probe/task chatter or private links. Inventory downstream consumers and disable duplicate external delivery before enabling.
 - L1: `cd v3 && go test -race -count=1 ./internal/telegram ./internal/notify`
 - Rollback: stop outbound pump, preserve delivery receipts; no replay flood.
 - D-118: approved actual question and shipment receipts once each; routine cycles, local proof and failed first smoke yield no noisy delivery.
@@ -541,10 +543,10 @@ flowchart TD
 ### M1-58 — Verify eight native publishers, retire promoters and previews
 - Repo: `darkfactory` · Profile: `hardened` · deps: [M1-54, M1-61, M1-62, M1-64, M1-65]
 - AllowedPaths: `v3/ops/cutover/retire-units.sh` (new), `v3/ops/cutover/retire_units_test.go` (new), `docs/native-release.md` (new)
-- Scope & DoD (§3.4, §3.7.3–4): collect all eight true installed `Verified` matrices including the four previously covered projects. No old promoter removal before native smoke, no preview removal before presentation decision and control-plane gate. Inventory aliases, timers, service-only units and audit listener.
+- Scope & DoD (§3.4, §3.7.3–4): collect all eight true installed `Verified` matrices including the four previously covered projects. No old promoter removal before native smoke. Require the same recorded §6 owner decision ID as M1-06 (Web v2.1 logo, palette, layout) and the M1-54 live receipt before retiring comparison previews. Inventory aliases, timers, service-only units and audit listener.
 - L1: `bash -n v3/ops/cutover/retire-units.sh && cd v3 && go test -race -count=1 ./ops/cutover ./internal/release`
 - Rollback: freeze publisher on conflict, never revive competing pushers; restore only needed loopback preview under authorization.
-- D-118: eight native receipts, no active duplicate promoters/triggers, old previews and port 7321 gone, no regression after restart. **Live gate.**
+- D-118: attach §6 owner decision ID and M1-54 receipt to preview retirement evidence; eight native receipts, no active duplicate promoters/triggers, old previews and port 7321 gone, no regression after restart. **Live gate.**
 
 ### M1-59 — Four-host service acceptance
 - Repo: `darkfactory` · Profile: `hardened` · deps: [M1-55, M1-56, M1-57, M1-58]
@@ -616,9 +618,9 @@ These are **new single-repository deliverables**, not claims about existing file
 
 ### M1-67 — Sealed M1 exit and M2 admission
 - Repo: `darkfactory` · Profile: `hardened` · deps: [M1-59, M1-60, M1-63, M1-66]
-- AllowedPaths: `v3/cmd/df3/milestone.go` (new), `v3/cmd/df3/milestone_test.go` (new), `v3/cmd/df3/main.go`, `v3/internal/book/milestone.go` (new), `v3/internal/book/book.go`, `docs/milestone-acceptance.md` (new)
-- Scope & DoD (§3.6, §5): implement `dfc milestone` and verify complete M1 AND-matrix against pinned Book view, private manifest and authenticated live receipts. Reject duplicates, proxy counters, old six-project proofs, missing approvals or deployment evidence. Persist immutable keyed milestone receipt only on authorized success, not a synthetic task proof.
-- L1: `cd v3 && go test -race -count=1 ./cmd/df3 ./internal/book && make check`
+- AllowedPaths: `v3/cmd/df3/milestone.go` (new), `v3/cmd/df3/milestone_test.go` (new), `v3/cmd/df3/main.go`, `v3/internal/book/milestone.go` (new), `v3/internal/book/book.go`, `v3/internal/book/reducer.go` (new), `v3/internal/api/server.go`, `v3/internal/api/redaction_test.go` (new), `docs/milestone-acceptance.md` (new)
+- Scope & DoD (§3.6, §5): implement `dfc milestone` and verify complete M1 AND-matrix against pinned Book view, private manifest and authenticated live receipts. Reject duplicates, proxy counters, old six-project proofs, missing approvals or deployment evidence. Persist immutable keyed milestone receipt only on authorized success, not a synthetic task proof. Set `s.Milestones = nil` in `api.Project()` and test live/mini raw JSON absence for both phases.
+- L1: `cd v3 && go test -race -count=1 ./cmd/df3 ./internal/book ./internal/api && make check`
 - Rollback: withhold admission; mark superseded receipt by linked fact rather than rewriting Book.
 - D-118: signed matrix, six new useful proofs, 10/10 Green projects, eight shipped, two locked, real arbiter, Web/TWA, Book and four-host evidence. **Sole M2 entrance.**
 
@@ -666,9 +668,9 @@ These are **new single-repository deliverables**, not claims about existing file
 
 ### M2-06 — Immutable digest and proposal lifecycle
 - Repo: `darkfactory` · Profile: `hardened` · deps: [M2-05]
-- AllowedPaths: `v3/internal/book/book.go`, `v3/internal/book/analysis.go` (new), `v3/internal/book/analysis_test.go` (new), `v3/internal/analyzer/persist.go` (new), `v3/internal/analyzer/persist_test.go` (new)
-- Scope & DoD (§3.8.2): validated digest and proposal maps, evidence IDs, uniqueness, suppression and replay, CAS dismiss/request, explicit revision and owner linkage. No automatic task, release or notification authority.
-- L1: `cd v3 && go test -race -count=1 ./internal/book ./internal/analyzer`
+- AllowedPaths: `v3/internal/book/book.go`, `v3/internal/book/reducer.go` (new), `v3/internal/api/server.go`, `v3/internal/api/redaction_test.go` (new), `v3/internal/book/analysis.go` (new), `v3/internal/book/analysis_test.go` (new), `v3/internal/analyzer/persist.go` (new), `v3/internal/analyzer/persist_test.go` (new)
+- Scope & DoD (§3.8.2): validated digest and proposal maps, evidence IDs, uniqueness, suppression and replay, CAS dismiss/request, explicit revision and owner linkage. No automatic task, release or notification authority. In `api.Project()` set `s.Analyses = nil` and `s.Proposals = nil`; assert both maps absent from live/mini raw JSON before M2-07 can write.
+- L1: `cd v3 && go test -race -count=1 ./internal/book ./internal/analyzer ./internal/api`
 - Rollback: stop new facts, retain compatible reader and immutable history.
 - D-118: second real invocation for same day/version is a no-op; linked proposal cannot be applied twice.
 
@@ -682,8 +684,8 @@ These are **new single-repository deliverables**, not claims about existing file
 
 ### M2-08 — Owner analysis API and conversion guard
 - Repo: `darkfactory` · Profile: `hardened` · deps: [M2-06]
-- AllowedPaths: `v3/internal/api/server.go`, `v3/internal/api/analysis.go` (new), `v3/internal/api/analysis_test.go` (new), `v3/internal/api/tailnet.go` (new)
-- Scope & DoD (§3.8.2): exact authenticated GET and POST, strict date/body/Origin, no historical or mini writes, explicit dismiss/request CAS and intake linkage. Do not expose raw analysis maps through the embedded state.
+- AllowedPaths: `v3/internal/api/server.go`, `v3/internal/api/analysis.go` (new), `v3/internal/api/analysis_test.go` (new), `v3/internal/api/redaction_test.go` (new), `v3/internal/api/tailnet.go` (new)
+- Scope & DoD (§3.8.2): exact authenticated GET and POST, strict date/body/Origin, no historical or mini writes, explicit dismiss/request CAS and intake linkage. Test the dedicated owner-only response alongside M2-06's live/mini JSON-absence checks; never expose raw analysis maps through embedded state.
 - L1: `cd v3 && go test -race -count=1 ./internal/api ./internal/analyzer`
 - Rollback: close new routes; retain immutable proposal history.
 - D-118: real owner sees private digest, approved action creates at most one waiting intake, unauthorized and stale actions fail.
@@ -723,8 +725,8 @@ These are **new single-repository deliverables**, not claims about existing file
 ### M2-13 — Fail-closed `make check` integration
 - Repo: `darkfactory` · Profile: `hardened` · deps: [M2-02, M2-04, M2-07, M2-09, M2-12]
 - AllowedPaths: `v3/Makefile`, `v3/ops/cutover/formal-gates.sh` (new), `v3/ops/cutover/formal_gates_test.go` (new), `v3/ops/cutover/prepare-l1-sandbox.sh`, `v3/ops/cutover/Dockerfile.l1`
-- Scope & DoD (§3.8, §5): require positive controller model + exact five mutants, built `bin/dfc mutate-check` and non-skipped tagged confinement in addition to existing gates. Provision approved local tooling on worker, run namespace tests in trusted host verifier, never grant privileged container access. Fail on missing jar/tools or test count drift.
-- L1: `cd v3 && TLA_TOOLS_JAR="$HOME/.local/share/tlaplus/tla2tools.jar" make check`
+- Scope & DoD (§3.8, §5): require positive controller model + exact five mutants, built `bin/dfc mutate-check` and non-skipped tagged confinement in addition to existing gates. Provision approved local tooling on worker, run namespace tests in trusted host verifier, never grant privileged container access. Fail on missing jar/tools or test count drift. Fix `prepare-l1-sandbox.sh`'s pre-existing `--help` heredoc (baseline lines 33–40): remove the stray `agy-persist` install command from help, keep tool setup in the executable provisioning branch only. Regression-test clean help text and side-effect-free exit 0 without Docker.
+- L1: `bash -n v3/ops/cutover/prepare-l1-sandbox.sh && cd v3 && TLA_TOOLS_JAR="$HOME/.local/share/tlaplus/tla2tools.jar" make check`
 - Rollback: halt candidate promotion; do not mark the prior partial gate complete.
 - D-118: installed production verification job passes full suite on clean candidate and rejects each deliberately missing prerequisite on an isolated copy.
 
