@@ -1,0 +1,8 @@
+# Exclude retired v2 Node.js modules from GitHub Linguist statistics
+# so repository language metrics reflect the active Darkfactory v3 Go codebase.
+board_pipeline/** linguist-vendored
+ops/control-room/** linguist-vendored
+ops/telegram-bridge/** linguist-vendored
+ops/ecosystem-watch/** linguist-vendored
+ops/security-watch/** linguist-vendored
+ops/*.mjs linguist-vendored
