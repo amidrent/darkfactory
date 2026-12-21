@@ -3,6 +3,8 @@ package usage
 import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"math/big"
+	"strconv"
 	"strings"
 )
 
@@ -77,14 +79,7 @@ func decodeOpenCode(b NativeBinding, f NativeFrame) (nativeCompletion, error) {
 	// calculated estimate in cost, without the source discriminator. Validate
 	// the number but never promote it (including subscription zero) to a bill.
 	if len(message.Cost) != 0 {
-		if message.Cost.Kind() != '0' {
-			return nativeCompletion{}, ErrMalformed
-		}
-		usd, err := ParseUSD(string(message.Cost))
-		if err != nil {
-			return nativeCompletion{}, err
-		}
-		if _, err := usd.MicroUSD(); err != nil {
+		if err := validateOpenCodeCost(message.Cost); err != nil {
 			return nativeCompletion{}, err
 		}
 	}
@@ -100,4 +95,26 @@ func decodeOpenCode(b NativeBinding, f NativeFrame) (nativeCompletion, error) {
 		}
 	}
 	return c, nil
+}
+
+// OpenCode serializes JS numbers, unlike the decimal-only billing contract.
+// Bound the exponent before constructing a rational, then check the same
+// exact micro-USD overflow boundary as a decimal without using float64.
+func validateOpenCodeCost(raw jsontext.Value) error {
+	if len(raw) > 64 || raw.Kind() != '0' || raw[0] == '-' || !raw.IsValid() {
+		return ErrMalformed
+	}
+	s := string(raw)
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		exp, err := strconv.Atoi(s[i+1:])
+		if err != nil || exp < -324 || exp > 308 {
+			return ErrOverflow
+		}
+	}
+	amount, ok := new(big.Rat).SetString(s)
+	if !ok {
+		return ErrMalformed
+	}
+	_, err := (USD{rat: amount}).MicroUSD()
+	return err
 }

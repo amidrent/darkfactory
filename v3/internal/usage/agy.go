@@ -255,11 +255,20 @@ func (a NativeAdapter) Decode(b NativeBinding, frames []NativeFrame, seal Attest
 // cache reads; candidates exclude thoughts in this schema. Never derive an
 // absent dimension from a total or from generated text.
 func decodeAGYGoogle(b NativeBinding, f NativeFrame) (nativeCompletion, error) {
+	// CLI events can reuse completion field names with unrelated types.
+	var header struct {
+		Type  jsontext.Value `json:"type"`
+		Event jsontext.Value `json:"event"`
+	}
+	if err := json.Unmarshal(f.Data, &header); err != nil {
+		return nativeCompletion{}, ErrMalformed
+	}
+	if header.Type != nil || header.Event != nil {
+		return nativeCompletion{}, nil
+	}
 	var response struct {
-		Type       jsontext.Value `json:"type"`
-		Event      jsontext.Value `json:"event"`
-		ID         string         `json:"responseId"`
-		Model      string         `json:"modelVersion"`
+		ID         string `json:"responseId"`
+		Model      string `json:"modelVersion"`
 		Candidates []struct {
 			Finish string `json:"finishReason"`
 		} `json:"candidates"`
@@ -275,7 +284,7 @@ func decodeAGYGoogle(b NativeBinding, f NativeFrame) (nativeCompletion, error) {
 	if err := json.Unmarshal(f.Data, &response); err != nil {
 		return nativeCompletion{}, ErrMalformed
 	}
-	if response.Type != nil || response.Event != nil || len(response.Candidates) == 0 {
+	if len(response.Candidates) == 0 {
 		return nativeCompletion{}, nil
 	}
 	for _, candidate := range response.Candidates {
@@ -319,12 +328,28 @@ func decodeAGYGoogle(b NativeBinding, f NativeFrame) (nativeCompletion, error) {
 	return c, c.tokens.Validate()
 }
 
+// A non-string discriminator belongs to another schema, not a malformed
+// completion. Decode strings rather than comparing their JSON escape spelling.
+func agyHeaderMatches(raw jsontext.Value, want string) bool {
+	var s string
+	return raw.Kind() == '"' && json.Unmarshal(raw, &s) == nil && s == want
+}
+
 // Anthropic Messages reports uncached input and already includes reasoning in
 // output_tokens. Streaming message_start/message_delta events are not totals.
 func decodeAGYAnthropic(b NativeBinding, f NativeFrame) (nativeCompletion, error) {
+	var header struct {
+		Event jsontext.Value `json:"event"`
+		Type  jsontext.Value `json:"type"`
+		Role  jsontext.Value `json:"role"`
+	}
+	if err := json.Unmarshal(f.Data, &header); err != nil {
+		return nativeCompletion{}, ErrMalformed
+	}
+	if header.Event != nil || !agyHeaderMatches(header.Type, "message") || !agyHeaderMatches(header.Role, "assistant") {
+		return nativeCompletion{}, nil
+	}
 	var message struct {
-		Type  string `json:"type"`
-		Role  string `json:"role"`
 		ID    string `json:"id"`
 		Model string `json:"model"`
 		Stop  string `json:"stop_reason"`
@@ -337,9 +362,6 @@ func decodeAGYAnthropic(b NativeBinding, f NativeFrame) (nativeCompletion, error
 	}
 	if err := json.Unmarshal(f.Data, &message); err != nil {
 		return nativeCompletion{}, ErrMalformed
-	}
-	if message.Type != "message" || message.Role != "assistant" {
-		return nativeCompletion{}, nil
 	}
 	switch message.Stop {
 	case "end_turn", "max_tokens", "stop_sequence", "tool_use", "pause_turn", "refusal", "model_context_window_exceeded":

@@ -82,7 +82,7 @@ func TestNativePinnedCompletions(t *testing.T) {
 		write        int64
 	}{
 		{AGYGoogle, googleCompletion, `{"candidates":[{}],"usageMetadata":{"promptTokenCount":22}}`, 0},
-		{AGYAnthropic, anthropicCompletion, `{"type":"message_delta","usage":{"output_tokens":999}}`, 10},
+		{AGYAnthropic, anthropicCompletion, `{"type":"message_delta","id":12,"usage":{"output_tokens":999}}`, 10},
 		{OpenCodeAssistant, openCodeCompletion, `{"type":"session.step.ended","data":{"assistantMessageID":"msg_example","tokens":{"input":50,"output":7,"reasoning":3,"cache":{"read":40,"write":10}}}}`, 10},
 	} {
 		t.Run(string(tc.format), func(t *testing.T) {
@@ -131,10 +131,18 @@ func TestNativeUnsupportedExportsRemainUnknown(t *testing.T) {
 		{AGYGoogle, `{"type":"quota","remainingPercent":10,"usageMetadata":{"promptTokenCount":100}}`},
 		{AGYGoogle, `{"type":"user","content":` + googleCompletion + `}`},
 		{AGYGoogle, `{"event":"result",` + googleCompletion[1:]},
+		{AGYGoogle, `{"event":"step_update","usageMetadata":"pending"}`},
+		{AGYGoogle, `{"type":"quota","usageMetadata":[]}`},
 		{AGYGoogle, `{"type":"user",` + googleCompletion[1:]},
 		{AGYGoogle, strings.Replace(googleCompletion, "STOP", "FINISH_REASON_UNSPECIFIED", 1)},
 		{AGYAnthropic, strings.Replace(anthropicCompletion, `"assistant"`, `"user"`, 1)},
 		{AGYAnthropic, strings.Replace(anthropicCompletion, `"tool_use"`, `null`, 1)},
+		{AGYAnthropic, `{"event":"result",` + anthropicCompletion[1:]},
+		{AGYAnthropic, `{"event":"step_update",` + anthropicCompletion[1:]},
+		{AGYAnthropic, `{"event":"result","type":"message","role":"assistant","id":42}`},
+		{AGYAnthropic, strings.Replace(anthropicCompletion, `"message"`, `"message_delta"`, 1)},
+		{AGYAnthropic, `{"type":"message_delta","role":{},"id":42}`},
+		{AGYAnthropic, `{"type":"message","role":"user","usage":"not a counter"}`},
 		{AGYAnthropic, `{"type":"message_start","message":` + anthropicCompletion + `}`},
 		{OpenCodeAssistant, `{"type":"message","message":{"role":"assistant","usage":{"input":88}}}`},
 		{OpenCodeAssistant, `{"type":"step-finish","tokens":{"input":8888},"cost":5}`},
@@ -194,7 +202,11 @@ func TestNativePresenceAndNoInferredCharge(t *testing.T) {
 	b = nativeBinding(OpenCodeAssistant)
 	for _, mode := range []BillingMode{BillingSubscription, BillingMeteredAPI} {
 		b.BillingMode = mode
-		for _, cost := range []string{"", `"cost":0,`, `"cost":0.25,"costSource":"provider","charge_micro":100,"BilledUSD":"0.25",`} {
+		for _, cost := range []string{
+			"", `"cost":0,`, `"cost":4.8e-7,`, `"cost":1E-6,`, `"cost":2e+1,`, `"cost":5e-324,`,
+			`"cost":9.223372036854775807e12,`, // max int64 micro-USD
+			`"cost":0.25,"costSource":"provider","charge_micro":100,"BilledUSD":"0.25",`,
+		} {
 			frame := nativeFrame(strings.Replace(openCodeCompletion, `"cost":0,`, cost, 1))
 			got := nativeDecode(t, a, b, frame)
 			if got.Totals.KnownTokenRecords != 1 || got.Totals.KnownCostRecords != 0 || got.Totals.KnownChargeRecords != 0 || got.Records[0].Accounting.Cost.Source != SourceUnknown {
@@ -349,7 +361,18 @@ func TestNativeRejectInvalidRecordsWithoutReturningPrefix(t *testing.T) {
 		{"reversed", OpenCodeAssistant, "1700000000040", "1700000000005", ErrScope},
 		{"future", OpenCodeAssistant, "1700000000040", "1700000000101", ErrScope},
 		{"price string", OpenCodeAssistant, `"cost":0`, `"cost":"0"`, ErrMalformed},
+		{"quoted exponent", OpenCodeAssistant, `"cost":0`, `"cost":"4.8e-7"`, ErrMalformed},
+		{"null price", OpenCodeAssistant, `"cost":0`, `"cost":null`, ErrMalformed},
 		{"negative price", OpenCodeAssistant, `"cost":0`, `"cost":-1`, ErrMalformed},
+		{"negative scientific price", OpenCodeAssistant, `"cost":0`, `"cost":-4.8e-7`, ErrMalformed},
+		{"signed price", OpenCodeAssistant, `"cost":0`, `"cost":+1`, ErrMalformed},
+		{"nonfinite price", OpenCodeAssistant, `"cost":0`, `"cost":NaN`, ErrMalformed},
+		{"infinite price", OpenCodeAssistant, `"cost":0`, `"cost":Infinity`, ErrMalformed},
+		{"missing exponent", OpenCodeAssistant, `"cost":0`, `"cost":1e-`, ErrMalformed},
+		{"overlong price", OpenCodeAssistant, `"cost":0`, `"cost":0.` + strings.Repeat("1", 63), ErrMalformed},
+		{"huge exponent", OpenCodeAssistant, `"cost":0`, `"cost":1e999999999999999999999`, ErrOverflow},
+		{"huge negative exponent", OpenCodeAssistant, `"cost":0`, `"cost":1e-99999`, ErrOverflow},
+		{"exponent price overflow", OpenCodeAssistant, `"cost":0`, `"cost":9.223372036854775808e12`, ErrOverflow},
 		{"price overflow", OpenCodeAssistant, `"cost":0`, `"cost":99999999999999`, ErrOverflow},
 		{"no reasoning", OpenCodeAssistant, `"reasoning":3,`, "", ErrIncomplete},
 		{"cache absent", OpenCodeAssistant, `"read":40,`, "", ErrIncomplete},
@@ -386,6 +409,7 @@ func TestNativeSealedBoundsAndPartialFinalFrame(t *testing.T) {
 		nativeFrame(`{"responseId":"private-example"`), nativeFrame(`{} {}`), nativeFrame(`null`), nativeFrame(`[]`), nativeFrame("{\"x\":\"\xff\"}"),
 		{Data: valid.Data, AtMS: b.Scope.EndMS + 1}, {Data: valid.Data, AtMS: b.Scope.StartMS - 1},
 		{Data: valid.Data, AtMS: valid.AtMS, BilledUSD: "0.1 EUR"}, {Data: valid.Data, AtMS: valid.AtMS, BilledUSD: "100000000000000000"},
+		{Data: valid.Data, AtMS: valid.AtMS, BilledUSD: "4.8e-7"},
 	} {
 		frames := []NativeFrame{valid, invalid}
 		got, err := a.Decode(b, frames, nativeSeal(t, a, b, frames))
@@ -466,6 +490,45 @@ func TestNativeDisputesAndSessionKeys(t *testing.T) {
 	b.Scope.Session = original.Scope.Session
 	if again := nativeDecode(t, a, b, first).Records[0]; again.ID != original.ID {
 		t.Fatal("nonce incorrectly became part of the request ID")
+	}
+}
+
+func TestNativeRequestIDsAcrossFormats(t *testing.T) {
+	a := nativeTestAdapter(t)
+	ledger, err := NewLedger(a.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Both formats report msg_example, but belong to distinct launches.
+	anthropic := nativeBinding(AGYAnthropic)
+	openCode := nativeBinding(OpenCodeAssistant)
+	openCode.Scope.LaunchNonce += "-opencode"
+	first := nativeDecode(t, a, anthropic, nativeFrame(anthropicCompletion)).Records[0]
+	second := nativeDecode(t, a, openCode, nativeFrame(openCodeCompletion)).Records[0]
+	if first.ID == second.ID {
+		t.Fatal("shared raw message ID collided across formats")
+	}
+	for _, r := range []Record{first, second} {
+		if dup, err := ledger.Apply(r); err != nil || dup {
+			t.Fatalf("ingest %s: duplicate=%v, err=%v", r.Scope.Backend, dup, err)
+		}
+	}
+	if got := ledger.Totals(); got.Records != 2 || got.DisputedRecords != 0 || got.InputTokens != 200 || got.OutputTokens != 20 {
+		t.Fatalf("cross-format totals: %+v", got)
+	}
+}
+
+func TestNativeAGYRequestIDsAcrossLaunches(t *testing.T) {
+	a := nativeTestAdapter(t)
+	for format, raw := range map[NativeFormat]string{AGYGoogle: googleCompletion, AGYAnthropic: anthropicCompletion} {
+		b := nativeBinding(format)
+		frame := nativeFrame(raw)
+		original := nativeDecode(t, a, b, frame).Records[0]
+		b.Scope.Session += "-other"
+		b.Scope.LaunchNonce += "-other"
+		if replay := nativeDecode(t, a, b, frame).Records[0]; replay.ID != original.ID {
+			t.Fatalf("%s request ID changed with session and nonce", format)
+		}
 	}
 }
 
