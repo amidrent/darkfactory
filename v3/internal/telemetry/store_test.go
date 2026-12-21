@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"df3/internal/book"
 	"df3/internal/telemetry/meter"
 	"encoding/json"
@@ -16,6 +17,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func testStorePath(t *testing.T) string {
@@ -115,7 +118,7 @@ func TestStoreSchemaPragmasAndReadOnly(t *testing.T) {
 	if err := raw.QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil || !strings.EqualFold(mode, "wal") {
 		t.Fatalf("journal_mode=%q err=%v", mode, err)
 	}
-	rows, err := raw.Query(`SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
+	rows, err := raw.Query(`SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' ORDER BY name`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +158,99 @@ func TestStoreSchemaPragmasAndReadOnly(t *testing.T) {
 	}
 }
 
+func TestStorePinnedWriterPragmas(t *testing.T) {
+	s, p := openTestStore(t, "gen-pinned")
+	ctx := context.Background()
+	// An unpinned pool would replace the session after every operation.
+	s.writer.pool.SetMaxIdleConns(0)
+	s.writer.pool.SetConnMaxLifetime(time.Nanosecond)
+	if err := s.AddHeartbeat(ctx, "p1", 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyWriterPragmas(s.writer); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.writer.Raw(func(any) error { return driver.ErrBadConn }); !errors.Is(err, driver.ErrBadConn) {
+		t.Fatalf("discard writer: %v", err)
+	}
+	if err := s.AddHeartbeat(ctx, "p1", 20); !errors.Is(err, ErrClosed) {
+		t.Fatalf("lost connection silently replaced: %v", err)
+	}
+	if err := s.Close(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("close discarded writer: %v", err)
+	}
+	reopened, err := OpenStore(p, "gen-pinned")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if err := verifyWriterPragmas(reopened.writer); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustMeta(t, reopened).Revision; got != 1 {
+		t.Fatalf("revision=%d after discarded writer", got)
+	}
+}
+
 func TestStoreRejectsUnsafePathsAndSchema(t *testing.T) {
+	t.Run("lstat_failure", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "private", strings.Repeat("a", 256))
+		if s, err := OpenStore(path, "g"); s != nil || !errors.Is(err, unix.ENAMETOOLONG) {
+			t.Fatalf("overlong filename: store=%v err=%v", s, err)
+		}
+	})
+	t.Run("symlink_ancestor", func(t *testing.T) {
+		root := t.TempDir()
+		real, link := filepath.Join(root, "real"), filepath.Join(root, "alias")
+		if err := os.Mkdir(real, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(real, link); err != nil {
+			t.Fatal(err)
+		}
+		viaLink := filepath.Join(link, "nested", "private", "telemetry.db")
+		if _, err := OpenStore(viaLink, "g"); err == nil {
+			t.Fatal("created a store through a symlink ancestor")
+		}
+		if _, err := os.Lstat(filepath.Join(real, "nested")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("created nested directory: %v", err)
+		}
+		path := filepath.Join(real, "nested", "private", "telemetry.db")
+		s, err := OpenStore(path, "g")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenStore(viaLink, "g"); err == nil {
+			t.Fatal("opened writer through ancestor symlink")
+		}
+		if _, err := OpenStoreReadOnly(viaLink, "g"); err == nil {
+			t.Fatal("opened reader through ancestor symlink")
+		}
+		if _, err := QuarantineStore(viaLink); err == nil {
+			t.Fatal("quarantined through ancestor symlink")
+		}
+		if _, err := RecoverStore(viaLink, "new"); err == nil {
+			t.Fatal("recovered through ancestor symlink")
+		}
+		if err := checkStoreIdentity(path, s.fileID); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("sqlite_non_internal_object", func(t *testing.T) {
+		s, p := openTestStore(t, "g")
+		if _, err := s.writer.ExecContext(context.Background(), `CREATE TABLE sqliteX(x INTEGER)`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenStore(p, "g"); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("writer accepted sqliteX: %v", err)
+		}
+		if _, err := OpenStoreReadOnly(p, "g"); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("reader accepted sqliteX: %v", err)
+		}
+	})
 	t.Run("dir_permissions", func(t *testing.T) {
 		base := t.TempDir()
 		dir := filepath.Join(base, "open")
@@ -642,6 +737,87 @@ func TestStoreWritesCoalesceAndRevision(t *testing.T) {
 	}
 }
 
+func TestStoreRejectsGenerationSwapInPlace(t *testing.T) {
+	s, p := openTestStore(t, "old")
+	ctx := context.Background()
+	s.maxTotalBytes = 1
+	if err := s.AddHeartbeatN(ctx, "p1", 10, 7); !errors.Is(err, ErrFull) {
+		t.Fatalf("expected pending gap: %v", err)
+	}
+	s.maxTotalBytes = StoreMaxTotalBytes
+	db, err := sql.Open("sqlite", storeURI(p, "mode=rw&vfs=unix"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE telemetry_meta SET generation='new' WHERE singleton=1`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutSample(ctx, testSample("h1", 1000)); !errors.Is(err, ErrGeneration) {
+		t.Fatalf("stale write: %v", err)
+	}
+	if err := s.Maintain(ctx); !errors.Is(err, ErrGeneration) {
+		t.Fatalf("stale maintenance: %v", err)
+	}
+	if err := s.Close(); !errors.Is(err, ErrGeneration) {
+		t.Fatalf("stale close/backfill: %v", err)
+	}
+	if _, err := s.Quarantine(); !errors.Is(err, ErrGeneration) {
+		t.Fatalf("quarantine of swapped generation: %v", err)
+	}
+	fresh, err := OpenStoreReadOnly(p, "new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	if m := mustMeta(t, fresh); m != (Meta{Generation: "new"}) || mustCounts(t, fresh)["samples"] != 0 {
+		t.Fatalf("stale mutation committed: %+v", m)
+	}
+}
+
+func TestStoreFailedAggregateMergeRollsBack(t *testing.T) {
+	s, _ := openTestStore(t, "merge")
+	ctx := context.Background()
+	now := floorBucket(1_750_000_000_000)
+	s.now = func() time.Time { return time.UnixMilli(now) }
+	at := now - StoreRawRetentionMs - StoreBucketMs
+	if err := s.PutSample(ctx, testSample("h1", at)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutSample(ctx, testSample("h1", at+1000)); err != nil {
+		t.Fatal(err)
+	}
+	before := mustMeta(t, s)
+	// TEMP keeps the fault injection local to the pinned connection.
+	if _, err := s.writer.ExecContext(ctx, `CREATE TEMP TRIGGER fail_merge BEFORE UPDATE OF n ON main.samples
+		WHEN OLD.step_ms=300000 BEGIN SELECT RAISE(ABORT, 'forced aggregate failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Maintain(ctx); err == nil || !strings.Contains(err.Error(), "forced aggregate failure") {
+		t.Fatalf("aggregate update error lost: %v", err)
+	}
+	if got := mustMeta(t, s); got != before {
+		t.Fatalf("failed merge advanced meta: %+v -> %+v", before, got)
+	}
+	if err := s.Snapshot(ctx, func(sn *Snapshot) error {
+		rows, err := sn.Samples()
+		if err != nil {
+			return err
+		}
+		if len(rows) != 2 || rows[0].StepMs != 0 || rows[0].AtMs != at+1000 || rows[1].StepMs != StoreBucketMs || rows[1].AtMs != at || rows[1].N != 1 {
+			t.Fatalf("failed merge changed inputs: %+v", rows)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestStoreCompactionRetentionAndShedding(t *testing.T) {
 	ctx := context.Background()
 	hour := int64(60 * 60 * 1000)
@@ -880,7 +1056,9 @@ func TestStoreBoundedQuotaLostRecoveryAndAlerts(t *testing.T) {
 	defer s.Close()
 	base := floorBucket(int64(1_750_000_000_000))
 	s.highWaterMain = 1 << 40 // disable automatic maintenance
-	s.maxMainBytes = 5 * StorePageSize
+	// Include the initialized schema and B-tree headroom, even while those
+	// pages are still only in the WAL.
+	s.maxMainBytes = 18 * StorePageSize
 
 	var fullErr error
 	written := 0
@@ -908,18 +1086,232 @@ func TestStoreBoundedQuotaLostRecoveryAndAlerts(t *testing.T) {
 	if counts["samples"] != int64(written) {
 		t.Fatalf("failed write leaked row: %v want %d", counts["samples"], written)
 	}
-	// The gap is counted outside the failed write; recovery flushes it if the
-	// immediate separate transaction could not fit.
+	if m := mustMeta(t, s); m.Revision != int64(written) || m.Lost != 0 || s.pendingLost != 1 {
+		t.Fatalf("refusal wrote metadata: %+v pending=%d", m, s.pendingLost)
+	}
 	s.maxMainBytes = StoreMaxMainBytes
 	if err := s.PutSample(ctx, testSample("h1", at)); err != nil {
 		t.Fatalf("post-recovery write: %v", err)
 	}
 	meta := mustMeta(t, s)
-	if meta.Lost < 1 {
-		t.Fatalf("lost=%d want >=1", meta.Lost)
+	if meta.Lost != 1 || meta.Revision != int64(written+1) || s.pendingLost != 0 {
+		t.Fatalf("gap not backfilled atomically: %+v pending=%d", meta, s.pendingLost)
 	}
 	if got := mustCounts(t, s)["samples"]; got != int64(written+1) {
 		t.Fatalf("samples=%d want %d", got, written+1)
+	}
+}
+
+func heavySampleBatch(at int64, n int) []meter.Sample {
+	runs := make(map[string]meter.Usage, storeMaxRuns)
+	for i := 0; i < storeMaxRuns; i++ {
+		runs[fmt.Sprintf("%064d", i)] = meter.Usage{CPU: 1, MiB: 128}
+	}
+	batch := make([]meter.Sample, n)
+	for i := range batch {
+		batch[i] = testSample("h1", at+int64(i))
+		batch[i].Runs = runs
+	}
+	return batch
+}
+
+func TestStoreBatchAdmissionChargesPayload(t *testing.T) {
+	ctx := context.Background()
+	for _, limit := range []string{"main", "WAL", "total"} {
+		t.Run(limit, func(t *testing.T) {
+			s, _ := openTestStore(t, "payload")
+			if err := s.Maintain(ctx); err != nil {
+				t.Fatal(err)
+			}
+			main, _, shm, err := s.storeSizesLocked()
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Enough for four small rows, but not four full run maps.
+			switch limit {
+			case "main":
+				s.maxMainBytes = main + 26*StorePageSize
+			case "WAL":
+				s.maxWALBytes = 144 << 10
+			case "total":
+				s.maxTotalBytes = main + shm + 256<<10
+			}
+			batch := heavySampleBatch(1, 4)
+			if err := s.PutSamples(ctx, batch); !errors.Is(err, ErrFull) {
+				t.Fatalf("large payload: %v", err)
+			}
+			if m := mustMeta(t, s); m.Revision != 0 || m.Lost != 0 || s.pendingLost != 4 {
+				t.Fatalf("refusal wrote metadata: %+v pending=%d", m, s.pendingLost)
+			}
+			for i := range batch {
+				batch[i].Runs = nil
+			}
+			if err := s.PutSamples(ctx, batch); err != nil {
+				t.Fatalf("small payload: %v", err)
+			}
+			if m := mustMeta(t, s); m.Revision != 1 || m.Lost != 4 {
+				t.Fatalf("non-atomic gap recovery: %+v", m)
+			}
+		})
+	}
+}
+
+func TestStorePinnedWALLargeBatchRecovery(t *testing.T) {
+	s, _ := openTestStore(t, "wal-large")
+	ctx := context.Background()
+	at := s.now().UnixMilli()
+	var committed int64
+	if err := s.Snapshot(ctx, func(sn *Snapshot) error {
+		for i := 0; i < 16; i++ {
+			err := s.PutSamples(ctx, heavySampleBatch(at, storeMaxBatch))
+			_, wal, _, statErr := s.storeSizesLocked()
+			if statErr != nil || wal > StoreMaxWALBytes {
+				t.Fatalf("WAL excursion: %d, %v", wal, statErr)
+			}
+			if errors.Is(err, ErrFull) {
+				if m := mustMeta(t, s); committed == 0 || m.Revision != committed || m.Lost != 0 || s.pendingLost != storeMaxBatch {
+					t.Fatalf("batch refusal: %+v committed=%d pending=%d", m, committed, s.pendingLost)
+				}
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			committed++
+			at += storeMaxBatch
+		}
+		return errors.New("reader did not pin the WAL")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// With the snapshot released, the identical batch must fit without a
+	// quota change. A stale WAL size must not permanently block admission.
+	if err := s.PutSamples(ctx, heavySampleBatch(at, storeMaxBatch)); err != nil {
+		t.Fatal(err)
+	}
+	if m := mustMeta(t, s); m.Revision != committed+1 || m.Lost != storeMaxBatch {
+		t.Fatalf("batch recovery: %+v", m)
+	}
+}
+
+func TestStoreStandaloneLossFlushRequiresAdmission(t *testing.T) {
+	s, p := openTestStore(t, "flush")
+	ctx := context.Background()
+	s.maxTotalBytes = 1
+	if err := s.AddHeartbeatN(ctx, "p1", 1, 8); !errors.Is(err, ErrFull) {
+		t.Fatalf("refusal: %v", err)
+	}
+	if err := s.Maintain(ctx); !errors.Is(err, ErrFull) {
+		t.Fatalf("maintenance flush skipped admission: %v", err)
+	}
+	if err := s.Close(); !errors.Is(err, ErrFull) {
+		t.Fatalf("close flush skipped admission: %v", err)
+	}
+	fresh, err := OpenStore(p, "flush")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	if m := mustMeta(t, fresh); m.Revision != 0 || m.Lost != 0 {
+		t.Fatalf("unadmitted standalone flush: %+v", m)
+	}
+	fresh.maxTotalBytes = 1
+	if err := fresh.AddHeartbeatN(ctx, "p1", 2, 9); !errors.Is(err, ErrFull) {
+		t.Fatalf("refusal: %v", err)
+	}
+	fresh.maxTotalBytes = StoreMaxTotalBytes
+	if err := fresh.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if m := mustMeta(t, fresh); m.Revision != 1 || m.Lost != 9 || fresh.pendingLost != 0 {
+		t.Fatalf("admitted standalone flush: %+v pending=%d", m, fresh.pendingLost)
+	}
+}
+
+func TestStorePinnedReaderWALAdmissionAndWeightedLoss(t *testing.T) {
+	s, p := openTestStore(t, "wal")
+	ctx := context.Background()
+	if err := s.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ro, err := OpenStoreReadOnly(p, "wal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	s.maxWALBytes = 160 << 10
+	walSize := func() int64 {
+		t.Helper()
+		_, wal, _, err := s.storeSizesLocked()
+		if err != nil || wal > s.maxWALBytes {
+			t.Fatalf("wal=%d max=%d err=%v", wal, s.maxWALBytes, err)
+		}
+		return wal
+	}
+	var committed int64
+	const lost = 8 + 1 + 11 + 13 + 17
+	if err := ro.Snapshot(ctx, func(sn *Snapshot) error {
+		before, err := sn.Meta()
+		if err != nil {
+			return err
+		}
+		if err := s.AddHeartbeat(ctx, "p1", 1); err != nil {
+			return err
+		}
+		committed++
+		if err := s.Maintain(ctx); !errors.Is(err, ErrBusy) {
+			t.Fatalf("pinned TRUNCATE: %v", err)
+		}
+		// The same remaining budget can fit a single observation, not a batch.
+		batch := make([]meter.Sample, 8)
+		for i := range batch {
+			batch[i] = testSample("h1", int64(i+1))
+		}
+		wal := walSize()
+		if err := s.PutSamples(ctx, batch); !errors.Is(err, ErrFull) || walSize() != wal {
+			t.Fatalf("oversize batch err=%v wal=%d -> %d", err, wal, walSize())
+		}
+		// Keep filling with small writes until even one more won't fit.
+		for at := int64(2); at < 100; at++ {
+			wal = walSize()
+			err := s.AddHeartbeat(ctx, "p1", at)
+			if errors.Is(err, ErrFull) {
+				break
+			}
+			if err != nil {
+				return err
+			}
+			committed++
+		}
+		if committed < 2 || s.pendingLost != 1 || s.FullAlerts() != 2 {
+			t.Fatalf("wal never filled: committed=%d pending=%d alerts=%d", committed, s.pendingLost, s.FullAlerts())
+		}
+		for _, err := range []error{
+			s.AddHeartbeatN(ctx, "p1", 101, 11),
+			s.AddLeaseHeartbeatN(ctx, strings.Repeat("a", 64), 101, 13),
+			s.AddReconcileTickN(ctx, "p1", 101, 1, 17),
+		} {
+			if !errors.Is(err, ErrFull) {
+				t.Fatalf("full counter error=%v", err)
+			}
+		}
+		if m := mustMeta(t, s); m.Revision != committed || m.Lost != 8 || s.pendingLost != lost-8 || walSize() != wal || s.FullAlerts() != 5 {
+			t.Fatalf("refusal mutated disk: meta=%+v pending=%d WAL=%d -> %d alerts=%d", m, s.pendingLost, wal, walSize(), s.FullAlerts())
+		}
+		after, err := sn.Meta()
+		if err != nil || after != before {
+			t.Fatalf("pinned snapshot changed: %+v -> %+v, %v", before, after, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.maxWALBytes = StoreMaxWALBytes
+	if err := s.AddHeartbeat(ctx, "p1", 102); err != nil {
+		t.Fatal(err)
+	}
+	if m := mustMeta(t, s); m.Revision != committed+1 || m.Lost != lost || s.pendingLost != 0 {
+		t.Fatalf("weighted loss not backfilled: %+v pending=%d", m, s.pendingLost)
 	}
 }
 
@@ -1183,6 +1575,47 @@ func TestStoreConcurrentWritersAndBookIsolation(t *testing.T) {
 	}
 }
 
+func TestStoreQuarantineRequiresExclusiveLifecycle(t *testing.T) {
+	a, p := openTestStore(t, "same")
+	b, err := OpenStore(p, "same")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if _, err := a.Quarantine(); !errors.Is(err, ErrBusy) {
+		t.Fatalf("quarantine with a second writer: %v", err)
+	}
+	if _, err := QuarantineStore(p); !errors.Is(err, ErrBusy) {
+		t.Fatalf("path quarantine with a writer: %v", err)
+	}
+	if _, err := RecoverStore(p, "next"); !errors.Is(err, ErrBusy) {
+		t.Fatalf("recovery with a writer: %v", err)
+	}
+	if err := b.AddHeartbeat(context.Background(), "p1", 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Quarantine(); err != nil {
+		t.Fatalf("retry after close: %v", err)
+	}
+	// Even a replacement with an identical generation has a different inode.
+	replacement, err := OpenStore(p, "same")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := replacement.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Quarantine(); !errors.Is(err, ErrGeneration) {
+		t.Fatalf("stale handle moved replacement: %v", err)
+	}
+	if err := checkStoreIdentity(p, replacement.fileID); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestStoreQuarantineAndRecovery(t *testing.T) {
 	ctx := context.Background()
 	s, p := openTestStore(t, "gen-old")
@@ -1225,6 +1658,13 @@ func TestStoreQuarantineAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if _, err := s.Quarantine(); !errors.Is(err, ErrGeneration) {
+		t.Fatalf("old quarantine retried against new generation: %v", err)
+	}
+	if err := checkStoreIdentity(p, s2.fileID); err != nil {
+		t.Fatal(err)
+	}
+
 	// Corrupt bytes can be isolated with QuarantineStore and recreated.
 	if err := os.WriteFile(p, []byte("corrupt"), 0600); err != nil {
 		t.Fatal(err)
@@ -1256,168 +1696,209 @@ func TestStoreQuarantineAndRecovery(t *testing.T) {
 
 func TestStoreDesignLoadBoundedSimulation(t *testing.T) {
 	ctx := context.Background()
-	clockMs := floorBucket(int64(1_750_000_000_000))
-	clock := func() time.Time { return time.UnixMilli(clockMs) }
-	p := testStorePath(t)
-	s, err := OpenStoreWithOptions(p, StoreOptions{Generation: "gen-load", Now: clock})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-
 	const (
-		hosts    = 4
-		projects = 10
-		seats    = 4
+		hour                          = int64(60 * 60 * 1000)
+		day                           = 24 * hour
+		endMs                         = int64(1_750_000_000_000) / StoreBucketMs * StoreBucketMs
+		startMs                       = endMs - 28*day
+		hosts, projects, slots, seats = 4, 10, 8, 4
 	)
-	refs := make([]string, 8)
-	for i := range refs {
-		refs[i] = fmt.Sprintf("%064x", i+1)
+	clockMs := startMs
+	p := testStorePath(t)
+	opt := StoreOptions{Generation: "gen-load", Now: func() time.Time { return time.UnixMilli(clockMs) }}
+	open := func() *Store {
+		t.Helper()
+		s, err := OpenStoreWithOptions(p, opt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	s := open()
+	defer func() { _ = s.Close() }()
+	var peakMain, peakWAL, peakSHM, peakTotal int64
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("day %d: %v", (clockMs-startMs)/day, err)
+		}
+		main, wal, shm, err := s.storeSizesLocked()
+		if err != nil {
+			t.Fatal(err)
+		}
+		peakMain, peakWAL = max(peakMain, main), max(peakWAL, wal)
+		peakSHM, peakTotal = max(peakSHM, shm), max(peakTotal, main+wal+shm)
+		if peakMain > StoreMaxMainBytes || peakWAL > StoreMaxWALBytes || peakSHM > StoreMaxAuxBytes || peakTotal > StoreMaxTotalBytes {
+			t.Fatalf("peak bytes main=%d WAL=%d SHM=%d total=%d", peakMain, peakWAL, peakSHM, peakTotal)
+		}
 	}
 	mac := bytes.Repeat([]byte{9}, 32)
-	hour := int64(60 * 60 * 1000)
-	day := int64(24 * hour)
-	start := clockMs - 28*day // simulate 28 days ending at clock
-	// 5-minute sampling keeps the test bounded while exercising 28 simulated
-	// days, four hosts, ten projects, eight lease slots, seats and bursts.
-	step := int64(5 * 60 * 1000)
-	var batch []meter.Sample
-	var at int64 = start
-	var pinned *Store
-	for at <= clockMs {
+	windows, readerHits := 0, 0
+	// Exercise one complete five-minute window per day at the real 10 s
+	// cadence, plus a burst. Keep the endpoint independent of the fake clock.
+	for at := startMs; at <= endMs; at += day {
+		windows++
 		clockMs = at
-		burst := (at-start)%day == 0
-		for h := 0; h < hosts; h++ {
-			baseAt := at + int64(h)
-			appendSample := func(sampleAt int64) {
-				v := testSample(fmt.Sprintf("host%d", h), sampleAt)
-				v.Runs = map[string]meter.Usage{
-					fmt.Sprintf("worker-%d", h): {CPU: 5, MiB: 256},
-					"pulse":                     {CPU: 1, MiB: 64},
-				}
-				batch = append(batch, v)
-				if len(batch) >= storeMaxBatch {
-					if err := s.PutSamples(ctx, batch); err != nil {
-						t.Fatalf("samples at %d: %v", at, err)
-					}
-					batch = batch[:0]
-				}
-			}
-			appendSample(baseAt)
-			if burst {
-				// Ten-second bursts exercising downsample/compaction pressure.
-				for j := int64(1); j <= 3; j++ {
-					appendSample(baseAt + j*10_000)
+		var batch []meter.Sample
+		for dt := int64(0); dt < StoreBucketMs && at+dt <= endMs; dt += 10_000 {
+			for h := 0; h < hosts; h++ {
+				machine := fmt.Sprintf("host%d", h)
+				batch = append(batch, testSample(machine, at+dt))
+				if dt == 0 && at < endMs {
+					batch = append(batch, testSample(machine, at+1000))
 				}
 			}
 		}
-		if pinned == nil && (at-start) == 14*day {
-			pinned, err = OpenStoreReadOnly(p, "gen-load")
+		writeWindow := func(restart bool) {
+			for len(batch) > 0 {
+				n := min(len(batch), storeMaxBatch)
+				clockMs = batch[n-1].At
+				check(s.PutSamples(ctx, batch[:n]))
+				batch = batch[n:]
+				if restart {
+					// The active reader prevents truncation, not close/reopen.
+					if err := s.Close(); !errors.Is(err, ErrBusy) {
+						t.Fatalf("pinned writer checkpoint: %v", err)
+					}
+					s = open()
+					restart = false
+				}
+			}
+		}
+		if at-startMs == 14*day || at-startMs == 15*day {
+			ro, err := OpenStoreReadOnly(p, opt.Generation)
 			if err != nil {
-				t.Fatalf("pinned reader open: %v", err)
-			}
-			if err := pinned.Snapshot(ctx, func(sn *Snapshot) error { _, err := sn.Counts(); return err }); err != nil {
-				t.Fatalf("pinned reader snapshot: %v", err)
-			}
-		} else if pinned != nil && (at-start) == 15*day {
-			if err := pinned.Close(); err != nil {
 				t.Fatal(err)
 			}
-			pinned, err = OpenStoreReadOnly(p, "gen-load")
-			if err != nil {
-				t.Fatalf("pinned reader restart: %v", err)
-			}
-		}
-		for pr := 0; pr < projects; pr++ {
-			if err := s.AddHeartbeat(ctx, fmt.Sprintf("p%d", pr), at); err != nil {
-				t.Fatalf("heartbeat: %v", err)
-			}
-		}
-		for r := 0; r < len(refs); r++ {
-			if err := s.AddLeaseHeartbeat(ctx, refs[r], at); err != nil {
-				t.Fatalf("lease heartbeat: %v", err)
-			}
-		}
-		if (at-start)%hour == 0 {
-			if err := s.AddReconcileTick(ctx, "p0", at, int64(len(refs))); err != nil {
-				t.Fatalf("reconcile: %v", err)
-			}
-			for st := 0; st < seats; st++ {
-				rem := 80
-				if err := s.PutQuotaSnapshot(ctx, fmt.Sprintf("seat/model-%d", st), at, &rem, "observed"); err != nil {
-					t.Fatalf("quota: %v", err)
+			var before Meta
+			check(ro.Snapshot(ctx, func(sn *Snapshot) error {
+				before, err = sn.Meta()
+				if err != nil {
+					return err
 				}
-				if err := s.PutSubscription(ctx, fmt.Sprintf("seat/model-%d", st), at, &rem, "observed", mac); err != nil {
-					t.Fatalf("subscription: %v", err)
+				writeWindow(true)
+				after, err := sn.Meta()
+				if err != nil || after != before {
+					t.Fatalf("snapshot changed across restart: %+v -> %+v, %v", before, after, err)
+				}
+				return nil
+			}))
+			check(ro.Close())
+			if m := mustMeta(t, s); m.Revision != before.Revision+2 {
+				t.Fatalf("commits lost across restart: %+v -> %+v", before, m)
+			}
+			readerHits++
+		} else {
+			writeWindow(false)
+		}
+		n := (clockMs-at)/10_000 + 1
+		// Coalesce a daemon pulse into one bounded transaction.
+		check(s.withWrite(ctx, n*(projects+slots), (projects+slots)*estimateRowBytes(64), func(tx *sql.Tx) (bool, error) {
+			for pr := 0; pr < projects; pr++ {
+				if err := addCounterTx(ctx, tx, "heartbeats", "project", fmt.Sprintf("p%d", pr), clockMs, n); err != nil {
+					return false, err
 				}
 			}
-		}
-		if at%day == start%day {
-			if err := s.Maintain(ctx); err != nil {
-				t.Fatalf("maintain: %v", err)
+			for slot := 1; slot <= slots; slot++ {
+				if err := addCounterTx(ctx, tx, "lease_heartbeats", "lease_ref", fmt.Sprintf("%064x", slot), clockMs, n); err != nil {
+					return false, err
+				}
 			}
+			return true, nil
+		}))
+		check(s.AddReconcileTickN(ctx, "p0", clockMs, slots, n))
+		for i := 0; i < seats; i++ {
+			seat := fmt.Sprintf("seat/model-%d", i)
+			check(s.PutQuotaSnapshot(ctx, seat, clockMs, intPtr(80), "observed"))
+			check(s.PutSubscription(ctx, seat, clockMs, intPtr(80), "observed", mac))
 		}
-		at += step
+		check(s.Maintain(ctx))
 	}
-	if len(batch) > 0 {
-		if err := s.PutSamples(ctx, batch); err != nil {
-			t.Fatal(err)
-		}
+	if clockMs-startMs != 28*day || windows != 29 || readerHits != 2 {
+		t.Fatalf("elapsed=%d windows=%d reader milestones=%d", clockMs-startMs, windows, readerHits)
 	}
-	if err := s.Maintain(ctx); err != nil {
-		t.Fatal(err)
-	}
-	// Bound total on-disk footprint including WAL and SHM.
-	main, wal, shm, err := s.storeSizesLocked()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if total := main + wal + shm; total > StoreMaxTotalBytes {
-		t.Fatalf("store footprint %d exceeds budget %d (main=%d wal=%d shm=%d)", total, StoreMaxTotalBytes, main, wal, shm)
-	}
-	if main > StoreMaxMainBytes {
-		t.Fatalf("main file %d exceeds %d", main, StoreMaxMainBytes)
-	}
-	if pinned != nil {
-		if err := pinned.Snapshot(ctx, func(sn *Snapshot) error {
-			_, err := sn.Counts()
-			return err
-		}); err != nil {
-			t.Fatalf("final pinned reader snapshot: %v", err)
-		}
-		if err := pinned.Close(); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := s.Snapshot(ctx, func(sn *Snapshot) error {
-		meta, err := sn.Meta()
-		if err != nil {
-			return err
-		}
-		if meta.Generation != "gen-load" || meta.Revision <= 0 || meta.Lost != 0 {
-			t.Fatalf("meta=%+v", meta)
-		}
+	check(s.Snapshot(ctx, func(sn *Snapshot) error {
 		counts, err := sn.Counts()
 		if err != nil {
 			return err
 		}
-		if counts["samples"] == 0 || counts["heartbeats"] == 0 || counts["lease_heartbeats"] == 0 {
-			t.Fatalf("counts=%v", counts)
+		if counts["heartbeats"] != 15*projects || counts["lease_heartbeats"] != 15*slots || counts["quota_snapshots"] != 15*seats || counts["reconcile_ticks"] != 15 || counts["subscriptions"] != seats {
+			t.Fatalf("retained windows: %v", counts)
 		}
-		rows, err := sn.Samples()
-		if err != nil {
-			return err
-		}
-		for _, r := range rows {
-			if r.AtMs < clockMs-StoreRetentionMs {
-				t.Fatalf("expired sample retained: %+v", r)
+		for h := 0; h < hosts; h++ {
+			rows, err := sn.SamplesBetween(fmt.Sprintf("host%d", h), 0, endMs)
+			if err != nil {
+				return err
 			}
-			if r.StepMs == 0 && r.AtMs < clockMs-StoreRawRetentionMs-StoreBucketMs {
-				t.Fatalf("stale raw sample not compacted: %+v", r)
+			var raw, compacted, observations int64
+			for _, row := range rows {
+				observations += row.N
+				if row.StepMs == 0 {
+					raw++
+					if row.AtMs < endMs-StoreRawRetentionMs {
+						t.Fatalf("expired raw sample: %+v", row)
+					}
+				} else {
+					if row.BucketMs != endMs-StoreRetentionMs+compacted*day || row.N != 31 {
+						t.Fatalf("compacted coverage gap: %+v", row)
+					}
+					compacted++
+				}
+			}
+			if raw != 32 || compacted != 13 || observations != 14*31+1 {
+				t.Fatalf("host%d raw=%d compacted=%d observations=%d", h, raw, compacted, observations)
 			}
 		}
 		return nil
-	}); err != nil {
-		t.Fatal(err)
+	}))
+	// The daily windows exercise ingestion, merge and expiry. Also charge the
+	// entire intervening steady-state footprint, not just those windows. Use
+	// bounded, sorted ranges of one key per transaction to avoid a million
+	// individual fsyncs under -race. Leave the observed daily buckets intact.
+	fill := func(key, insert string, from, until, step int64) {
+		t.Helper()
+		const ticks = `WITH RECURSIVE ticks(at) AS (
+			VALUES(?1) UNION ALL SELECT at+?2 FROM ticks WHERE at+?2<?3
+		) `
+		const gaps = ` FROM ticks WHERE (at-?5)%86400000 >= 300000`
+		for lo := from; lo < until; lo += 1024 * step {
+			hi := min(until, lo+1024*step)
+			n := (hi - lo) / step
+			check(s.withWrite(ctx, n, estimateRowBytes(int(n)*512), func(tx *sql.Tx) (bool, error) {
+				_, err := tx.ExecContext(ctx, ticks+insert+gaps, lo, step, hi, key, startMs)
+				return true, err
+			}))
+		}
 	}
+	oldest, rawStart := endMs-StoreRetentionMs, endMs-StoreRawRetentionMs
+	for h := 0; h < hosts; h++ {
+		key := fmt.Sprintf("host%d", h)
+		fill(key, `INSERT INTO samples SELECT ?4,at,300000,at+290000,30,'worker',1,at+289900,4096,2048,25,1.5,40,5,CAST('{}' AS BLOB)`, oldest, rawStart, StoreBucketMs)
+		fill(key, `INSERT INTO samples SELECT ?4,at,0,at,1,'worker',1,at-100,4096,2048,25,1.5,40,5,CAST('{"run-a":{"CPU":10,"MiB":128}}' AS BLOB)`, rawStart, endMs, 10_000)
+	}
+	for pr := 0; pr < projects; pr++ {
+		fill(fmt.Sprintf("p%d", pr), `INSERT INTO heartbeats SELECT ?4,at,at+290000,30`, oldest, endMs, StoreBucketMs)
+	}
+	for slot := 1; slot <= slots; slot++ {
+		fill(fmt.Sprintf("%064x", slot), `INSERT INTO lease_heartbeats SELECT ?4,at,at+290000,30`, oldest, endMs, StoreBucketMs)
+	}
+	fill("p0", `INSERT INTO reconcile_ticks SELECT ?4,at,at+290000,30,8`, oldest, endMs, hour)
+	for i := 0; i < seats; i++ {
+		fill(fmt.Sprintf("seat/model-%d", i), `INSERT INTO quota_snapshots SELECT ?4,at,at+290000,80,'observed'`, oldest, endMs, hour)
+	}
+	check(s.Maintain(ctx))
+	const buckets = StoreRetentionMs/StoreBucketMs + 1
+	const hours = StoreRetentionMs/hour + 1
+	const samples = (StoreRetentionMs-StoreRawRetentionMs)/StoreBucketMs + StoreRawRetentionMs/10_000 + 2 // burst and endpoint
+	counts := mustCounts(t, s)
+	if counts["samples"] != hosts*samples || counts["heartbeats"] != projects*buckets || counts["lease_heartbeats"] != slots*buckets || counts["reconcile_ticks"] != hours || counts["quota_snapshots"] != seats*hours {
+		t.Fatalf("incomplete design load: %v", counts)
+	}
+	if m := mustMeta(t, s); m.Generation != opt.Generation || m.Revision <= 0 || m.Lost != 0 || s.FullAlerts() > 0 {
+		t.Fatalf("meta=%+v alerts=%d", m, s.FullAlerts())
+	}
+	if peakMain == 0 || peakWAL == 0 || peakSHM == 0 || peakTotal == 0 {
+		t.Fatal("missing file-set peak measurement")
+	}
+	t.Logf("days=%d reader milestones=%d peak bytes main=%d WAL=%d SHM=%d total=%d", (clockMs-startMs)/day, readerHits, peakMain, peakWAL, peakSHM, peakTotal)
 }

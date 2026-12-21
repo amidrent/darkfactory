@@ -43,9 +43,9 @@ const (
 	storeMaxTimestamp  = int64(1) << 62
 	storeMaxTotalMiB   = int64(1) << 40
 	storeMaintenanceTx = 64
-	storeCompactBatch  = 256
-	storeDeleteBatch   = 256
-	storeShedBatch     = 128
+	storeCompactBatch  = 32
+	storeDeleteBatch   = 8 // per table in one six-table transaction
+	storeShedBatch     = 32
 	storeVacuumBatch   = 128
 )
 
@@ -77,6 +77,9 @@ func storeError(err error) error {
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
+	}
+	if errors.Is(err, sql.ErrConnDone) {
+		return ErrClosed
 	}
 	var se *sqlite.Error
 	if errors.As(err, &se) {
@@ -123,8 +126,9 @@ type Store struct {
 	generation string
 	fileID     fileIdentity
 
-	writer   *sql.DB
-	readOnly bool
+	writer    *storeWriter
+	lifecycle *os.File // shared directory flock until the SQLite writer is closed
+	readOnly  bool
 
 	writeMu     sync.Mutex
 	closed      bool
@@ -181,9 +185,16 @@ func OpenStoreWithOptions(path string, opt StoreOptions) (*Store, error) {
 		return nil, invalidf("store path invalid")
 	}
 	dir := filepath.Dir(abs)
-	if err := ensurePrivateStoreDir(dir); err != nil {
+	lifecycle, err := lockStoreDir(dir, true, unix.LOCK_SH)
+	if err != nil {
 		return nil, err
 	}
+	closeOnErr := true
+	defer func() {
+		if closeOnErr {
+			_ = lifecycle.Close()
+		}
+	}()
 
 	fresh := false
 	var id fileIdentity
@@ -197,7 +208,7 @@ func OpenStoreWithOptions(path string, opt StoreOptions) (*Store, error) {
 			fresh = true
 		}
 	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return nil, err
+		return nil, statErr
 	} else {
 		f, createErr := os.OpenFile(abs, os.O_CREATE|os.O_EXCL|os.O_RDWR|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
 		if createErr != nil {
@@ -230,7 +241,6 @@ func OpenStoreWithOptions(path string, opt StoreOptions) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	closeOnErr := true
 	defer func() {
 		if closeOnErr {
 			_ = db.Close()
@@ -259,6 +269,7 @@ func OpenStoreWithOptions(path string, opt StoreOptions) (*Store, error) {
 		generation:    opt.Generation,
 		fileID:        id,
 		writer:        db,
+		lifecycle:     lifecycle,
 		now:           opt.Now,
 		alert:         opt.Alert,
 		maxMainBytes:  StoreMaxMainBytes,
@@ -288,9 +299,11 @@ func OpenStoreReadOnly(path, generation string) (*Store, error) {
 		return nil, invalidf("store path invalid")
 	}
 	dir := filepath.Dir(abs)
-	if err := validatePrivateStoreDir(dir); err != nil {
+	lifecycle, err := lockStoreDir(dir, false, unix.LOCK_SH)
+	if err != nil {
 		return nil, err
 	}
+	defer lifecycle.Close()
 	id, size, err := validateStoreRegular(abs, false)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -327,27 +340,47 @@ func OpenStoreReadOnly(path, generation string) (*Store, error) {
 	}, nil
 }
 
-func ensurePrivateStoreDir(dir string) error {
-	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			return err
-		}
-	}
-	return validatePrivateStoreDir(dir)
-}
-
-func validatePrivateStoreDir(dir string) error {
-	info, err := os.Lstat(dir)
+// Walk the absolute path from the root, never following a symlink, even when
+// creating missing components. Lock the directory rather than the SQLite file:
+// closing an extra descriptor on the latter can release SQLite's POSIX locks.
+func lockStoreDir(dir string, create bool, how int) (*os.File, error) {
+	const flags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	fd, err := unix.Open("/", flags, 0)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return ErrClosed
+		return nil, err
+	}
+	for _, part := range strings.Split(strings.TrimPrefix(dir, "/"), "/") {
+		next, err := unix.Openat(fd, part, flags, 0)
+		if create && errors.Is(err, unix.ENOENT) {
+			if err = unix.Mkdirat(fd, part, 0700); err == nil || errors.Is(err, unix.EEXIST) {
+				next, err = unix.Openat(fd, part, flags, 0)
+			}
 		}
-		return err
+		_ = unix.Close(fd)
+		if errors.Is(err, unix.ENOENT) {
+			return nil, ErrClosed
+		}
+		if err != nil {
+			return nil, err
+		}
+		fd = next
 	}
-	if !info.IsDir() || info.Mode().Perm() != 0700 {
-		return errors.New("private telemetry directory required")
+	f := os.NewFile(uintptr(fd), dir)
+	info, err := f.Stat()
+	if err == nil && info.Mode().Perm() != 0700 {
+		err = errors.New("private telemetry directory required")
 	}
-	return nil
+	if err == nil {
+		err = unix.Flock(fd, how|unix.LOCK_NB)
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			err = ErrBusy
+		}
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 type fileIdentity struct {
@@ -438,23 +471,47 @@ func storeURI(path, query string) string {
 	return (&url.URL{Scheme: "file", Path: path, RawQuery: query}).String()
 }
 
-func openStoreWriterDB(path string) (*sql.DB, error) {
+// A one-slot pool alone may replace its connection. All writer operations,
+// including setup and verification, go through this one physical connection.
+// If it dies the handle fails closed until the store is explicitly reopened.
+type storeWriter struct {
+	*sql.Conn
+	pool *sql.DB
+}
+
+func (w *storeWriter) Query(query string, args ...any) (*sql.Rows, error) {
+	return w.QueryContext(context.Background(), query, args...)
+}
+
+func (w *storeWriter) QueryRow(query string, args ...any) *sql.Row {
+	return w.QueryRowContext(context.Background(), query, args...)
+}
+
+func (w *storeWriter) Close() error {
+	return errors.Join(w.Conn.Close(), w.pool.Close())
+}
+
+func openStoreWriterDB(path string) (*storeWriter, error) {
 	uri := storeURI(path, "mode=rw&_txlock=immediate&vfs=unix")
 	db, err := sql.Open("sqlite", uri)
 	if err != nil {
 		return nil, storeError(err)
 	}
 	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-	db.SetConnMaxIdleTime(0)
-	db.SetConnMaxLifetime(0)
-	for _, pragma := range []string{`PRAGMA busy_timeout=250`, `PRAGMA trusted_schema=OFF`, `PRAGMA synchronous=FULL`, `PRAGMA max_page_count=4096`, `PRAGMA wal_autocheckpoint=128`, `PRAGMA journal_size_limit=3145728`} {
-		if _, err := db.Exec(pragma); err != nil {
-			_ = db.Close()
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		_ = db.Close()
+		return nil, storeError(err)
+	}
+	w := &storeWriter{Conn: conn, pool: db}
+	for _, pragma := range []string{`PRAGMA busy_timeout=250`, `PRAGMA trusted_schema=OFF`, `PRAGMA cache_spill=OFF`, `PRAGMA synchronous=FULL`, `PRAGMA max_page_count=4096`, `PRAGMA wal_autocheckpoint=128`, `PRAGMA journal_size_limit=3145728`} {
+		if _, err := w.ExecContext(ctx, pragma); err != nil {
+			_ = w.Close()
 			return nil, storeError(err)
 		}
 	}
-	return db, nil
+	return w, nil
 }
 
 func openStoreReaderDB(path string) (*sql.DB, error) {
@@ -476,7 +533,7 @@ func openStoreReaderDB(path string) (*sql.DB, error) {
 	return db, nil
 }
 
-func initializeFreshStore(db *sql.DB, generation string) error {
+func initializeFreshStore(db *storeWriter, generation string) error {
 	for _, pragma := range []string{
 		`PRAGMA page_size=4096`,
 		`PRAGMA auto_vacuum=INCREMENTAL`,
@@ -485,10 +542,8 @@ func initializeFreshStore(db *sql.DB, generation string) error {
 		`PRAGMA wal_autocheckpoint=128`,
 		`PRAGMA journal_size_limit=3145728`,
 		`PRAGMA synchronous=FULL`,
-		`PRAGMA busy_timeout=250`,
-		`PRAGMA trusted_schema=OFF`,
 	} {
-		if _, err := db.Exec(pragma); err != nil {
+		if _, err := db.ExecContext(context.Background(), pragma); err != nil {
 			return storeError(err)
 		}
 	}
@@ -542,10 +597,16 @@ func verifyWriterPragmas(q storeQueryer) error {
 	if err := verifyPragmaInt(q, "journal_size_limit", StoreWALSizeLimit); err != nil {
 		return err
 	}
+	if err := verifyPragmaInt(q, "busy_timeout", StoreBusyTimeoutMs); err != nil {
+		return err
+	}
+	if err := verifyPragmaInt(q, "cache_spill", 0); err != nil {
+		return err
+	}
 	return verifyPragmaInt(q, "synchronous", 2)
 }
 
-func verifyExistingWriter(db *sql.DB, generation string) error {
+func verifyExistingWriter(db *storeWriter, generation string) error {
 	if err := verifyWriterPragmas(db); err != nil {
 		return err
 	}
@@ -564,19 +625,6 @@ func verifyExistingWriter(db *sql.DB, generation string) error {
 	}
 	if meta.Revision < 0 || meta.Lost < 0 || meta.MaintenanceMs < 0 {
 		return fmt.Errorf("%w: invalid metadata", ErrCorrupt)
-	}
-	for _, pragma := range []string{
-		`PRAGMA max_page_count=4096`,
-		`PRAGMA wal_autocheckpoint=128`,
-		`PRAGMA journal_size_limit=3145728`,
-		`PRAGMA synchronous=FULL`,
-	} {
-		if _, err := db.Exec(pragma); err != nil {
-			return storeError(err)
-		}
-	}
-	if err := verifyWriterPragmas(db); err != nil {
-		return err
 	}
 	return verifyQuickCheck(db)
 }
@@ -639,22 +687,17 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) closeLocked() error {
-	if !s.readOnly && s.writer != nil && s.pendingLost > 0 {
-		// Backfill any gap counted while the store was full before closing.
-		_ = s.flushLostLocked(context.Background())
-	}
-	s.closed = true
 	if s.readOnly || s.writer == nil {
-		s.writer = nil
+		s.closed = true
 		return nil
 	}
-	db := s.writer
-	s.writer = nil
-	if _, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
-		_ = db.Close()
-		return storeError(err)
-	}
-	return db.Close()
+	ctx := context.Background()
+	flushErr := s.flushLostLocked(ctx)
+	checkpointErr := s.checkpointLocked(ctx, "TRUNCATE")
+	s.closed = true
+	err := errors.Join(flushErr, checkpointErr, s.writer.Close(), s.lifecycle.Close())
+	s.writer, s.lifecycle = nil, nil
+	return err
 }
 
 // Quarantine closes the writer and renames the closed database file set under
@@ -674,12 +717,16 @@ func (s *Store) Quarantine() (string, error) {
 			return "", err
 		}
 	}
-	return quarantineFilesLocked(s.path, s.dir)
+	return quarantineStore(s.path, s)
 }
 
 // QuarantineStore isolates a closed operational database file set. It is used
 // when a corrupt store cannot be opened.
 func QuarantineStore(path string) (string, error) {
+	return quarantineStore(path, nil)
+}
+
+func quarantineStore(path string, original *Store) (string, error) {
 	if path == "" {
 		return "", invalidf("store path required")
 	}
@@ -687,11 +734,12 @@ func QuarantineStore(path string) (string, error) {
 	if err != nil {
 		return "", invalidf("store path invalid")
 	}
-	dir := filepath.Dir(abs)
-	if err := validatePrivateStoreDir(dir); err != nil {
+	dir, err := lockStoreDir(filepath.Dir(abs), false, unix.LOCK_EX)
+	if err != nil {
 		return "", err
 	}
-	return quarantineFilesLocked(abs, dir)
+	defer dir.Close()
+	return quarantineFilesLocked(abs, dir, original)
 }
 
 // RecoverStore explicitly quarantines an existing operational file set and
@@ -707,20 +755,13 @@ func RecoverStore(path, generation string) (*Store, error) {
 	if err != nil {
 		return nil, invalidf("store path invalid")
 	}
-	if err := validatePrivateStoreDir(filepath.Dir(abs)); err != nil {
-		return nil, err
-	}
-	if _, err := os.Lstat(abs); err == nil {
-		if _, qerr := QuarantineStore(abs); qerr != nil {
-			return nil, qerr
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	if _, err := QuarantineStore(abs); err != nil && !errors.Is(err, ErrClosed) {
 		return nil, err
 	}
 	return OpenStore(abs, generation)
 }
 
-func quarantineFilesLocked(abs, dir string) (string, error) {
+func quarantineFilesLocked(abs string, dir *os.File, original *Store) (string, error) {
 	id, _, err := validateStoreRegular(abs, true)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -728,19 +769,42 @@ func quarantineFilesLocked(abs, dir string) (string, error) {
 		}
 		return "", err
 	}
-	if err := checkStoreIdentity(abs, id); err != nil {
-		return "", err
-	}
 	if err := checkStoreSidecars(abs, false); err != nil {
 		return "", err
+	}
+	// The shared writer lock was released at close. Recheck both bindings
+	// under the exclusive lock, including on a retry from a closed handle.
+	if original != nil {
+		if id != original.fileID {
+			return "", ErrGeneration
+		}
+		db, err := openStoreReaderDB(abs)
+		if err != nil {
+			return "", err
+		}
+		meta, err := readMeta(db)
+		if err := errors.Join(err, db.Close()); err != nil {
+			return "", err
+		}
+		if meta.Generation != original.generation {
+			return "", ErrGeneration
+		}
 	}
 	suffix := ".quarantine." + time.Now().UTC().Format("20060102T150405.000000000Z")
 	prefix := abs + suffix
 	for i := 1; ; i++ {
 		if _, err := os.Lstat(prefix); errors.Is(err, os.ErrNotExist) {
 			break
+		} else if err != nil {
+			return "", err
 		}
 		prefix = abs + suffix + fmt.Sprintf(".%d", i)
+	}
+	if err := checkStoreIdentity(abs, id); err != nil {
+		return "", err
+	}
+	if err := checkStoreSidecars(abs, false); err != nil {
+		return "", err
 	}
 	type move struct{ from, to string }
 	var moved []move
@@ -765,11 +829,7 @@ func quarantineFilesLocked(abs, dir string) (string, error) {
 		}
 		moved = append(moved, move{from: from, to: to})
 	}
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
-	return prefix, nil
+	return prefix, dir.Sync()
 }
 
 // Generation returns the Book migration generation this store is bound to.
@@ -826,6 +886,11 @@ func (s *Store) Snapshot(ctx context.Context, fn func(*Snapshot) error) error {
 	if closed {
 		return ErrClosed
 	}
+	lifecycle, err := lockStoreDir(s.dir, false, unix.LOCK_SH)
+	if err != nil {
+		return err
+	}
+	defer lifecycle.Close()
 	if err := checkStoreIdentity(s.path, s.fileID); err != nil {
 		return err
 	}
@@ -1250,19 +1315,7 @@ func validateSample(v meter.Sample) ([]byte, error) {
 
 // PutSample stores one raw sample at step_ms=0,bucket_ms=At.
 func (s *Store) PutSample(ctx context.Context, v meter.Sample) error {
-	if s == nil {
-		return ErrClosed
-	}
-	runs, err := validateSample(v)
-	if err != nil {
-		return err
-	}
-	return s.withWrite(ctx, func(tx *sql.Tx) (bool, error) {
-		if err := s.putSampleTx(ctx, tx, v, runs); err != nil {
-			return false, err
-		}
-		return true, nil
-	})
+	return s.PutSamples(ctx, []meter.Sample{v})
 }
 
 // PutSamples stores a bounded batch of raw samples atomically. Duplicate or
@@ -1276,6 +1329,7 @@ func (s *Store) PutSamples(ctx context.Context, vs []meter.Sample) error {
 		return invalidf("invalid sample batch size")
 	}
 	runs := make([][]byte, len(vs))
+	var estBytes int64
 	lastAt := make(map[string]int64)
 	for i := range vs {
 		raw, err := validateSample(vs[i])
@@ -1283,46 +1337,44 @@ func (s *Store) PutSamples(ctx context.Context, vs []meter.Sample) error {
 			return err
 		}
 		runs[i] = raw
+		estBytes += estimateRowBytes(len(vs[i].Machine) + len(vs[i].Role) + len(raw))
 		if prev, ok := lastAt[vs[i].Machine]; ok && vs[i].At <= prev {
 			return duplicatef("duplicate or reordered batch sample")
 		}
 		lastAt[vs[i].Machine] = vs[i].At
 	}
-	return s.withWrite(ctx, func(tx *sql.Tx) (bool, error) {
-		for i := range vs {
-			if err := s.putSampleTx(ctx, tx, vs[i], runs[i]); err != nil {
-				return false, err
+	return s.withWrite(ctx, int64(len(vs)), estBytes, func(tx *sql.Tx) (bool, error) {
+		stmt, err := tx.PrepareContext(ctx, `INSERT INTO samples(machine,bucket_ms,step_ms,at_ms,n,role,online,heartbeat_ms,total_mib,free_mib,cpu,load,disk,other,runs_json) VALUES(?,?,0,?,1,?,?,?,?,?,?,?,?,?,?)`)
+		if err != nil {
+			return false, storeError(err)
+		}
+		defer stmt.Close()
+		for i, v := range vs {
+			// The batch is strictly increasing per machine. Only its first
+			// observation needs to be compared with the persisted high-water.
+			if _, first := lastAt[v.Machine]; first {
+				var prev sql.NullInt64
+				if err := tx.QueryRowContext(ctx, `SELECT MAX(at_ms) FROM samples WHERE machine=?`, v.Machine).Scan(&prev); err != nil {
+					return false, storeError(err)
+				}
+				if prev.Valid && v.At <= prev.Int64 {
+					return false, duplicatef("duplicate or stale sample")
+				}
+				delete(lastAt, v.Machine)
+			}
+			online := 0
+			if v.Online {
+				online = 1
+			}
+			if _, err := stmt.ExecContext(ctx, v.Machine, v.At, v.At, v.Role, online, v.Heartbeat, v.Total, v.Free, v.CPU, v.Load, v.Disk, v.Other, runs[i]); err != nil {
+				if strings.Contains(strings.ToLower(err.Error()), "constraint") {
+					return false, duplicatef("duplicate sample")
+				}
+				return false, storeError(err)
 			}
 		}
 		return true, nil
 	})
-}
-
-func (s *Store) putSampleTx(ctx context.Context, tx *sql.Tx, v meter.Sample, runsJSON []byte) error {
-	var prev sql.NullInt64
-	if err := tx.QueryRowContext(ctx, `SELECT MAX(at_ms) FROM samples WHERE machine=?`, v.Machine).Scan(&prev); err != nil {
-		return storeError(err)
-	}
-	if prev.Valid && v.At <= prev.Int64 {
-		return duplicatef("duplicate or stale sample")
-	}
-	online := 0
-	if v.Online {
-		online = 1
-	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO samples(machine,bucket_ms,step_ms,at_ms,n,role,online,heartbeat_ms,total_mib,free_mib,cpu,load,disk,other,runs_json) VALUES(?,?,0,?,1,?,?,?,?,?,?,?,?,?,?)`,
-		v.Machine, v.At, v.At, v.Role, online, v.Heartbeat, v.Total, v.Free, v.CPU, v.Load, v.Disk, v.Other, runsJSON)
-	if err != nil {
-		e := storeError(err)
-		if errors.Is(e, ErrInvalid) {
-			return duplicatef("duplicate sample")
-		}
-		if strings.Contains(strings.ToLower(err.Error()), "constraint") {
-			return duplicatef("duplicate sample")
-		}
-		return e
-	}
-	return nil
 }
 
 // AddHeartbeat coalesces one daemon/project heartbeat into its 5-minute bucket.
@@ -1344,7 +1396,7 @@ func (s *Store) AddHeartbeatN(ctx context.Context, project string, atMs, n int64
 	if err := validateCount(n); err != nil {
 		return err
 	}
-	return s.withWrite(ctx, func(tx *sql.Tx) (bool, error) {
+	return s.withWrite(ctx, n, estimateRowBytes(len(project)), func(tx *sql.Tx) (bool, error) {
 		if err := addCounterTx(ctx, tx, "heartbeats", "project", project, atMs, n); err != nil {
 			return false, err
 		}
@@ -1372,7 +1424,7 @@ func (s *Store) AddLeaseHeartbeatN(ctx context.Context, leaseRef string, atMs, n
 	if err := validateCount(n); err != nil {
 		return err
 	}
-	return s.withWrite(ctx, func(tx *sql.Tx) (bool, error) {
+	return s.withWrite(ctx, n, estimateRowBytes(len(leaseRef)), func(tx *sql.Tx) (bool, error) {
 		if err := addCounterTx(ctx, tx, "lease_heartbeats", "lease_ref", leaseRef, atMs, n); err != nil {
 			return false, err
 		}
@@ -1404,7 +1456,7 @@ func (s *Store) AddReconcileTickN(ctx context.Context, project string, atMs, liv
 	if live < 0 || live > storeMaxTimestamp {
 		return invalidf("invalid live count")
 	}
-	return s.withWrite(ctx, func(tx *sql.Tx) (bool, error) {
+	return s.withWrite(ctx, n, estimateRowBytes(len(project)), func(tx *sql.Tx) (bool, error) {
 		var maxAt sql.NullInt64
 		if err := tx.QueryRowContext(ctx, `SELECT MAX(at_ms) FROM reconcile_ticks WHERE project=?`, project).Scan(&maxAt); err != nil {
 			return false, storeError(err)
@@ -1517,7 +1569,7 @@ func (s *Store) PutSubscription(ctx context.Context, seat string, atMs int64, re
 	if remaining != nil {
 		rem = *remaining
 	}
-	return s.withWrite(ctx, func(tx *sql.Tx) (bool, error) {
+	return s.withWrite(ctx, 1, estimateRowBytes(len(seat)+len(status)+len(mac)), func(tx *sql.Tx) (bool, error) {
 		var prevAt int64
 		err := tx.QueryRowContext(ctx, `SELECT at_ms FROM subscriptions WHERE seat=?`, seat).Scan(&prevAt)
 		switch {
@@ -1567,7 +1619,7 @@ func (s *Store) PutQuotaSnapshot(ctx context.Context, seat string, atMs int64, r
 		rem = *remaining
 	}
 	bucket := floorBucket(atMs)
-	return s.withWrite(ctx, func(tx *sql.Tx) (bool, error) {
+	return s.withWrite(ctx, 1, estimateRowBytes(len(seat)+len(status)), func(tx *sql.Tx) (bool, error) {
 		var maxAt sql.NullInt64
 		if err := tx.QueryRowContext(ctx, `SELECT MAX(at_ms) FROM quota_snapshots WHERE seat=?`, seat).Scan(&maxAt); err != nil {
 			return false, storeError(err)
@@ -1600,7 +1652,13 @@ func (s *Store) PutQuota(ctx context.Context, seat string, atMs int64, remaining
 	return s.PutQuotaSnapshot(ctx, seat, atMs, remaining, status)
 }
 
-func (s *Store) withWrite(ctx context.Context, fn func(*sql.Tx) (bool, error)) error {
+// Allow for the record header, scalar columns, leaf and sibling pages, a
+// parent split and pointer-map changes, in addition to variable-size data.
+func estimateRowBytes(payload int) int64 {
+	return int64(payload) + 256 + 6*StorePageSize
+}
+
+func (s *Store) withWrite(ctx context.Context, weight, estBytes int64, fn func(*sql.Tx) (bool, error)) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1615,27 +1673,27 @@ func (s *Store) withWrite(ctx context.Context, fn func(*sql.Tx) (bool, error)) e
 	if s.readOnly || s.writer == nil {
 		return ErrReadOnly
 	}
-	if s.needsMaintenanceLocked() {
-		if err := s.maintainLocked(ctx); err != nil && !errors.Is(err, ErrFull) {
-			return err
-		}
-	}
-	if err := s.admitLocked(); err != nil {
-		if errors.Is(err, ErrFull) {
-			s.pendingLost++
-			s.noteAlertLocked()
-			_ = s.flushLostLocked(ctx)
-		}
+	main, wal, shm, err := s.storeSizesLocked()
+	if err != nil {
 		return err
 	}
-	if err := checkStoreIdentity(s.path, s.fileID); err != nil {
+	growth, walGrowth := writeHeadroom(estBytes)
+	switch {
+	case main >= s.highWaterMain || wal >= s.highWaterWAL:
+		err = s.maintainLocked(ctx, false)
+	case wal > 0 && (wal+walGrowth > s.maxWALBytes || main+growth+wal+walGrowth+shm > s.maxTotalBytes):
+		// A large batch may need a checkpoint even below high water.
+		err = s.checkpointLocked(ctx, "TRUNCATE")
+	}
+	// A pinned snapshot may prevent truncation. Never assume that space
+	// was reclaimed: admission checks the actual sizes under BEGIN IMMEDIATE.
+	if err != nil && !errors.Is(err, ErrBusy) && !errors.Is(err, ErrFull) {
 		return err
 	}
-	err := s.runTxLocked(ctx, false, fn)
+	err = s.runTxLocked(ctx, false, estBytes, fn)
 	if errors.Is(err, ErrFull) {
-		s.pendingLost++
+		s.pendingLost += weight
 		s.noteAlertLocked()
-		_ = s.flushLostLocked(ctx)
 	}
 	return err
 }
@@ -1647,43 +1705,45 @@ func (s *Store) noteAlertLocked() {
 	}
 }
 
-func (s *Store) runTxLocked(ctx context.Context, maintenance bool, fn func(*sql.Tx) (bool, error)) error {
+func (s *Store) runTxLocked(ctx context.Context, maintenance bool, estBytes int64, fn func(*sql.Tx) (bool, error)) error {
+	if err := checkStoreIdentity(s.path, s.fileID); err != nil {
+		return err
+	}
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
 		return storeError(err)
 	}
-	changed, err := fn(tx)
+	defer tx.Rollback()
+	meta, err := readMeta(tx)
 	if err != nil {
-		_ = tx.Rollback()
 		return err
 	}
-	lost := int64(0)
-	if !changed {
-		if s.pendingLost > 0 {
-			lost = s.pendingLost
-			changed = true
-		} else {
-			_ = tx.Rollback()
-			return nil
-		}
-	} else if s.pendingLost > 0 {
-		lost = s.pendingLost
+	if meta.Generation != s.generation {
+		return ErrGeneration
 	}
-	if changed {
-		if err := s.bumpMetaTx(ctx, tx, maintenance, lost); err != nil {
-			_ = tx.Rollback()
+	if !maintenance {
+		if err := s.admitLocked(tx, estBytes, false); err != nil {
 			return err
 		}
-		if err := tx.Commit(); err != nil {
-			return storeError(err)
-		}
-		if lost > 0 {
-			s.pendingLost -= lost
-		}
-		if s.walBytesExceeded() {
-			_ = s.checkpointLocked(ctx, "TRUNCATE")
+	}
+	changed, err := fn(tx)
+	if err != nil || !changed {
+		return err
+	}
+	if err := s.bumpMetaTx(ctx, tx, maintenance, s.pendingLost); err != nil {
+		return err
+	}
+	if maintenance {
+		// With cache_spill disabled, no frames escape before commit. Use
+		// the resulting page count so a full main file can still shrink.
+		if err := s.admitLocked(tx, estBytes, true); err != nil {
+			return err
 		}
 	}
+	if err := tx.Commit(); err != nil {
+		return storeError(err)
+	}
+	s.pendingLost = 0
 	return nil
 }
 
@@ -1695,9 +1755,9 @@ func (s *Store) bumpMetaTx(ctx context.Context, tx *sql.Tx, maintenance bool, lo
 	var res sql.Result
 	var err error
 	if maintenance {
-		res, err = tx.ExecContext(ctx, `UPDATE telemetry_meta SET revision=revision+1,lost=lost+?,maintenance_ms=? WHERE singleton=1`, lost, nowMs)
+		res, err = tx.ExecContext(ctx, `UPDATE telemetry_meta SET revision=revision+1,lost=lost+?,maintenance_ms=? WHERE singleton=1 AND generation=?`, lost, nowMs, s.generation)
 	} else {
-		res, err = tx.ExecContext(ctx, `UPDATE telemetry_meta SET revision=revision+1,lost=lost+? WHERE singleton=1`, lost)
+		res, err = tx.ExecContext(ctx, `UPDATE telemetry_meta SET revision=revision+1,lost=lost+? WHERE singleton=1 AND generation=?`, lost, s.generation)
 	}
 	if err != nil {
 		return storeError(err)
@@ -1707,38 +1767,18 @@ func (s *Store) bumpMetaTx(ctx context.Context, tx *sql.Tx, maintenance bool, lo
 		return storeError(err)
 	}
 	if n != 1 {
-		return fmt.Errorf("%w: metadata update affected %d rows", ErrCorrupt, n)
+		return ErrGeneration
 	}
 	return nil
 }
 
 func (s *Store) flushLostLocked(ctx context.Context) error {
-	if s.pendingLost <= 0 || s.writer == nil || s.closed {
+	if s.pendingLost <= 0 {
 		return nil
 	}
-	lost := s.pendingLost
-	tx, err := s.writer.BeginTx(ctx, nil)
-	if err != nil {
-		return storeError(err)
-	}
-	res, err := tx.ExecContext(ctx, `UPDATE telemetry_meta SET revision=revision+1,lost=lost+? WHERE singleton=1`, lost)
-	if err != nil {
-		_ = tx.Rollback()
-		return storeError(err)
-	}
-	n, err := res.RowsAffected()
-	if err != nil || n != 1 {
-		_ = tx.Rollback()
-		if err != nil {
-			return storeError(err)
-		}
-		return fmt.Errorf("%w: metadata update affected %d rows", ErrCorrupt, n)
-	}
-	if err := tx.Commit(); err != nil {
-		return storeError(err)
-	}
-	s.pendingLost -= lost
-	return nil
+	return s.runTxLocked(ctx, false, StorePageSize, func(*sql.Tx) (bool, error) {
+		return true, nil // only the generation-guarded metadata update
+	})
 }
 
 func (s *Store) storeSizesLocked() (main, wal, shm int64, err error) {
@@ -1778,45 +1818,52 @@ func (s *Store) needsMaintenanceLocked() bool {
 	return main >= s.highWaterMain || wal >= s.highWaterWAL
 }
 
-func (s *Store) walBytesExceeded() bool {
-	_, wal, _, err := s.storeSizesLocked()
-	return err == nil && wal >= s.highWaterWAL
+func writeHeadroom(estBytes int64) (main, wal int64) {
+	dirtyPages := (estBytes + StorePageSize - 1) / StorePageSize
+	// WAL file header, per-frame headers and a reserve for metadata,
+	// root/allocator pages and tree rebalancing shared by the transaction.
+	return dirtyPages * StorePageSize, 32 + (dirtyPages+8)*(StorePageSize+24)
 }
 
-func (s *Store) admitLocked() error {
+// Admission is serialized across processes by the immediate write transaction.
+// The main file's stat can lag page_count until the next WAL checkpoint. Count
+// both the future main size and the WAL, without assuming any frame reuse.
+func (s *Store) admitLocked(tx *sql.Tx, estBytes int64, maintenance bool) error {
 	main, wal, shm, err := s.storeSizesLocked()
 	if err != nil {
 		return err
 	}
-	if main > s.maxMainBytes || wal > s.maxWALBytes || shm > s.maxAuxBytes || main+wal+shm > s.maxTotalBytes {
-		return ErrFull
+	var pages int64
+	if err := tx.QueryRow(`PRAGMA page_count`).Scan(&pages); err != nil {
+		return storeError(err)
 	}
-	headroom := int64(2 * StorePageSize)
-	if main+headroom > s.maxMainBytes || wal+4*headroom > s.maxWALBytes || main+wal+shm+5*headroom > s.maxTotalBytes {
+	main = max(main, pages*StorePageSize)
+	growth, walGrowth := writeHeadroom(estBytes)
+	if !maintenance {
+		main += growth
+	}
+	wal += walGrowth
+	if main > s.maxMainBytes || wal > s.maxWALBytes || shm > s.maxAuxBytes || main+wal+shm > s.maxTotalBytes {
 		return ErrFull
 	}
 	return nil
 }
 
 func (s *Store) checkpointLocked(ctx context.Context, mode string) error {
+	if err := checkStoreIdentity(s.path, s.fileID); err != nil {
+		return err
+	}
 	switch mode {
 	case "PASSIVE", "FULL", "RESTART", "TRUNCATE":
 	default:
 		return invalidf("invalid checkpoint mode")
 	}
-	rows, err := s.writer.QueryContext(ctx, `PRAGMA wal_checkpoint(`+mode+`)`)
-	if err != nil {
+	var busy, logFrames, checkpointed int
+	if err := s.writer.QueryRowContext(ctx, `PRAGMA wal_checkpoint(`+mode+`)`).Scan(&busy, &logFrames, &checkpointed); err != nil {
 		return storeError(err)
 	}
-	defer rows.Close()
-	if rows.Next() {
-		var busy, logFrames, checkpointed int
-		if err := rows.Scan(&busy, &logFrames, &checkpointed); err != nil {
-			return storeError(err)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return storeError(err)
+	if busy != 0 {
+		return ErrBusy
 	}
 	return nil
 }
@@ -1842,15 +1889,14 @@ func (s *Store) Maintain(ctx context.Context) error {
 	if s.readOnly || s.writer == nil {
 		return ErrReadOnly
 	}
-	return s.maintainLocked(ctx)
+	return s.maintainLocked(ctx, true)
 }
 
-func (s *Store) maintainLocked(ctx context.Context) error {
-	if err := checkStoreIdentity(s.path, s.fileID); err != nil {
+func (s *Store) maintainLocked(ctx context.Context, standalone bool) error {
+	if err := s.checkpointLocked(ctx, "TRUNCATE"); err != nil {
 		return err
 	}
 	nowMs := s.now().UnixMilli()
-	changed := false
 	for i := 0; i < storeMaintenanceTx; i++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1862,7 +1908,6 @@ func (s *Store) maintainLocked(ctx context.Context) error {
 		if !did {
 			break
 		}
-		changed = true
 	}
 	for i := 0; i < storeMaintenanceTx; i++ {
 		if err := ctx.Err(); err != nil {
@@ -1875,21 +1920,9 @@ func (s *Store) maintainLocked(ctx context.Context) error {
 		if !did {
 			break
 		}
-		changed = true
 	}
-	_ = s.checkpointLocked(ctx, "TRUNCATE")
-	for i := 0; i < 8; i++ {
-		if _, err := s.writer.ExecContext(ctx, `PRAGMA incremental_vacuum(128)`); err != nil {
-			return storeError(err)
-		}
-		var free int64
-		if err := s.writer.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&free); err != nil {
-			return storeError(err)
-		}
-		if free == 0 {
-			break
-		}
-		changed = true
+	if err := s.vacuumLocked(ctx); err != nil {
+		return err
 	}
 	if s.needsMaintenanceLocked() {
 		for i := 0; i < storeMaintenanceTx; i++ {
@@ -1900,34 +1933,42 @@ func (s *Store) maintainLocked(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			if !did {
-				break
-			}
-			changed = true
-			if !s.needsMaintenanceLocked() {
+			if !did || !s.needsMaintenanceLocked() {
 				break
 			}
 		}
-		_ = s.checkpointLocked(ctx, "TRUNCATE")
-		for i := 0; i < 8; i++ {
-			if _, err := s.writer.ExecContext(ctx, `PRAGMA incremental_vacuum(128)`); err != nil {
-				return storeError(err)
-			}
-			var free int64
-			if err := s.writer.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&free); err != nil {
-				return storeError(err)
-			}
-			if free == 0 {
-				break
-			}
-		}
-	}
-	if s.pendingLost > 0 {
-		if err := s.flushLostLocked(ctx); err != nil {
+		if err := s.vacuumLocked(ctx); err != nil {
 			return err
 		}
 	}
-	_ = changed
+	// Inline maintenance must not turn a refused observation into a
+	// standalone commit. Actual maintenance mutations backfill in runTxLocked.
+	if standalone {
+		return s.flushLostLocked(ctx)
+	}
+	return nil
+}
+
+func (s *Store) vacuumLocked(ctx context.Context) error {
+	if err := s.checkpointLocked(ctx, "TRUNCATE"); err != nil {
+		return err
+	}
+	for i := 0; i < 8; i++ {
+		var free int64
+		err := s.runTxLocked(ctx, true, 3*storeVacuumBatch*StorePageSize, func(tx *sql.Tx) (bool, error) {
+			if err := tx.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&free); err != nil {
+				return false, storeError(err)
+			}
+			if free == 0 {
+				return false, nil
+			}
+			_, err := tx.ExecContext(ctx, `PRAGMA incremental_vacuum(128)`)
+			return true, storeError(err)
+		})
+		if err != nil || free <= storeVacuumBatch {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -1941,7 +1982,9 @@ func (s *Store) compactOnceLocked(ctx context.Context, nowMs int64) (bool, error
 		return false, nil
 	}
 	var did bool
-	err := s.runTxLocked(ctx, true, func(tx *sql.Tx) (bool, error) {
+	// Each input can remove a raw row and create a distinct aggregate.
+	estBytes := storeCompactBatch * (estimateRowBytes(storeMaxRunsJSON) + estimateRowBytes(128))
+	err := s.runTxLocked(ctx, true, estBytes, func(tx *sql.Tx) (bool, error) {
 		rows, err := tx.QueryContext(ctx, `SELECT machine,bucket_ms,at_ms,n,role,online,heartbeat_ms,total_mib,free_mib,cpu,load,disk,other FROM samples WHERE step_ms=0 AND at_ms<? ORDER BY at_ms,machine LIMIT ?`, cutoffBucket, storeCompactBatch)
 		if err != nil {
 			return false, storeError(err)
@@ -2060,7 +2103,8 @@ func (s *Store) compactOnceLocked(ctx context.Context, nowMs int64) (bool, error
 				if prevN <= 0 || prevAt < 0 || prevTotal <= 0 || prevFree < 0 || prevFree > prevTotal {
 					return false, fmt.Errorf("%w: invalid compacted row", ErrCorrupt)
 				}
-				newN, err := checkedAddCount(prevN, g.n)
+				var newN int64
+				newN, err = checkedAddCount(prevN, g.n)
 				if err != nil {
 					return false, err
 				}
@@ -2115,7 +2159,8 @@ func (s *Store) deleteExpiredOnceLocked(ctx context.Context, nowMs int64) (bool,
 		`DELETE FROM quota_snapshots WHERE (seat,bucket_ms) IN (SELECT seat,bucket_ms FROM quota_snapshots WHERE at_ms<? ORDER BY seat,bucket_ms LIMIT ?)`,
 	}
 	var did bool
-	err := s.runTxLocked(ctx, true, func(tx *sql.Tx) (bool, error) {
+	estBytes := storeDeleteBatch * (estimateRowBytes(storeMaxRunsJSON) + int64(len(queries)-1)*estimateRowBytes(256))
+	err := s.runTxLocked(ctx, true, estBytes, func(tx *sql.Tx) (bool, error) {
 		for _, q := range queries {
 			res, err := tx.ExecContext(ctx, q, cutoff, storeDeleteBatch)
 			if err != nil {
@@ -2136,7 +2181,7 @@ func (s *Store) deleteExpiredOnceLocked(ctx context.Context, nowMs int64) (bool,
 
 func (s *Store) shedRunsOnceLocked(ctx context.Context) (bool, error) {
 	var did bool
-	err := s.runTxLocked(ctx, true, func(tx *sql.Tx) (bool, error) {
+	err := s.runTxLocked(ctx, true, storeShedBatch*estimateRowBytes(storeMaxRunsJSON), func(tx *sql.Tx) (bool, error) {
 		res, err := tx.ExecContext(ctx, `UPDATE samples SET runs_json=? WHERE (machine,step_ms,bucket_ms) IN (SELECT machine,step_ms,bucket_ms FROM samples WHERE runs_json!=? ORDER BY machine,step_ms,bucket_ms LIMIT ?)`, []byte(`{}`), []byte(`{}`), storeShedBatch)
 		if err != nil {
 			return false, storeError(err)

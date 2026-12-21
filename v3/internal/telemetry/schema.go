@@ -118,7 +118,7 @@ func verifyStoreSchema(q storeQueryer) error {
 		return fmt.Errorf("%w: unsupported schema version %d", ErrCorrupt, version)
 	}
 
-	rows, err := q.Query(`SELECT type,name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name`)
+	rows, err := q.Query(`SELECT type,name,sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name`)
 	if err != nil {
 		return storeError(err)
 	}
