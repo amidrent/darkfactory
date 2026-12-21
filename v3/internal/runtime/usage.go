@@ -555,6 +555,7 @@ type sessionClaims struct {
 	last  usage.Record
 	found bool
 	size  int
+	fresh bool
 }
 
 func (c usageCapture) lockClaims(create bool) (*sessionClaims, error) {
@@ -574,7 +575,7 @@ func (c usageCapture) lockClaims(create bool) (*sessionClaims, error) {
 	if err != nil {
 		return nil, usage.ErrUntrusted
 	}
-	claims := &sessionClaims{File: os.NewFile(uintptr(fd), path)}
+	claims := &sessionClaims{File: os.NewFile(uintptr(fd), path), fresh: fresh}
 	// A competing reservation loses immediately. Give the first creator,
 	// readers and the sealing writer bounded time to finish a short index I/O
 	// race. Never hold this lock while waiting for the exporter.
@@ -618,12 +619,33 @@ func (s *sessionClaims) read(c usageCapture, fresh bool) error {
 	return nil
 }
 
-func (c usageCapture) reserve() error {
+// discardFresh unlinks an empty claim file created by this reservation while
+// its exclusive lock is still held. Never remove an existing claim file.
+func (s *sessionClaims) discardFresh() {
+	if !s.fresh {
+		return
+	}
+	if err := os.Remove(s.Name()); err != nil {
+		return
+	}
+	if d, err := os.Open(filepath.Dir(s.Name())); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+}
+
+func (c usageCapture) reserve() (err error) {
 	claims, err := c.lockClaims(true)
 	if err != nil {
 		return err
 	}
 	defer claims.Close()
+	written := false
+	defer func() {
+		if err != nil && !written {
+			claims.discardFresh()
+		}
+	}()
 	scope := c.open.Scope
 	if claims.found {
 		return usage.ErrScope
@@ -648,8 +670,16 @@ func (c usageCapture) reserve() error {
 	if err := saveUsage(c.path()+".meta", c.open); err != nil {
 		return err
 	}
-	if _, err := claims.Write(append(line, '\n')); err != nil {
+	buf := append(line, '\n')
+	n, err := claims.Write(buf)
+	if n > 0 {
+		written = true
+	}
+	if err != nil {
 		return err
+	}
+	if n != len(buf) {
+		return io.ErrShortWrite
 	}
 	return claims.Sync()
 }

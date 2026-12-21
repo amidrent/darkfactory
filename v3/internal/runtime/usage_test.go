@@ -401,6 +401,101 @@ func TestUsageSessionResume(t *testing.T) {
 	}
 }
 
+func TestUsageFailedReservationCleansFreshClaim(t *testing.T) {
+	for _, resumed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("resumed=%t", resumed), func(t *testing.T) {
+			opens := map[string]int{}
+			prefixes := map[string][]byte{}
+			e := usageTestHost(t, func(p *usagePacket, signer *usage.Signer) []byte {
+				if p.Op == "open" {
+					opens[p.Scope.RunID]++
+					switch p.Scope.RunID {
+					case "dup":
+						if opens["dup"] == 1 {
+							p.Scope.Session = "seed-session"
+						} else if resumed {
+							p.Scope.Session = "reused-session"
+						} else {
+							p.Scope.Session = "fresh-session"
+						}
+					default:
+						if resumed {
+							p.Scope.Session = "reused-session"
+						} else {
+							p.Scope.Session = "fresh-session"
+						}
+					}
+					prefix := prefixes[p.Scope.Session]
+					p.Scope.StartOffset, p.PrefixSHA256 = int64(len(prefix)), usageDigest(prefix)
+					return nil
+				}
+				prefix := prefixes[p.Scope.Session]
+				if len(prefix) == 0 {
+					data := usageJSONL(p, signer)
+					prefixes[p.Scope.Session] = append([]byte(nil), data...)
+					return data
+				}
+				_, line, _ := bytes.Cut(usageJSONL(p, signer), []byte{'\n'})
+				line = bytes.Replace(line, []byte(`"id":"a"`), []byte(`"id":"`+p.Scope.RunID+`"`), 1)
+				prefixes[p.Scope.Session] = append(prefix, line...)
+				return prefixes[p.Scope.Session]
+			})
+			open := func(id string) (*usageCapture, error) {
+				j := Job{Seat: Seat{"pi", "openai", "gpt-6.3-astra"}, ID: id, Task: "T9", Role: "worker", Tree: t.TempDir(), Profile: book.ProfileFeature, Effort: "persistent"}
+				tk := usageTicket(t, j, Interactive{Machine: "external", ExternalSandbox: true})
+				return startUsage(t.Context(), tk, t.TempDir())
+			}
+			session := "fresh-session"
+			if resumed {
+				session = "reused-session"
+				base, err := open("base")
+				usageMust(t, err)
+				if _, err := base.seal(binding{"tbase", 1}); err != nil {
+					t.Fatal(err)
+				}
+				var r usage.Record
+				usageMust(t, readPrivate(base.path(), usageSidecarMax, &r))
+				time.Sleep(time.Until(time.UnixMilli(r.Scope.EndMS + 2)))
+			}
+			// Seed an existing .usage.meta under the ID reused below without
+			// creating the target session's claim file.
+			seed, err := open("dup")
+			usageMust(t, err)
+			if seed == nil {
+				t.Fatal("seed reservation missing")
+			}
+			claim := filepath.Join(e.dir, "session-"+usageHash([2]string{"pi", session}))
+			var before []byte
+			if resumed {
+				before, err = os.ReadFile(claim)
+				usageMust(t, err)
+			} else if _, err := os.Stat(claim); !os.IsNotExist(err) {
+				t.Fatalf("fresh session claim unexpectedly exists: %v", err)
+			}
+			if c, err := open("dup"); c != nil || !errors.Is(err, usage.ErrUntrusted) {
+				t.Fatalf("reused run ID accepted or failed wrongly: %v, %v", c, err)
+			}
+			if resumed {
+				after, err := os.ReadFile(claim)
+				usageMust(t, err)
+				if !bytes.Equal(after, before) {
+					t.Fatal("failed reservation corrupted existing claim file")
+				}
+			} else if _, err := os.Stat(claim); !os.IsNotExist(err) {
+				t.Fatalf("failed reservation left fresh claim file behind: %v", err)
+			}
+			valid, err := open("valid")
+			usageMust(t, err)
+			if valid == nil {
+				t.Fatal("subsequent valid reservation missing")
+			}
+			if _, err := valid.seal(binding{"tvalid", 2}); err != nil {
+				t.Fatalf("subsequent valid reservation could not seal: %v", err)
+			}
+		})
+	}
+}
+
 func TestUsageUnsupportedRouteRecovery(t *testing.T) {
 	e := usageTestHost(t, usageJSONL)
 	g, j := cliJob(t, Seat{"devin", "devin", "swe-2.1"}, "worker")
