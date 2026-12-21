@@ -13,21 +13,57 @@ function chunk(type, data) {
   return Buffer.concat([uint32(data.length), payload, uint32(crc32(payload))]);
 }
 
-// Sample the three bands of public/icons/icon.svg in its 64-unit coordinate
-// system. The right edge is a semicircle; the left edge has a 1:3 slope.
-function inMark(x, y) {
-  const dy = Math.abs(y - 32);
-  return (
-    (dy <= 4 || (dy >= 10 && dy <= 18)) &&
-    x >= 20 - (y - 14) / 3 &&
-    (x <= 35 || (x - 35) ** 2 + dy ** 2 <= 18 ** 2)
-  );
+// The source deliberately uses only round polylines and discs. Read their
+// coordinates from the same SVG the shell uses, without a native SVG renderer.
+const svg = await readFile("public/icons/icon.svg", "utf8");
+const [, left, top, width, height] = svg.match(/viewBox="(-?\d+) (-?\d+) (\d+) (\d+)"/).map(Number);
+const centerX = left + width / 2;
+const centerY = top + height / 2;
+const rgb = Buffer.from(svg.match(/<rect [^>]*fill="#([a-f\d]{6})"/i)[1], "hex");
+const radius = Number(svg.match(/stroke-width="([\d.]+)"/)[1]) / 2;
+const nodes = [...svg.matchAll(/<circle cx="([\d.]+)" cy="([\d.]+)" r="([\d.]+)"/g)].map(
+  ([, x, y, r]) => ({ x: Number(x), y: Number(y), r: Number(r) }),
+);
+const edges = [];
+for (const [, points] of svg.matchAll(/<polyline points="([\d., ]+)"/g)) {
+  const vertices = points
+    .trim()
+    .split(/\s+/)
+    .map((pair) => pair.split(",").map(Number));
+  for (let i = 1; i < vertices.length; i++) {
+    const [x, y] = vertices[i - 1];
+    const dx = vertices[i][0] - x;
+    const dy = vertices[i][1] - y;
+    edges.push({ x, y, dx, dy, lengthSquared: dx * dx + dy * dy });
+  }
+}
+if (
+  width !== height ||
+  nodes.length !== 3 ||
+  edges.length !== 6 ||
+  !svg.includes('fill="#ffffff"') ||
+  !svg.includes('stroke="#ffffff"')
+) {
+  throw new Error("Expected the square L1 DAG with three nodes and six white segments");
 }
 
-function png(size, scale) {
-  const rgb = [37, 88, 212];
+function inMark(x, y) {
+  for (const node of nodes) {
+    if ((x - node.x) ** 2 + (y - node.y) ** 2 <= node.r ** 2) return true;
+  }
+  // Distance to a finite segment gives round caps and joins at both ends.
+  for (const edge of edges) {
+    const u = x - edge.x;
+    const v = y - edge.y;
+    const t = Math.max(0, Math.min(1, (u * edge.dx + v * edge.dy) / edge.lengthSquared));
+    if ((u - t * edge.dx) ** 2 + (v - t * edge.dy) ** 2 <= radius ** 2) return true;
+  }
+  return false;
+}
+
+function png(size, maskable) {
   const pixels = Buffer.alloc((size * 3 + 1) * size);
-  const unit = 64 / (size * scale);
+  const unit = width / (size * (maskable ? 0.8 : 1));
   for (let y = 0; y < size; y++) {
     let pos = y * (size * 3 + 1) + 1; // each scanline starts with filter 0
     for (let x = 0; x < size; x++) {
@@ -36,13 +72,16 @@ function png(size, scale) {
         for (let i = 0; i < 4; i++) {
           if (
             inMark(
-              32 + (x - size / 2 + (i + 0.5) / 4) * unit,
-              32 + (y - size / 2 + (j + 0.5) / 4) * unit,
+              centerX + (x - size / 2 + (i + 0.5) / 4) * unit,
+              centerY + (y - size / 2 + (j + 0.5) / 4) * unit,
             )
           )
             coverage++;
         }
       }
+      // Include antialiased pixels when checking the manifest's safe circle.
+      if (maskable && coverage && Math.hypot(x + 0.5 - size / 2, y + 0.5 - size / 2) > 0.4 * size)
+        throw new Error("L1 mark exceeds the maskable icon safe zone");
       for (const channel of rgb)
         pixels[pos++] = Math.round(channel + ((255 - channel) * coverage) / 16);
     }
@@ -55,13 +94,13 @@ function png(size, scale) {
   ]);
 }
 
-for (const [name, size, scale] of [
-  ["icon-192", 192, 1],
-  ["icon-512", 512, 1],
-  ["icon-maskable-512", 512, 0.8],
-  ["apple-touch-icon", 180, 1],
+for (const [name, size, maskable] of [
+  ["icon-192", 192, false],
+  ["icon-512", 512, false],
+  ["icon-maskable-512", 512, true],
+  ["apple-touch-icon", 180, false],
 ]) {
-  await writeFile(`dist/icons/${name}.png`, png(size, scale));
+  await writeFile(`dist/icons/${name}.png`, png(size, maskable));
 }
 
 // Precache only this build, so a first visit already works offline. Never

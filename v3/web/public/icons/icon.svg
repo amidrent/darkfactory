@@ -1,4 +1,17 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" fill="#2558D4"/>
-  <path fill="#FFFFFF" d="M20 14H35A18 18 0 0 1 49.97 22H17.33Z M16 28H52.55A18 18 0 0 1 52.55 36H13.33Z M12 42H49.97A18 18 0 0 1 35 50H9.33Z"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-6 -6 48 48">
+  <rect x="-6" y="-6" width="48" height="48" fill="#164bc1"/>
+  <g id="dag" fill="#ffffff">
+    <g fill="none" stroke="#ffffff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round">
+      <polyline points="6,18 17,7 26,7"/>
+      <polyline points="6,18 17,29 29,18"/>
+      <polyline points="23,18 29,18 29,24"/>
+    </g>
+    <circle cx="6" cy="18" r="4.6"/>
+    <circle cx="17" cy="29" r="4"/>
+    <circle cx="28" cy="7" r="4.5"/>
+  </g>
+  <!-- The shell uses the 36-unit mark without the launcher's padding or tile. -->
+  <mask id="mark" maskContentUnits="objectBoundingBox">
+    <use href="#dag" transform="scale(0.027777778)"/>
+  </mask>
 </svg>
