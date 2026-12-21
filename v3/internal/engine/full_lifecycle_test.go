@@ -50,6 +50,34 @@ func localBareGit(dir string, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+// Every publishing fixture gets a disposable file-only remote seeded at its verified base.
+func newBareRemote(t *testing.T, repo, branch, base string) *bareRemoteTransport {
+	t.Helper()
+	b := &bareRemoteTransport{repo: repo, bareRemote: filepath.Join(t.TempDir(), "remote.git"), branch: branch}
+	if _, err := localBareGit(repo, "init", "--bare", "-b", branch, b.bareRemote); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.push(base); err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func (b *bareRemoteTransport) push(sha string) (string, error) {
+	if b == nil {
+		return "", book.ErrDenied
+	}
+	ref := "refs/heads/" + b.branch
+	if _, err := localBareGit(b.repo, "push", b.bareRemote, sha+":"+ref); err != nil {
+		return "", err
+	}
+	out, err := localBareGit(b.repo, "ls-remote", "--exit-code", b.bareRemote, ref)
+	if err != nil || out != sha+"\t"+ref {
+		return "", book.ErrDenied
+	}
+	return sha, nil
+}
+
 func (b *bareRemoteTransport) Step(_ context.Context, stage, sha string) (string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -57,14 +85,7 @@ func (b *bareRemoteTransport) Step(_ context.Context, stage, sha string) (string
 	ref := "refs/heads/" + b.branch
 	switch stage {
 	case "push":
-		if _, err := localBareGit(b.repo, "push", b.bareRemote, sha+":"+ref); err != nil {
-			return "", err
-		}
-		out, err := localBareGit(b.repo, "ls-remote", "--exit-code", b.bareRemote, ref)
-		if err != nil || !strings.HasPrefix(strings.TrimSpace(out), sha+"\t"+ref) {
-			return "", book.ErrDenied
-		}
-		return sha, nil
+		return b.push(sha)
 	case "ci":
 		return sha, nil
 	case "deploy":
@@ -229,9 +250,8 @@ func TestFullFactoryDAGReworkAndReleaseRollback(t *testing.T) {
 	t.Setenv("HOME", root)
 
 	repo := filepath.Join(root, "repo")
-	bareRemote := filepath.Join(root, "remote.git")
 	treesRoot := filepath.Join(root, "trees")
-	for _, dir := range []string{repo, bareRemote, treesRoot} {
+	for _, dir := range []string{repo, treesRoot} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -246,7 +266,6 @@ func TestFullFactoryDAGReworkAndReleaseRollback(t *testing.T) {
 		return out
 	}
 
-	git(bareRemote, "init", "--bare", "--initial-branch=main")
 	git(repo, "init", "-b", "main")
 	l1Script := `
 const test = require('node:test');
@@ -263,9 +282,8 @@ test('l1_gate', () => {
 	git(repo, "add", ".")
 	git(repo, "commit", "-m", "initial base")
 	baseSHA := git(repo, "rev-parse", "HEAD")
-	if _, err := localBareGit(repo, "push", bareRemote, baseSHA+":refs/heads/main"); err != nil {
-		t.Fatal(err)
-	}
+	transport := newBareRemote(t, repo, "main", baseSHA)
+	bareRemote := transport.bareRemote
 
 	b, err := book.Open(filepath.Join(root, "store", "book.db"))
 	if err != nil {
@@ -275,18 +293,18 @@ test('l1_gate', () => {
 
 	// Seed multi-task DAG: T01 -> (T02 || T03) -> T04 (release fan-in).
 	err = b.Change(0, "intake", func(x *book.Tx) error {
-		x.Put(book.Project{ID: "lab", Name: "Lab", Rank: 1, Slots: 3, Push: true, Base: "main", DefaultProfile: book.ProfileFeature})
-		req, e := x.IntakeWithProfile("lab", "Full DAG + Rework + Release Rollback Proof", "Verified in Book with rollback recovery", "", book.ProfileFeature, 1)
+		x.Put(book.Project{ID: enrolledProject, Name: "Lab", Rank: 1, Slots: 3, Push: true, Base: "main", DefaultProfile: book.ProfileFeature})
+		req, e := x.IntakeWithProfile(enrolledProject, "Full DAG + Rework + Release Rollback Proof", "Verified in Book with rollback recovery", "", book.ProfileFeature, 1)
 		if e != nil {
 			return e
 		}
 		req.Status = "active"
 		x.Put(req)
 
-		x.Put(book.Task{ID: "T01", Request: req.ID, Project: "lab", Profile: book.ProfileFeature, Title: "Foundation module", Role: "worker", Priority: 1, Status: "queued", Branch: "df3/T01", Effort: "high", Max: 3, Created: x.At, SHA: baseSHA, Release: "not_required"})
-		x.Put(book.Task{ID: "T02", Request: req.ID, Project: "lab", Profile: book.ProfileFeature, Title: "Parallel branch A (L1+L2 rework)", Role: "worker", Priority: 2, Deps: []string{"T01"}, Status: "waiting_deps", Branch: "df3/T02", Effort: "high", Max: 3, Created: x.At, SHA: baseSHA, Release: "not_required"})
-		x.Put(book.Task{ID: "T03", Request: req.ID, Project: "lab", Profile: book.ProfileFeature, Title: "Parallel branch B", Role: "worker", Priority: 2, Deps: []string{"T01"}, Status: "waiting_deps", Branch: "df3/T03", Effort: "high", Max: 3, Created: x.At, SHA: baseSHA, Release: "not_required"})
-		x.Put(book.Task{ID: "T04", Request: req.ID, Project: "lab", Profile: book.ProfileFeature, Title: "Fan-in integration release", Role: "release", Priority: 1, Deps: []string{"T02", "T03"}, Status: "waiting_deps", Branch: "df3/T04", Effort: "high", Max: 3, Created: x.At, SHA: baseSHA, Release: "unverified"})
+		x.Put(book.Task{ID: "T01", Request: req.ID, Project: req.Project, Profile: book.ProfileFeature, Title: "Foundation module", Role: "worker", Priority: 1, Status: "queued", Branch: "df3/T01", Effort: "high", Max: 3, Created: x.At, SHA: baseSHA, Release: "not_required"})
+		x.Put(book.Task{ID: "T02", Request: req.ID, Project: req.Project, Profile: book.ProfileFeature, Title: "Parallel branch A (L1+L2 rework)", Role: "worker", Priority: 2, Deps: []string{"T01"}, Status: "waiting_deps", Branch: "df3/T02", Effort: "high", Max: 3, Created: x.At, SHA: baseSHA, Release: "not_required"})
+		x.Put(book.Task{ID: "T03", Request: req.ID, Project: req.Project, Profile: book.ProfileFeature, Title: "Parallel branch B", Role: "worker", Priority: 2, Deps: []string{"T01"}, Status: "waiting_deps", Branch: "df3/T03", Effort: "high", Max: 3, Created: x.At, SHA: baseSHA, Release: "not_required"})
+		x.Put(book.Task{ID: "T04", Request: req.ID, Project: req.Project, Profile: book.ProfileFeature, Title: "Fan-in integration release", Role: "release", Priority: 1, Deps: []string{"T02", "T03"}, Status: "waiting_deps", Branch: "df3/T04", Effort: "high", Max: 3, Created: x.At, SHA: baseSHA, Release: "unverified"})
 		return nil
 	})
 	if err != nil {
@@ -298,17 +316,12 @@ test('l1_gate', () => {
 		workerFamily:  map[string]string{},
 		criticFamily:  map[string]string{},
 	}
-	transport := &bareRemoteTransport{
-		repo:       repo,
-		bareRemote: bareRemote,
-		branch:     "main",
-	}
 
 	eng := Engine{
 		B: b,
 		Policy: Policy{
 			Branch:       "main",
-			Project:      "lab",
+			Project:      enrolledProject,
 			Repo:         repo,
 			Home:         root,
 			Root:         treesRoot,
@@ -480,9 +493,8 @@ func TestFullLifecyclePostCutoverDualReviewAndRecovery(t *testing.T) {
 	t.Setenv("HOME", root)
 
 	repo := filepath.Join(root, "repo")
-	bareRemote := filepath.Join(root, "remote.git")
 	treesRoot := filepath.Join(root, "trees")
-	for _, dir := range []string{repo, bareRemote, treesRoot} {
+	for _, dir := range []string{repo, treesRoot} {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -495,7 +507,6 @@ func TestFullLifecyclePostCutoverDualReviewAndRecovery(t *testing.T) {
 		}
 		return out
 	}
-	git(bareRemote, "init", "--bare", "--initial-branch=main")
 	git(repo, "init", "-b", "main")
 	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("# Dual Lifecycle\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -503,9 +514,7 @@ func TestFullLifecyclePostCutoverDualReviewAndRecovery(t *testing.T) {
 	git(repo, "add", ".")
 	git(repo, "commit", "-m", "initial base")
 	baseSHA := git(repo, "rev-parse", "HEAD")
-	if _, err := localBareGit(repo, "push", bareRemote, baseSHA+":refs/heads/main"); err != nil {
-		t.Fatal(err)
-	}
+	tr := newBareRemote(t, repo, "main", baseSHA)
 
 	b, err := book.Open(filepath.Join(root, "store", "book.db"))
 	if err != nil {
@@ -519,7 +528,7 @@ func TestFullLifecyclePostCutoverDualReviewAndRecovery(t *testing.T) {
 	stored, specSHA, planSHA, _ := writeTestSpecReviewBundle(
 		t,
 		storeDir,
-		"lab",
+		enrolledProject,
 		"case-lab-1",
 		1,
 		[]byte("# Lab Dual Release Spec\n"),
@@ -528,9 +537,9 @@ func TestFullLifecyclePostCutoverDualReviewAndRecovery(t *testing.T) {
 		[]byte(`{"case_id":"case-lab-1","round":1,"status":"pass"}`),
 	)
 	if err := b.Change(0, "seed_dual_lifecycle", func(x *book.Tx) error {
-		x.Put(book.Project{ID: "lab", Name: "Lab", Rank: 1, Slots: 2, Push: true, Base: "main", DefaultProfile: book.ProfileFeature})
+		x.Put(book.Project{ID: enrolledProject, Name: "Lab", Rank: 1, Slots: 2, Push: true, Base: "main", DefaultProfile: book.ProfileFeature})
 		x.Put(book.SpecReview{
-			ID: "SR1", Project: "lab", CaseID: "case-lab-1", Round: 1,
+			ID: "SR1", Project: enrolledProject, CaseID: "case-lab-1", Round: 1,
 			SpecPath: "docs/spec.md", PlanPath: "docs/plan.md", Profile: book.ProfileFeature,
 			SpecSHA256: specSHA, PlanSHA256: planSHA,
 			ManifestSHA256: manifest, ReportRelPath: stored.ReportRelPath, ReportSHA256: stored.ReportSHA256,
@@ -539,11 +548,11 @@ func TestFullLifecyclePostCutoverDualReviewAndRecovery(t *testing.T) {
 			AuthorFamilies: []string{"google"}, At: x.At,
 		})
 		x.Put(book.Request{
-			ID: "R1", Project: "lab", Title: "Post-cutover dual release", Outcome: "Verified",
+			ID: "R1", Project: enrolledProject, Title: "Post-cutover dual release", Outcome: "Verified",
 			Raw: "Dual release", Profile: book.ProfileFeature, Status: "active", Priority: 1, Created: x.At,
 		})
 		x.Put(book.Task{
-			ID: "T01", Request: "R1", Project: "lab", Profile: book.ProfileFeature,
+			ID: "T01", Request: "R1", Project: enrolledProject, Profile: book.ProfileFeature,
 			Title: "Dual release", Role: "release", Status: "queued",
 			Branch: "df3/T01", Effort: "high", Priority: 1, Max: 2,
 			Created: x.At, SHA: baseSHA, Release: "unverified",
@@ -557,11 +566,10 @@ func TestFullLifecyclePostCutoverDualReviewAndRecovery(t *testing.T) {
 	}
 
 	h := &dualHarness{editFile: "src/release.go", barrier: newTwoWayBarrier(30 * time.Second)}
-	tr := &bareRemoteTransport{repo: repo, bareRemote: bareRemote, branch: "main"}
 	eng := Engine{
 		B: b,
 		Policy: Policy{
-			Branch: "main", Project: "lab", Repo: repo, Home: root, Root: treesRoot,
+			Branch: "main", Project: enrolledProject, Repo: repo, Home: root, Root: treesRoot,
 			Machine: "cloud-worker", LastVerified: baseSHA, TrustCodex: true, Publish: true,
 			AllowTempStoreTest: true,
 			Stage3CutoverAt:    1000, L1Cmd: "true", Scope: []string{"src/"},

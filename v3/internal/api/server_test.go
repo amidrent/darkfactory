@@ -1087,11 +1087,12 @@ func TestAPIScorecardEndpoint(t *testing.T) {
 	sha2 := strings.Repeat("2", 40)
 	base := strings.Repeat("a", 40)
 
+	const publishedProject = "agent-catalog"
 	// Ancient task (45 days ago -> only in "all").
 	ancientAt := nowMs - 45*86400000
 	if err := live.Change(ancientAt, "seed-old", func(x *book.Tx) error {
 		x.Put(book.Project{ID: "darkfactory", Name: "Darkfactory", Rank: 1, Slots: 2, Push: false})
-		x.Put(book.Project{ID: "pub", Name: "Pub", Rank: 2, Slots: 2, Push: true})
+		x.Put(book.Project{ID: publishedProject, Name: "Catalog", Rank: 2, Slots: 2, Push: true})
 		x.Put(book.Task{ID: "T_OLD", Project: "darkfactory", Role: "worker", Status: "done", SHA: sha1, Created: ancientAt - 5000})
 		x.Put(book.Run{
 			ID: "r_old", Task: "T_OLD", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon",
@@ -1109,7 +1110,7 @@ func TestAPIScorecardEndpoint(t *testing.T) {
 	// - T_UNATTR: failed with zero worker DONE runs (unattributed)
 	recentAt := nowMs - 2*3600*1000
 	if err := live.Change(recentAt, "recent", func(x *book.Tx) error {
-		x.Put(book.Task{ID: "T_PUB", Project: "pub", Role: "release", Status: "done", SHA: sha1, Created: recentAt - 10000})
+		x.Put(book.Task{ID: "T_PUB", Project: publishedProject, Role: "release", Status: "done", SHA: sha1, Created: recentAt - 10000})
 		x.Put(book.Run{
 			ID: "w_pub", Task: "T_PUB", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon",
 			Status: "ok", Verdict: "DONE", SHA: sha1, Start: recentAt - 9000, End: recentAt - 7000,

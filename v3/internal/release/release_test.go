@@ -8,6 +8,8 @@ import (
 	"testing"
 )
 
+const publishingProject = "agent-catalog"
+
 func seedDualState(t *testing.T) (book.State, book.Proof) {
 	t.Helper()
 	sha := strings.Repeat("a", 40)
@@ -17,12 +19,12 @@ func seedDualState(t *testing.T) (book.State, book.Proof) {
 
 	s := book.State{
 		Projects: map[string]book.Project{
-			"demo": {ID: "demo", Name: "Demo", Push: true, Slots: 2},
+			publishingProject: {ID: publishingProject, Name: "Catalog", Push: true, Slots: 2},
 		},
 		SpecReviews: map[string]book.SpecReview{
 			"SR1": {
 				ID:             "SR1",
-				Project:        "demo",
+				Project:        publishingProject,
 				CaseID:         "case-1",
 				Round:          1,
 				SpecPath:       "docs/spec.md",
@@ -37,7 +39,7 @@ func seedDualState(t *testing.T) (book.State, book.Proof) {
 			"T01": {
 				ID:                "T01",
 				Request:           "R1",
-				Project:           "demo",
+				Project:           publishingProject,
 				Profile:           book.ProfileFeature,
 				Role:              "release",
 				Status:            "releasing",
@@ -425,7 +427,7 @@ func TestGreenRebasedCheckBinding(t *testing.T) {
 
 func TestGreenRebasedCannotSkipL2(t *testing.T) {
 	s, p := seedDualState(t)
-	s.Projects["demo"] = book.Project{ID: "demo"}
+	s.Projects = map[string]book.Project{"demo": {ID: "demo"}}
 	s.Tasks[p.Task] = book.Task{ID: p.Task, Project: "demo", Role: "worker", Profile: book.ProfileQuick, SHA: p.SHA}
 	p.L2Skipped, p.L2, p.L2Spec = true, "", ""
 	if !Green(s, p) {
@@ -658,8 +660,8 @@ func TestRecordRecoveryFullTenFieldInheritance(t *testing.T) {
 	p.Rollback = p.Base
 
 	if err := b.Change(0, "seed", func(x *book.Tx) error {
-		x.Put(s.Projects["demo"])
-		x.Put(book.Request{ID: "R1", Project: "demo", Title: "Release", Outcome: "Done", Raw: "Release", Status: "active", Profile: book.ProfileHardened, Created: x.At})
+		x.Put(s.Projects[parent.Project])
+		x.Put(book.Request{ID: "R1", Project: parent.Project, Title: "Release", Outcome: "Done", Raw: "Release", Status: "active", Profile: book.ProfileHardened, Created: x.At})
 		sr := s.SpecReviews["SR1"]
 		sr.At = x.At
 		x.Put(sr)
@@ -686,7 +688,7 @@ func TestRecordRecoveryFullTenFieldInheritance(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := got.Tasks["T02"]
-	if rec.ID != "T02" || rec.Role != "recovery" || rec.Parent != "T01" || rec.Status != "queued" {
+	if rec.ID != "T02" || rec.Project != parent.Project || rec.Role != "recovery" || rec.Parent != "T01" || rec.Status != "queued" {
 		t.Fatalf("expected recovery task T02, got %+v", rec)
 	}
 	if rec.Branch != "df/T02" {
@@ -744,17 +746,17 @@ func TestRecordRecoveryBranchNamingAndLegacyPreservation(t *testing.T) {
 	}
 
 	if err := b.Change(0, "seed_legacy_and_release", func(x *book.Tx) error {
-		x.Put(book.Project{ID: "demo", Name: "Demo", Push: true, Slots: 2})
+		x.Put(book.Project{ID: publishingProject, Name: "Catalog", Push: true, Slots: 2})
 		x.Put(book.SpecReview{
-			ID: "SR1", Project: "demo", CaseID: "case-1", Round: 1, SpecPath: "docs/spec.md",
+			ID: "SR1", Project: publishingProject, CaseID: "case-1", Round: 1, SpecPath: "docs/spec.md",
 			Profile: book.ProfileFeature, ManifestSHA256: manifest, Status: "pass", OpenFindings: 0, At: x.At,
 		})
-		x.Put(book.Request{ID: "R1", Project: "demo", Title: "Historical recovery", Outcome: "Done", Raw: "Historical recovery", Status: "done", Profile: book.ProfileFeature, Created: 100})
-		x.Put(book.Request{ID: "R2", Project: "demo", Title: "Release rollback", Outcome: "Done", Raw: "Release rollback", Status: "active", Profile: book.ProfileFeature, Created: 200})
+		x.Put(book.Request{ID: "R1", Project: publishingProject, Title: "Historical recovery", Outcome: "Done", Raw: "Historical recovery", Status: "done", Profile: book.ProfileFeature, Created: 100})
+		x.Put(book.Request{ID: "R2", Project: publishingProject, Title: "Release rollback", Outcome: "Done", Raw: "Release rollback", Status: "active", Profile: book.ProfileFeature, Created: 200})
 
 		// Historical recovery task with df3/T01 branch and historical df3-* runs + verified proof.
 		x.Put(book.Task{
-			ID: "T01", Request: "R1", Project: "demo", Profile: book.ProfileFeature,
+			ID: "T01", Request: "R1", Project: publishingProject, Profile: book.ProfileFeature,
 			Role: "recovery", Status: "done", Branch: "df3/T01", SHA: shaOld, Release: "verified_in_book",
 			Stage3Required: true, RequireSpecReview: true, SpecPath: "docs/spec.md", SpecReviewID: "SR1",
 		})
@@ -767,7 +769,7 @@ func TestRecordRecoveryBranchNamingAndLegacyPreservation(t *testing.T) {
 
 		// Historical release task with df3/T02 branch and df3-* runs that fails deploy + rolls back.
 		x.Put(book.Task{
-			ID: "T02", Request: "R2", Project: "demo", Profile: book.ProfileFeature,
+			ID: "T02", Request: "R2", Project: publishingProject, Profile: book.ProfileFeature,
 			Role: "release", Title: "Ship v2", Status: "releasing", Branch: "df3/T02", SHA: shaNew, Release: "unverified",
 			Stage3Required: true, RequireSpecReview: true, SpecPath: "docs/spec.md", SpecReviewID: "SR1",
 		})

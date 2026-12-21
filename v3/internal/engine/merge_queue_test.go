@@ -26,23 +26,47 @@ type mergeRig struct {
 	afterCheck    func(runtime.Job)
 	skipHeadCheck bool
 	stages        []string
-	remote        string
+	remote        *bareRemoteTransport
 	failSmoke     bool
 	rollback      string
 }
 
 func newMergeRig(t *testing.T, publish bool, profile string) *mergeRig {
 	t.Helper()
-	root, base, b := setupProfileEnv(t, publish)
+	// Local merges require an enrolled project even when publication is off.
+	root, base, b := setupProfileProject(t, enrolledProject, publish)
+	m := bindMergeRig(t, root, base, b, publish)
+	m.must(m.Validate())
 	role, state := "worker", "not_required"
 	if publish {
 		role, state = "release", "unverified"
+		m.remote = newBareRemote(t, m.Repo, m.Branch, base)
 	}
-	seedPostCutoverDualTask(t, root, base, b, book.Task{
-		Title: "First sibling", Profile: profile, Role: role, Release: state,
-		ReviewMode: "dual", AllowedPaths: []string{"src/a"},
-	})
-	m := bindMergeRig(t, root, base, b, publish)
+	// Bind the review artifacts and all Book facts to the same project from the start.
+	storeDir := filepath.Join(root, ".local", "state", "df3-live", "spec-reviews")
+	stored, specSHA, planSHA, _ := writeTestSpecReviewBundle(t, storeDir, m.Project, "case-merge", 1,
+		[]byte("# Spec Snapshot\n"), []byte("# Plan Snapshot\n"), nil,
+		[]byte(`{"case_id":"case-merge","round":1,"status":"pass"}`))
+	spec, ok := book.LookupProfile(profile)
+	if !ok {
+		t.Fatalf("unknown merge profile %q", profile)
+	}
+	m.must(b.Change(0, "seed_merge", func(x *book.Tx) error {
+		x.Put(book.SpecReview{
+			ID: "SR1", Project: m.Project, CaseID: "case-merge", Round: 1, Profile: profile,
+			SpecPath: "docs/spec.md", PlanPath: "docs/plan.md", SpecSHA256: specSHA, PlanSHA256: planSHA,
+			ManifestSHA256: strings.Repeat("a", 64), ReportRelPath: stored.ReportRelPath, ReportSHA256: stored.ReportSHA256,
+			Status: "pass", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra", AuthorFamilies: []string{"google"}, At: x.At,
+		})
+		x.Put(book.Request{ID: "R1", Project: m.Project, Title: "First sibling", Outcome: "Done", Raw: "First sibling",
+			Profile: profile, Status: "active", Priority: 2, Created: x.At})
+		x.Put(book.Task{
+			ID: "T01", Request: "R1", Project: m.Project, Title: "First sibling", Profile: profile, Role: role, Release: state,
+			Branch: "df3/T01", SHA: base, Status: "queued", Effort: "high", Priority: 2, Max: spec.MaxRework, Created: x.At,
+			Stage3Required: true, SpecPath: "docs/spec.md", SpecReviewID: "SR1", ReviewMode: "dual", AllowedPaths: []string{"src/a"},
+		})
+		return nil
+	}))
 	m.runners["T01"] = &dualHarness{editFile: "src/a"}
 	return m
 }
@@ -51,6 +75,7 @@ func bindMergeRig(t *testing.T, root, base string, b *book.Book, publish bool) *
 	t.Helper()
 	m := &mergeRig{t: t, base: base, runners: map[string]*dualHarness{}}
 	e := makeDualEngine(root, base, b, m, publish)
+	e.Project = enrolledProject
 	e.LocalMerge = !publish
 	e.L1Cmd = "test -f README.md && (test -d src || test -f config/defaults.txt)"
 	e.ScopeMode = "strict"
@@ -79,11 +104,7 @@ func (m *mergeRig) Step(_ context.Context, stage, sha string) (string, error) {
 	m.stages = append(m.stages, stage)
 	switch stage {
 	case "push":
-		if m.remote != "" {
-			if _, err := localBareGit(m.Repo, "push", m.remote, sha+":refs/heads/main"); err != nil {
-				return "", err
-			}
-		}
+		return m.remote.push(sha)
 	case "smoke":
 		if m.failSmoke {
 			return "", book.ErrDenied
@@ -394,8 +415,6 @@ func TestMergeQueuePinnedMainAcrossThreeSiblingRework(t *testing.T) {
 func TestMergeQueuePublishingDAG(t *testing.T) {
 	m := newMergeRig(t, true, book.ProfileFeature)
 	m.LocalMerge = true // Publication still wins, only for the release role.
-	m.remote = filepath.Join(m.Home, "remote.git")
-	m.git(m.Home, "init", "--bare", "-b", "main", m.remote)
 	m.add("T02", "src/b")
 	m.changeTask("T01", func(task *book.Task) { task.Role, task.Release = "worker", "not_required" })
 	m.changeTask("T02", func(task *book.Task) { task.Request, task.Deps = "R1", []string{"T01"} })
@@ -406,7 +425,7 @@ func TestMergeQueuePublishingDAG(t *testing.T) {
 	m.run("T02")
 	p := m.proof("T02")
 	if !release.Verified(m.state(), p) || !slices.Equal(m.stages, []string{"push", "ci", "deploy", "smoke"}) ||
-		m.git(m.remote, "rev-parse", "refs/heads/main") != p.SHA || m.state().Requests["R1"].Status != "done" {
+		m.git(m.remote.bareRemote, "rev-parse", "refs/heads/main") != p.SHA || m.state().Requests["R1"].Status != "done" {
 		t.Fatalf("missing publication: %+v %v", p, m.stages)
 	}
 }
@@ -437,7 +456,8 @@ func TestMergeQueueRejectsUnverifiedReleaseAdvance(t *testing.T) {
 	m.runners["T01"].onWorkerDone = func() { m.advance("src/external") }
 	m.run("T01")
 	s := m.state()
-	if !strings.HasPrefix(s.Questions["Q1"].Text, "RELEASE_BASE") || len(m.stages) != 0 || len(s.Proofs) != 0 || s.Tasks["T01"].ReviewedSHA != "" {
+	if !strings.HasPrefix(s.Questions["Q1"].Text, "RELEASE_BASE") || len(m.stages) != 0 || len(s.Proofs) != 0 || s.Tasks["T01"].ReviewedSHA != "" ||
+		m.git(m.remote.bareRemote, "rev-parse", "refs/heads/main") != m.base {
 		t.Fatalf("release accepted unverified base: %+v %v", s.Questions, m.stages)
 	}
 }
@@ -859,7 +879,14 @@ func TestMergeQueueNativeDiamondRequestClosure(t *testing.T) {
 			env := newEnqueueTestEnv(t)
 			t.Setenv("HOME", env.dir)
 			env.storeDir = filepath.Join(env.dir, ".local/state/df-live/spec-reviews")
+			m := bindMergeRig(t, env.dir, "", env.book, false)
+			env.project = m.Project
+			m.must(env.book.Change(env.now, "enroll_merge", func(x *book.Tx) error {
+				x.Put(book.Project{ID: env.project, Name: "Catalog", Space: m.Space, Slots: 2, Rank: 1})
+				return nil
+			}))
 			plan := validNormalPlan()
+			plan.Project = env.project
 			plan.Tickets = nil
 			for _, step := range []struct {
 				name string
@@ -871,15 +898,14 @@ func TestMergeQueueNativeDiamondRequestClosure(t *testing.T) {
 			env.writeRepoFile("docs/spec.md", []byte("# Diamond\n"))
 			env.writeRepoFile("docs/tickets.md", []byte("# Tickets\n"))
 			env.writeRepoFile("docs/plan.json", marshalPlan(t, plan))
-			m := bindMergeRig(t, env.dir, "", env.book, false)
 			m.git(m.Repo, "add", "docs")
 			m.git(m.Repo, "commit", "-m", "diamond plan")
 			m.LastVerified = m.mainSHA()
-			sr, _ := env.recordSpecReview("demo", "docs/spec.md", "docs/plan.json", "docs/tickets.md", book.ProfileFeature, "pass", 0, "", "", 1)
+			sr, _ := env.recordSpecReview(env.project, "docs/spec.md", "docs/plan.json", "docs/tickets.md", book.ProfileFeature, "pass", 0, "", "", 1)
 			result, err := Enqueue(env.cfg(), EnqueueRequest{PlanFile: "docs/plan.json", SpecReviewID: sr.ID})
 			m.must(err)
 			for _, task := range m.state().Tasks {
-				if task.Role != "worker" || task.Release != "not_required" {
+				if task.Project != m.Project || task.Role != "worker" || task.Release != "not_required" {
 					t.Fatalf("not a native worker diamond: %+v", task)
 				}
 				m.runners[task.ID] = &dualHarness{editFile: task.AllowedPaths[0]}

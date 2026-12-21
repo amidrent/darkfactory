@@ -19,23 +19,27 @@ import (
 
 type profileHarness struct {
 	sync.Mutex
-	jobs             []runtime.Job
-	editFile         string
-	editContent      string
-	editMode         os.FileMode
-	timeoutFirstAgy  bool
-	timedOutOnce     bool
-	criticRejects    int
-	rejectRemaining  int
-	failFirstSmoke   bool
-	failedSmokeOnce  bool
-	trace            []string
+	jobs            []runtime.Job
+	editFile        string
+	editContent     string
+	editMode        os.FileMode
+	timeoutFirstAgy bool
+	timedOutOnce    bool
+	criticRejects   int
+	rejectRemaining int
+	failFirstSmoke  bool
+	failedSmokeOnce bool
+	remote          *bareRemoteTransport
+	trace           []string
 }
 
 func (h *profileHarness) Step(_ context.Context, stage, sha string) (string, error) {
 	h.Lock()
 	defer h.Unlock()
 	h.trace = append(h.trace, stage)
+	if stage == "push" {
+		return h.remote.push(sha)
+	}
 	if stage == "smoke" && h.failFirstSmoke && !h.failedSmokeOnce {
 		h.failedSmokeOnce = true
 		return "", fault.New("SMOKE_FAILED", "simulated post-deploy smoke failure")
@@ -125,7 +129,19 @@ func (h *profileHarness) Call(ctx context.Context, j runtime.Job) (runtime.Resul
 	return r, nil
 }
 
+func profileProject(publish bool) string {
+	if publish {
+		return enrolledProject
+	}
+	return "demo"
+}
+
 func setupProfileEnv(t *testing.T, publish bool) (string, string, *book.Book) {
+	t.Helper()
+	return setupProfileProject(t, profileProject(publish), publish)
+}
+
+func setupProfileProject(t *testing.T, project string, publish bool) (string, string, *book.Book) {
 	t.Helper()
 	root := t.TempDir()
 	t.Setenv("HOME", root)
@@ -154,7 +170,7 @@ func setupProfileEnv(t *testing.T, publish bool) (string, string, *book.Book) {
 	}
 	t.Cleanup(func() { b.Close() })
 	if err := b.Change(0, "seed", func(x *book.Tx) error {
-		x.Put(book.Project{ID: "demo", Name: "Demo", Space: "sp-demo-01", Rank: 1, Slots: 2, Push: publish})
+		x.Put(book.Project{ID: project, Name: "Demo", Space: "sp-demo-01", Rank: 1, Slots: 2, Push: publish})
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -167,7 +183,7 @@ func makeProfileEngine(root, base string, b *book.Book, h *profileHarness, publi
 		B: b,
 		Policy: Policy{
 			Branch:             "main",
-			Project:            "demo",
+			Project:            profileProject(publish),
 			Space:              "sp-demo-01",
 			Repo:               filepath.Join(root, "repo"),
 			Home:               root,
@@ -385,14 +401,15 @@ func TestCriticJobRedactedAfterReworkFeedback(t *testing.T) {
 
 func TestProfileHardenedMandatoryOwnerConfirmAndStrictScope(t *testing.T) {
 	root, base, b := setupProfileEnv(t, true)
+	h := &profileHarness{editFile: "src/secure.go"}
+	e := makeProfileEngine(root, base, b, h, true)
+	h.remote = newBareRemote(t, e.Repo, e.Branch, base)
 	if err := b.Change(0, "intake", func(x *book.Tx) error {
-		_, err := x.IntakeWithProfile("demo", "Hardened security fix", "Verified release", "", book.ProfileHardened, 1)
+		_, err := x.IntakeWithProfile(e.Project, "Hardened security fix", "Verified release", "", book.ProfileHardened, 1)
 		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
-	h := &profileHarness{editFile: "src/secure.go"}
-	e := makeProfileEngine(root, base, b, h, true)
 	// Tick 1: teamlead plan; Tick 2: worker (T02); Tick 3: release task (T03) stops at release_confirm!
 	for range 3 {
 		if err := e.Tick(t.Context()); err != nil {
@@ -400,8 +417,14 @@ func TestProfileHardenedMandatoryOwnerConfirmAndStrictScope(t *testing.T) {
 		}
 	}
 	s, _ := b.View(0)
+	if e.Project != enrolledProject || !s.Projects[e.Project].Push || s.Requests["R1"].Project != e.Project || s.Tasks["T03"].Project != e.Project {
+		t.Fatalf("hardened release project mismatch: engine=%q request=%q task=%q", e.Project, s.Requests["R1"].Project, s.Tasks["T03"].Project)
+	}
 	if len(h.trace) != 0 {
 		t.Fatalf("hardened release executed push/deploy BEFORE owner confirmation: trace=%v", h.trace)
+	}
+	if head, err := localBareGit(h.remote.bareRemote, "rev-parse", "refs/heads/main"); err != nil || head != base {
+		t.Fatalf("remote moved before confirmation: head=%q want=%q err=%v", head, base, err)
 	}
 	q := s.Questions["Q1"]
 	if q.Kind != "release_confirm" || q.Status != "open" || q.Auto != nil || q.Task != "T03" {
@@ -708,6 +731,7 @@ func TestPostCutoverRecoveryTaskNotDeadlocked(t *testing.T) {
 	root, base, b := setupProfileEnv(t, true)
 	h := &profileHarness{editFile: "src/release.go", failFirstSmoke: true}
 	e := makeProfileEngine(root, base, b, h, true)
+	h.remote = newBareRemote(t, e.Repo, e.Branch, base)
 	e.Stage3CutoverAt = 1000
 	p := Portfolio{
 		B:       b,
@@ -721,7 +745,7 @@ func TestPostCutoverRecoveryTaskNotDeadlocked(t *testing.T) {
 	recStored, recSpecSHA, recPlanSHA, _ := writeTestSpecReviewBundle(
 		t,
 		recStoreDir,
-		"demo",
+		e.Project,
 		"case-demo-rec",
 		1,
 		[]byte("# Recovery Release Spec\n"),
@@ -731,7 +755,7 @@ func TestPostCutoverRecoveryTaskNotDeadlocked(t *testing.T) {
 	)
 	if err := b.Change(0, "seed_post_cutover_release", func(x *book.Tx) error {
 		x.Put(book.SpecReview{
-			ID: "SR1", Project: "demo", CaseID: "case-demo-rec", Round: 1,
+			ID: "SR1", Project: e.Project, CaseID: "case-demo-rec", Round: 1,
 			SpecPath: "docs/spec.md", PlanPath: "docs/plan.md", Profile: book.ProfileFeature,
 			SpecSHA256: recSpecSHA, PlanSHA256: recPlanSHA,
 			Status: "pass", OpenFindings: 0, ManifestSHA256: strings.Repeat("b", 64),
@@ -740,11 +764,11 @@ func TestPostCutoverRecoveryTaskNotDeadlocked(t *testing.T) {
 			AuthorFamilies: []string{"google"}, At: x.At,
 		})
 		x.Put(book.Request{
-			ID: "R1", Project: "demo", Title: "Post-cutover release", Outcome: "Verified",
+			ID: "R1", Project: e.Project, Title: "Post-cutover release", Outcome: "Verified",
 			Raw: "Release", Profile: book.ProfileFeature, Status: "active", Priority: 1, Created: x.At,
 		})
 		x.Put(book.Task{
-			ID: "T01", Request: "R1", Project: "demo", Profile: book.ProfileFeature,
+			ID: "T01", Request: "R1", Project: e.Project, Profile: book.ProfileFeature,
 			Title: "Approved release", Role: "release", Status: "queued",
 			Branch: "df3/T01", Effort: "high", Priority: 1, Max: 2,
 			Created: x.At, SHA: base, Release: "unverified",
@@ -756,7 +780,7 @@ func TestPostCutoverRecoveryTaskNotDeadlocked(t *testing.T) {
 	}
 
 	// Tick 1 via Portfolio.dispatch -> eng.work: T01 fails smoke, rolls back, and release.Record
-	// creates recovery task T02 with Created=x.At and without Stage3Required/SpecReviewID/FastTrack.
+	// creates recovery task T02 with the parent's project and Stage 3 binding.
 	type launched struct {
 		eng   *Engine
 		lease book.Lease
@@ -775,7 +799,7 @@ func TestPostCutoverRecoveryTaskNotDeadlocked(t *testing.T) {
 	}
 	s, _ := b.View(0)
 	t02 := s.Tasks["T02"]
-	if t02.ID != "T02" || t02.Role != "recovery" || t02.Parent != "T01" || t02.Status != "queued" {
+	if t02.ID != "T02" || t02.Project != enrolledProject || t02.Role != "recovery" || t02.Parent != "T01" || t02.Status != "queued" {
 		t.Fatalf("expected queued recovery task T02 for failed T01, got %+v", t02)
 	}
 	if t02.SpecReviewID != "SR1" || t02.SpecPath != "docs/spec.md" || t02.FastTrack || !t02.Stage3Required || t02.Profile != book.ProfileFeature {
@@ -790,7 +814,7 @@ func TestPostCutoverRecoveryTaskNotDeadlocked(t *testing.T) {
 
 	// Unproven recovery task MUST still be rejected by CanExecuteCodeTask and execute().
 	forged := book.Task{
-		ID: "T99", Request: "R1", Project: "demo", Parent: "T01",
+		ID: "T99", Request: "R1", Project: e.Project, Parent: "T01",
 		Profile: book.ProfileFeature, Role: "recovery", Status: "queued",
 		Branch: "df3/T99", Effort: "high", Priority: 1, Max: 1,
 		Created: t02.Created, SHA: base, Release: "unverified",

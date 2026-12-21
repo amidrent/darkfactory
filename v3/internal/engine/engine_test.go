@@ -17,8 +17,12 @@ import (
 	"time"
 )
 
+// Use a main-branch enrollment, never its real checkout or remote.
+const enrolledProject = "agent-catalog"
+
 type lab struct {
 	sync.Mutex
+	remote                        *bareRemoteTransport
 	entered                       chan struct{}
 	arrivals                      int
 	trace                         []string
@@ -28,6 +32,9 @@ type lab struct {
 
 func (l *lab) Step(_ context.Context, stage, sha string) (string, error) {
 	l.trace = append(l.trace, stage)
+	if stage == "push" {
+		return l.remote.push(sha)
+	}
 	if stage == "deploy" {
 		l.deploy++
 		if l.deploy == 1 || l.always {
@@ -159,9 +166,9 @@ func TestPipeline(t *testing.T) {
 				}
 				return v
 			}
-			branch := "main"
+			project, branch := enrolledProject, "main"
 			if always {
-				branch = "master"
+				project, branch = "music-restoration", "master"
 			}
 			git("init", "-b", branch)
 			os.WriteFile(filepath.Join(repo, "test.cjs"), []byte(`require('node:test')('boundary',()=>{const f=require('node:fs');if(f.existsSync('T02')&&f.readFileSync('T02','utf8')==='bad')throw Error('bad')})`), 0600)
@@ -174,15 +181,22 @@ func TestPipeline(t *testing.T) {
 			}
 			defer b.Close()
 			err = b.Change(0, "intake", func(x *book.Tx) error {
-				x.Put(book.Project{ID: "lab", Slots: 2, Push: true})
-				_, e := x.Intake("lab", "two modules", "green", "", 2)
+				x.Put(book.Project{ID: project, Base: branch, Slots: 2, Push: true})
+				_, e := x.Intake(project, "two modules", "green", "", 2)
 				return e
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			lab := &lab{always: always, entered: make(chan struct{})}
-			e := Engine{B: b, Policy: Policy{Branch: branch, Project: "lab", Repo: repo, Home: root, Root: root, Machine: "lab", LastVerified: base, TrustCodex: true, Publish: true, Seats: []runtime.Seat{{Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"}, {Provider: "agy", Family: "google", Model: "gemini-4-neon"}, {Provider: "devin", Family: "devin", Model: "swe-2.1"}}, Files: []verify.File{{Kind: "node", Path: "test.cjs"}}, Limits: scheduler.Limits{Slots: 2, SlotMiB: 1, FreeMiB: 4, Quota: map[string]int{"codex/gpt-6.3-astra": 50, "agy/gemini-4-neon": 60, "devin/swe-2.1": 70}}}, Adapter: lab, Transport: lab}
+			lab := &lab{always: always, entered: make(chan struct{}), remote: newBareRemote(t, repo, branch, base)}
+			e := Engine{B: b, Adapter: lab, Transport: lab, Policy: Policy{
+				Branch: branch, Project: project, Repo: repo, Home: root, Root: root, Machine: "lab",
+				LastVerified: base, TrustCodex: true, Publish: true,
+				Seats: []runtime.Seat{agentA, agentB, agyOpusSeat},
+				Files: []verify.File{{Kind: "node", Path: "test.cjs"}},
+				Limits: scheduler.Limits{Slots: 2, SlotMiB: 1, FreeMiB: 4,
+					Quota: map[string]int{key(agentA): 50, key(agentB): 60, key(agyOpusSeat): 70}},
+			}}
 			for range 8 {
 				if err = e.Tick(t.Context()); err != nil {
 					t.Fatal(err)
@@ -342,13 +356,17 @@ func TestBranchAndRunIDNamingPreservesLegacyRecords(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer b.Close()
+				project := "lab"
+				if tc.publish {
+					project = enrolledProject
+				}
 				if err := b.Change(0, "seed", func(x *book.Tx) error {
-					x.Put(book.Project{ID: "lab", Slots: 1, Push: tc.publish})
+					x.Put(book.Project{ID: project, Slots: 1, Push: tc.publish})
 					// Pre-existing historical task with df3/* branch must remain unchanged.
 					x.Put(book.Task{
 						ID:      "T01",
 						Request: "R0",
-						Project: "lab",
+						Project: project,
 						Profile: book.ProfileFeature,
 						Title:   "Historical df3 task",
 						Role:    "worker",
@@ -362,7 +380,7 @@ func TestBranchAndRunIDNamingPreservesLegacyRecords(t *testing.T) {
 					})
 					x.Put(book.Request{
 						ID:       "R1",
-						Project:  "lab",
+						Project:  project,
 						Profile:  tc.profile,
 						Title:    "New intake task",
 						Outcome:  "Verify branch naming",
@@ -378,7 +396,7 @@ func TestBranchAndRunIDNamingPreservesLegacyRecords(t *testing.T) {
 				e := Engine{
 					B: b,
 					Policy: Policy{
-						Project:      "lab",
+						Project:      project,
 						Repo:         repo,
 						Home:         root,
 						Root:         root,
@@ -403,6 +421,9 @@ func TestBranchAndRunIDNamingPreservesLegacyRecords(t *testing.T) {
 					t.Fatalf("historical task T01 branch changed: got %q, want %q", got, "df3/T01")
 				}
 				gotTask := s.Tasks["T02"]
+				if gotTask.Project != project {
+					t.Fatalf("new task T02 project = %q, want %q", gotTask.Project, project)
+				}
 				if gotTask.Role != tc.wantRole {
 					t.Fatalf("new task T02 role = %q, want %q", gotTask.Role, tc.wantRole)
 				}

@@ -191,6 +191,7 @@ func TestSimplifyInteractiveRouting(t *testing.T) {
 
 func TestSimplifyLocalMergeAndDependencySnapshot(t *testing.T) {
 	h := newSimplifyRig(t)
+	h.remote = newBareRemote(t, h.Repo, h.Branch, h.base)
 	h.LocalMerge = false
 	h.changeTask("T01", func(task *book.Task) { task.Simplify = false })
 	path := "src/child/file name.go"
@@ -203,6 +204,11 @@ func TestSimplifyLocalMergeAndDependencySnapshot(t *testing.T) {
 	h.LocalMerge = true
 	h.run("T02")
 	p := h.assertSimplified("T02")
+	s := h.state()
+	if h.Project != enrolledProject || s.Tasks[p.Task].Project != h.Project || s.Projects[h.Project].Push ||
+		p.Push != "" || len(h.stages) != 0 || h.git(h.remote.bareRemote, "rev-parse", "refs/heads/main") != h.base {
+		t.Fatalf("expected local-only Simplify merge: project=%q task=%+v stages=%v", h.Project, s.Tasks[p.Task], h.stages)
+	}
 	if p.ReviewedSHA != "" || p.SHA != h.check.SHA || h.finder.BaseAfterDeps != dep.SHA || h.finder.Main == dep.SHA ||
 		!slices.Equal(h.finder.Scope, []string{path}) || !strings.Contains(h.finder.Diff, "src/a") || strings.Contains(h.check.Diff, "src/a") ||
 		h.finder.Seat != piFlashSeat || h.apply.Seat != piFlashSeat || h.check.Seat != agyHeliumSeat {
