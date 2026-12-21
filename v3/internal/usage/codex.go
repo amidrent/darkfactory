@@ -229,7 +229,11 @@ func DecodeCodexRollout(data []byte) (CodexRollout, error) {
 		if activeTurn == "" {
 			return nil
 		}
+		previous, isReplay := completedTurns[activeTurn]
 		if !activeHasSnapshot {
+			if isReplay {
+				return fmt.Errorf("%w: conflicting codex turn %q", ErrDuplicateConflict, activeTurn)
+			}
 			resetActive()
 			return nil
 		}
@@ -252,7 +256,7 @@ func DecodeCodexRollout(data []byte) (CodexRollout, error) {
 			Completion:        activeCompletion,
 			CacheWritePresent: activeFinalCacheWritePresent,
 		}
-		if previous, ok := completedTurns[activeTurn]; ok {
+		if isReplay {
 			if previous == evidence {
 				resetActive()
 				return nil
@@ -478,11 +482,15 @@ func DecodeCodexRollout(data []byte) (CodexRollout, error) {
 				if cacheWritePresent {
 					hasCacheWrite = true
 				}
+				_, replayCandidate := completedTurns[activeTurn]
 				if !activeHasSnapshot {
 					// A rollout segment retains one monotonic cumulative baseline.
 					// Any decrease in any counter is rejected; a reset requires a
-					// distinct bound rollout segment.
-					if hasLastTotal && current.less(lastTotal) {
+					// distinct bound rollout segment. A replay candidate is
+					// validated only against the completed turn's original
+					// baseline so later turns advancing lastTotal cannot turn an
+					// exact replay into a false nonmonotonic rejection.
+					if !replayCandidate && hasLastTotal && current.less(lastTotal) {
 						return CodexRollout{}, untrustedf("nonmonotonic codex cumulative counters")
 					}
 					if current.less(activeBaseline) {
@@ -503,8 +511,10 @@ func DecodeCodexRollout(data []byte) (CodexRollout, error) {
 				if tsMS > activeMaxMS {
 					activeMaxMS = tsMS
 				}
-				lastTotal = current
-				hasLastTotal = true
+				if !replayCandidate {
+					lastTotal = current
+					hasLastTotal = true
+				}
 			}
 		case "turn_context":
 			sawNonMeta = true

@@ -15,6 +15,8 @@ const (
 	jsonlT4 = "2026-01-01T00:00:04.000Z"
 	jsonlT5 = "2026-01-01T00:00:05.000Z"
 	jsonlT6 = "2026-01-01T00:00:06.000Z"
+	jsonlT7 = "2026-01-01T00:00:07.000Z"
+	jsonlT8 = "2026-01-01T00:00:08.000Z"
 )
 
 func jsonlDoc(lines ...string) string {
@@ -592,7 +594,7 @@ func TestDecodeCodexRolloutTurnReplayIdempotentAndConflict(t *testing.T) {
 		codexTaskComplete("turn-1", jsonlT2),
 		codexTaskStarted("turn-1", jsonlT3),
 		codexTurnContextLine("turn-1", "model-alpha", jsonlT3),
-		codexTokenCount(jsonlT4, 20, 4, 5, 0),
+		codexTokenCount(jsonlT4, 20, 4, 6, 0),
 		codexTaskComplete("turn-1", jsonlT4),
 	)
 	if _, err := DecodeCodexRollout([]byte(shiftedSameDelta)); !errors.Is(err, ErrDuplicateConflict) || !errors.Is(err, ErrUntrusted) {
@@ -612,6 +614,105 @@ func TestDecodeCodexRolloutTurnReplayIdempotentAndConflict(t *testing.T) {
 	)
 	if _, err := DecodeCodexRollout([]byte(sameFinalDifferentTimestamp)); !errors.Is(err, ErrDuplicateConflict) {
 		t.Fatalf("timestamp replay conflict error = %v", err)
+	}
+}
+
+func TestDecodeCodexRolloutReplaysMultipleSnapshots(t *testing.T) {
+	turn := []string{
+		codexTaskStarted("turn-1", jsonlT1),
+		codexTurnContextLine("turn-1", "model-alpha", jsonlT1),
+		codexTokenCount(jsonlT2, 100, 20, 10, 0),
+		codexTokenCount(jsonlT3, 150, 30, 15, 0),
+		codexTaskComplete("turn-1", jsonlT3),
+	}
+	lines := append([]string{codexMeta("rollout-replay-multi", "rollout-replay-multi", CodexCLIVersion, jsonlT0)}, turn...)
+	lines = append(lines, turn...)
+	rollout, err := DecodeCodexRollout([]byte(jsonlDoc(lines...)))
+	if err != nil {
+		t.Fatalf("multi-snapshot exact replay should be idempotent: %v", err)
+	}
+	if len(rollout.Records) != 1 {
+		t.Fatalf("records = %d, want 1", len(rollout.Records))
+	}
+	assertJSONLTokens(t, rollout.Records[0].Accounting.Tokens, 150, 15, 30, 0)
+	assertJSONLTokens(t, rollout.Accounting.Tokens, 150, 15, 30, 0)
+}
+
+func TestDecodeCodexRolloutReplaysTurnAfterLaterTurn(t *testing.T) {
+	turn1 := []string{
+		codexTaskStarted("turn-1", jsonlT1),
+		codexTurnContextLine("turn-1", "model-alpha", jsonlT1),
+		codexTokenCount(jsonlT2, 100, 20, 10, 0),
+		codexTokenCount(jsonlT3, 150, 30, 15, 0),
+		codexTaskComplete("turn-1", jsonlT3),
+	}
+	lines := append([]string{codexMeta("rollout-replay-later", "rollout-replay-later", CodexCLIVersion, jsonlT0)}, turn1...)
+	lines = append(lines,
+		codexTaskStarted("turn-2", jsonlT4),
+		codexTurnContextLine("turn-2", "model-alpha", jsonlT4),
+		codexTokenCount(jsonlT5, 200, 40, 20, 0),
+		codexTokenCount(jsonlT6, 250, 50, 25, 0),
+		codexTaskComplete("turn-2", jsonlT6),
+	)
+	lines = append(lines, turn1...)
+	rollout, err := DecodeCodexRollout([]byte(jsonlDoc(lines...)))
+	if err != nil {
+		t.Fatalf("exact replay after later turn should be idempotent: %v", err)
+	}
+	if len(rollout.Records) != 2 {
+		t.Fatalf("records = %d, want 2", len(rollout.Records))
+	}
+	assertJSONLTokens(t, rollout.Records[0].Accounting.Tokens, 150, 15, 30, 0)
+	assertJSONLTokens(t, rollout.Records[1].Accounting.Tokens, 100, 10, 20, 0)
+	assertJSONLTokens(t, rollout.Accounting.Tokens, 250, 25, 50, 0)
+}
+
+func TestDecodeCodexRolloutReplayPreservesLastTotal(t *testing.T) {
+	turn1 := []string{
+		codexTaskStarted("turn-1", jsonlT1),
+		codexTurnContextLine("turn-1", "model-alpha", jsonlT1),
+		codexTokenCount(jsonlT2, 100, 20, 10, 0),
+		codexTokenCount(jsonlT3, 150, 30, 15, 0),
+		codexTaskComplete("turn-1", jsonlT3),
+	}
+	lines := append([]string{codexMeta("rollout-replay-total", "rollout-replay-total", CodexCLIVersion, jsonlT0)}, turn1...)
+	lines = append(lines,
+		codexTaskStarted("turn-2", jsonlT4),
+		codexTurnContextLine("turn-2", "model-alpha", jsonlT4),
+		codexTokenCount(jsonlT5, 200, 40, 20, 0),
+		codexTokenCount(jsonlT6, 250, 50, 25, 0),
+		codexTaskComplete("turn-2", jsonlT6),
+	)
+	lines = append(lines, turn1...)
+	lines = append(lines,
+		codexTaskStarted("turn-3", jsonlT7),
+		codexTurnContextLine("turn-3", "model-alpha", jsonlT7),
+		codexTokenCount(jsonlT8, 320, 64, 32, 0),
+		codexTaskComplete("turn-3", jsonlT8),
+	)
+	rollout, err := DecodeCodexRollout([]byte(jsonlDoc(lines...)))
+	if err != nil {
+		t.Fatalf("fresh turn after replay should keep lastTotal: %v", err)
+	}
+	if len(rollout.Records) != 3 {
+		t.Fatalf("records = %d, want 3", len(rollout.Records))
+	}
+	assertJSONLTokens(t, rollout.Records[2].Accounting.Tokens, 70, 7, 14, 0)
+	assertJSONLTokens(t, rollout.Accounting.Tokens, 320, 32, 64, 0)
+}
+
+func TestDecodeCodexRolloutRejectsSnapshotlessReplayConflict(t *testing.T) {
+	log := jsonlDoc(
+		codexMeta("rollout-replay-empty", "rollout-replay-empty", CodexCLIVersion, jsonlT0),
+		codexTaskStarted("turn-1", jsonlT1),
+		codexTurnContextLine("turn-1", "model-alpha", jsonlT1),
+		codexTokenCount(jsonlT2, 100, 20, 10, 0),
+		codexTaskComplete("turn-1", jsonlT2),
+		codexTaskStarted("turn-1", jsonlT1),
+		codexTaskComplete("turn-1", jsonlT2),
+	)
+	if _, err := DecodeCodexRollout([]byte(log)); !errors.Is(err, ErrDuplicateConflict) || !errors.Is(err, ErrUntrusted) {
+		t.Fatalf("snapshotless replay conflict error = %v", err)
 	}
 }
 
