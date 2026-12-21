@@ -2,6 +2,7 @@ package usage
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 )
@@ -83,6 +84,7 @@ type codexTurnEvidence struct {
 	CompleteMS        int64
 	Completion        string
 	CacheWritePresent bool
+	SnapshotDigest    [sha256.Size]byte
 }
 
 func (c codexCounters) less(other codexCounters) bool {
@@ -190,7 +192,8 @@ func DecodeCodexRollout(data []byte) (CodexRollout, error) {
 		hasLastTotal  bool
 		hasCacheWrite bool
 
-		completedTurns = make(map[string]codexTurnEvidence)
+		activeSnapshots = sha256.New()
+		completedTurns  = make(map[string]codexTurnEvidence)
 	)
 	seen := make(map[string]JSONLRecord)
 
@@ -223,6 +226,7 @@ func DecodeCodexRollout(data []byte) (CodexRollout, error) {
 		activeLastMS = 0
 		activeFinalCacheWritePresent = false
 		activeCompletion = ""
+		activeSnapshots.Reset()
 	}
 
 	closeTurn := func() error {
@@ -255,6 +259,7 @@ func DecodeCodexRollout(data []byte) (CodexRollout, error) {
 			CompleteMS:        activeCompleteMS,
 			Completion:        activeCompletion,
 			CacheWritePresent: activeFinalCacheWritePresent,
+			SnapshotDigest:    [sha256.Size]byte(activeSnapshots.Sum(nil)),
 		}
 		if isReplay {
 			if previous == evidence {
@@ -476,13 +481,11 @@ func DecodeCodexRollout(data []byte) (CodexRollout, error) {
 				if err != nil {
 					return CodexRollout{}, err
 				}
-				if hasCacheWrite && !cacheWritePresent {
+				_, replayCandidate := completedTurns[activeTurn]
+				// closeTurn compares replay presence with the original turn, not later turns.
+				if !replayCandidate && hasCacheWrite && !cacheWritePresent {
 					return CodexRollout{}, untrustedf("codex cache_write_input_tokens omitted after being present")
 				}
-				if cacheWritePresent {
-					hasCacheWrite = true
-				}
-				_, replayCandidate := completedTurns[activeTurn]
 				if !activeHasSnapshot {
 					// A rollout segment retains one monotonic cumulative baseline.
 					// Any decrease in any counter is rejected; a reset requires a
@@ -501,6 +504,7 @@ func DecodeCodexRollout(data []byte) (CodexRollout, error) {
 				} else if current.less(activeLast) {
 					return CodexRollout{}, untrustedf("nonmonotonic codex cumulative counters")
 				}
+				fmt.Fprintf(activeSnapshots, "%d:%d:%d:%d:%d:%t\n", tsMS, current.input, current.cached, current.output, current.cacheWrite, cacheWritePresent)
 				activeFinalCacheWritePresent = cacheWritePresent
 				activeLast = current
 				activeLastMS = tsMS
@@ -512,6 +516,7 @@ func DecodeCodexRollout(data []byte) (CodexRollout, error) {
 					activeMaxMS = tsMS
 				}
 				if !replayCandidate {
+					hasCacheWrite = cacheWritePresent
 					lastTotal = current
 					hasLastTotal = true
 				}

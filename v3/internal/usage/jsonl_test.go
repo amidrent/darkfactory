@@ -638,6 +638,47 @@ func TestDecodeCodexRolloutReplaysMultipleSnapshots(t *testing.T) {
 	assertJSONLTokens(t, rollout.Accounting.Tokens, 150, 15, 30, 0)
 }
 
+func TestDecodeCodexRolloutReplayRejectsChangedIntermediateSnapshot(t *testing.T) {
+	turn := func(middleInput int64) string {
+		return jsonlDoc(
+			codexTaskStarted("turn-1", jsonlT1),
+			codexTurnContextLine("turn-1", "model-alpha", jsonlT1),
+			codexTokenCount(jsonlT2, 100, 20, 10, 0),
+			codexTokenCount(jsonlT3, middleInput, 30, 15, 0),
+			codexTokenCount(jsonlT4, 200, 40, 20, 0),
+			codexTaskComplete("turn-1", jsonlT4),
+		)
+	}
+	log := jsonlDoc(codexMeta("rollout-middle", "rollout-middle", CodexCLIVersion, jsonlT0)) + turn(150) + turn(151)
+	if _, err := DecodeCodexRollout([]byte(log)); !errors.Is(err, ErrDuplicateConflict) {
+		t.Fatalf("changed intermediate snapshot error = %v, want ErrDuplicateConflict", err)
+	}
+}
+
+func TestDecodeCodexRolloutReplayBeforeCacheWriteIntroduced(t *testing.T) {
+	first := jsonlDoc(
+		codexTaskStarted("turn-1", jsonlT1),
+		codexTurnContextLine("turn-1", "model-alpha", jsonlT1),
+		strings.Replace(codexTokenCount(jsonlT2, 100, 20, 10, 0), `,"cache_write_input_tokens":0`, "", 1),
+		codexTaskComplete("turn-1", jsonlT2),
+	)
+	second := jsonlDoc(
+		codexTaskStarted("turn-2", jsonlT3),
+		codexTurnContextLine("turn-2", "model-alpha", jsonlT3),
+		codexTokenCount(jsonlT4, 150, 30, 15, 5),
+		codexTaskComplete("turn-2", jsonlT4),
+	)
+	log := jsonlDoc(codexMeta("rollout-cache", "rollout-cache", CodexCLIVersion, jsonlT0)) + first + second + first
+	rollout, err := DecodeCodexRollout([]byte(log))
+	if err != nil {
+		t.Fatalf("exact replay before cache writes should be idempotent: %v", err)
+	}
+	if len(rollout.Records) != 2 {
+		t.Fatalf("records = %d, want 2", len(rollout.Records))
+	}
+	assertJSONLTokens(t, rollout.Accounting.Tokens, 150, 15, 30, 5)
+}
+
 func TestDecodeCodexRolloutReplaysTurnAfterLaterTurn(t *testing.T) {
 	turn1 := []string{
 		codexTaskStarted("turn-1", jsonlT1),
