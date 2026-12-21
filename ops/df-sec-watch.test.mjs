@@ -857,3 +857,80 @@ test('HMAC receipt key must stay outside backupDir and co-located forging fails'
   assert.equal(noExternalKey.ok, false);
   assert.equal(noExternalKey.observed.sqlite[0].restoreError, 'ledger_restore_receipt_unauthenticated');
 });
+
+test('existing HMAC key reached through a symlinked parent inside backupDir is rejected', async t => {
+  const root = await fixture(t);
+  const live = join(root, 'live');
+  await mkdir(live, { mode: 0o700 });
+  const path = join(live, 'decisions.db');
+  const db = new DatabaseSync(path);
+  db.exec('CREATE TABLE ledger_records(line TEXT NOT NULL)');
+  db.close();
+  const target = await mkdtemp('/dev/shm/df-backup-');
+  t.after(() => rm(target, { recursive: true, force: true }));
+  const baseline = { ...emptyBaseline(), sqlite: [{ path, backupDir: target, kind: 'decision-ledger' }] };
+  const now = () => Date.now();
+  const externalKey = join(root, LEDGER_RECEIPT_KEY_FILE);
+  assert.equal((await runLedgerDrill({ baseline, now, receiptKeyPath: externalKey }))[0].ok, true);
+
+  const insideKey = join(target, 'existing.key');
+  await writeFile(insideKey, Buffer.alloc(32, 5), { mode: 0o600 });
+  const linkedParent = join(root, 'linked-parent');
+  await symlink(target, linkedParent);
+  const keyPath = join(linkedParent, 'existing.key');
+  const receiptPath = join(target, LEDGER_RECEIPT_FILE);
+  const goodReceipt = JSON.parse(await readFile(receiptPath, 'utf8'));
+  const linkedReceipt = await signReceipt(goodReceipt, keyPath);
+  await writeFile(receiptPath, `${JSON.stringify(linkedReceipt)}\n`, { mode: 0o600 });
+
+  const before = (await readdir(target)).sort();
+  const drilled = await runLedgerDrill({ baseline, now, receiptKeyPath: keyPath });
+  assert.equal(drilled[0].ok, false);
+  assert.equal(drilled[0].code, 'ledger_receipt_key_invalid');
+  assert.deepEqual((await readdir(target)).sort(), before);
+
+  const watched = await runSecurityWatch({ baseline, dryRun: true,
+    collectOptions: { procNet: {}, now, receiptKeyPath: keyPath } });
+  assert.equal(watched.ok, false);
+  assert.equal(watched.observed.sqlite[0].restoreError, 'ledger_receipt_key_invalid');
+});
+
+test('shared HMAC key inside a second enrolled backupDir is rejected before touching any backupDir', async t => {
+  const root = await fixture(t);
+  const liveA = join(root, 'live-a'), liveB = join(root, 'live-b');
+  await mkdir(liveA, { mode: 0o700 });
+  await mkdir(liveB, { mode: 0o700 });
+  const pathA = join(liveA, 'decisions.db'), pathB = join(liveB, 'decisions.db');
+  for (const path of [pathA, pathB]) {
+    const db = new DatabaseSync(path);
+    db.exec('CREATE TABLE ledger_records(line TEXT NOT NULL)');
+    db.close();
+  }
+  const targetA = await mkdtemp('/dev/shm/df-backup-'), targetB = await mkdtemp('/dev/shm/df-backup-');
+  t.after(async () => {
+    await rm(targetA, { recursive: true, force: true });
+    await rm(targetB, { recursive: true, force: true });
+  });
+  const sharedKey = join(targetB, 'shared.key');
+  await writeFile(sharedKey, Buffer.alloc(32, 6), { mode: 0o600 });
+  const baseline = { ...emptyBaseline(), sqlite: [
+    { path: pathA, backupDir: targetA, kind: 'decision-ledger' },
+    { path: pathB, backupDir: targetB, kind: 'decision-ledger' },
+  ] };
+  const now = () => Date.now();
+  const beforeA = (await readdir(targetA)).sort();
+  const beforeB = (await readdir(targetB)).sort();
+  assert.deepEqual(beforeA, []);
+
+  const drilled = await runLedgerDrill({ baseline, now, receiptKeyPath: sharedKey });
+  assert.deepEqual(drilled.map(row => [row.ok, row.code]),
+    [[false, 'ledger_receipt_key_invalid'], [false, 'ledger_receipt_key_invalid']]);
+  assert.deepEqual((await readdir(targetA)).sort(), beforeA);
+  assert.deepEqual((await readdir(targetB)).sort(), beforeB);
+
+  const watched = await runSecurityWatch({ baseline, dryRun: true,
+    collectOptions: { procNet: {}, now, receiptKeyPath: sharedKey } });
+  assert.equal(watched.ok, false);
+  assert.deepEqual(watched.observed.sqlite.map(row => row.restoreError),
+    ['ledger_receipt_key_invalid', 'ledger_receipt_key_invalid']);
+});

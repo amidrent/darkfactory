@@ -458,6 +458,7 @@ async function collectSqlite(baseline, options) {
   const now = options.now ?? Date.now;
   if (!baseline.sqlite.length) return [];
   const Database = database ?? (await import('node:sqlite')).DatabaseSync;
+  const backupDirs = baseline.sqlite.map(entry => entry.backupDir).filter(dir => typeof dir === 'string');
   const rows = [];
   for (const entry of baseline.sqlite) {
     let db;
@@ -474,7 +475,7 @@ async function collectSqlite(baseline, options) {
             AND name NOT IN ('ledger_records','decisions','decision_proposals') LIMIT 1`).get();
           if (unexpected) throw new Error('ledger_backup_schema_invalid');
           const expected = ledgerAnchor(db);
-          const receipt = await verifyLedgerReceipt(entry.backupDir, { now, sourcePath: entry.path,
+          const receipt = await verifyLedgerReceipt(entry.backupDir, { now, sourcePath: entry.path, backupDirs,
             ...(options.receiptKeyPath !== undefined && { receiptKeyPath: options.receiptKeyPath }) });
           // Fail closed when the live ledger advanced while the artifact was being verified.
           const after = ledgerAnchor(db);

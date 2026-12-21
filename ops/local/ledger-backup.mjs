@@ -31,6 +31,7 @@ class DrillError extends Error {
   constructor(code) { super(code); this.code = code; }
 }
 const fail = code => { throw new DrillError(code); };
+const publishedReceiptErrors = new WeakSet();
 const safeCode = error => {
   const code = error?.code ?? error?.message;
   return KNOWN_CODES.has(code) ? code : 'ledger_drill_io_or_integrity_failure';
@@ -97,29 +98,57 @@ async function readReceiptKey(keyPath, errorCode, { allowMissing = false } = {})
   } finally { await handle.close(); }
 }
 
-function resolveReceiptKeyPath(backupDir, receiptKeyPath) {
+async function canonicalBackupDir(dir) {
+  try { return await realpath(dir); } catch (error) {
+    if (error.code === 'ENOENT') return dir;
+    fail('ledger_receipt_key_invalid');
+  }
+}
+
+async function validateReceiptKeyPath(backupDirs, receiptKeyPath) {
+  const dirs = Array.isArray(backupDirs) ? backupDirs : [backupDirs];
   const requested = receiptKeyPath ?? process.env.DF_LEDGER_RECEIPT_KEY ?? DEFAULT_RECEIPT_KEY_PATH;
   if (typeof requested !== 'string' || !requested.startsWith('/') || requested.split('/').includes('..') ||
       /[\x00-\x1f]/.test(requested)) fail('ledger_receipt_key_invalid');
   const keyPath = resolve(requested);
-  if (inside(backupDir, keyPath)) fail('ledger_receipt_key_invalid');
+  if (dirs.some(dir => typeof dir !== 'string' || inside(dir, keyPath))) fail('ledger_receipt_key_invalid');
+  const canonicalDirs = [];
+  for (const dir of dirs) canonicalDirs.push(await canonicalBackupDir(dir));
+  const directory = dirname(keyPath);
+  // Walk up to the nearest existing ancestor so a symlinked component can never
+  // hide the key directory inside any enrolled backup directory.
+  let probe = directory;
+  let stat;
+  for (;;) {
+    try { stat = await lstat(probe); break; } catch (error) {
+      if (error.code !== 'ENOENT') fail('ledger_receipt_key_invalid');
+      const parent = dirname(probe);
+      if (parent === probe) fail('ledger_receipt_key_invalid');
+      probe = parent;
+    }
+  }
+  if (!stat.isDirectory()) fail('ledger_receipt_key_invalid');
+  let canonicalProbe;
+  try { canonicalProbe = await realpath(probe); } catch { fail('ledger_receipt_key_invalid'); }
+  if (canonicalProbe !== probe) fail('ledger_receipt_key_invalid');
+  if (canonicalDirs.some(dir => inside(dir, probe))) fail('ledger_receipt_key_invalid');
+  if (probe === directory) {
+    if (stat.uid !== process.getuid()) fail('ledger_receipt_key_invalid');
+    if (canonicalDirs.some(dir => inside(dir, join(canonicalProbe, basename(keyPath))))) fail('ledger_receipt_key_invalid');
+  }
   return keyPath;
 }
 
-async function ensureReceiptKey(backupDir, receiptKeyPath) {
-  const keyPath = resolveReceiptKeyPath(backupDir, receiptKeyPath);
+async function ensureReceiptKey(backupDir, receiptKeyPath, backupDirs = [backupDir]) {
+  const keyPath = await validateReceiptKeyPath(backupDirs, receiptKeyPath);
   const existing = await readReceiptKey(keyPath, 'ledger_receipt_key_invalid', { allowMissing: true });
   if (existing) return existing;
   const directory = dirname(keyPath);
   try {
     await mkdir(directory, { recursive: true, mode: 0o700 });
-    const dirStat = await lstat(directory);
-    if (!dirStat.isDirectory() || dirStat.uid !== process.getuid() || await realpath(directory) !== directory ||
-        inside(backupDir, join(directory, basename(keyPath)))) fail('ledger_receipt_key_invalid');
-  } catch (error) {
-    if (error instanceof DrillError) throw error;
-    fail('ledger_receipt_key_invalid');
-  }
+  } catch { fail('ledger_receipt_key_invalid'); }
+  // Re-validate the canonical parent after creating it, before writing the key.
+  await validateReceiptKeyPath(backupDirs, keyPath);
   const key = randomBytes(32);
   const temporary = join(directory, `.${basename(keyPath)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
   let handle;
@@ -168,14 +197,14 @@ export async function validateLedgerPaths(sourcePath, backupDir) {
   return { sourcePath, backupDir };
 }
 
-async function writeSignedReceipt(backupDir, receipt, { receiptKeyPath } = {}) {
+async function writeSignedReceipt(backupDir, receipt, { receiptKeyPath, backupDirs = [backupDir] } = {}) {
   const target = await lstat(backupDir);
   if (!target.isDirectory() || target.uid !== process.getuid() || (target.mode & 0o077) ||
       await realpath(backupDir) !== backupDir) fail('ledger_backup_paths_invalid');
-  const key = await ensureReceiptKey(backupDir, receiptKeyPath);
+  const key = await ensureReceiptKey(backupDir, receiptKeyPath, backupDirs);
   const signed = { ...receipt, auth: { alg: 'hmac-sha256', mac: receiptMac(receipt, key) } };
   const temporary = join(backupDir, `.${LEDGER_RECEIPT_FILE}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
-  let handle;
+  let handle, published = false;
   try {
     handle = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
     await handle.writeFile(`${JSON.stringify(signed)}\n`);
@@ -183,10 +212,12 @@ async function writeSignedReceipt(backupDir, receipt, { receiptKeyPath } = {}) {
     await handle.close();
     handle = undefined;
     await rename(temporary, join(backupDir, LEDGER_RECEIPT_FILE));
+    published = true;
     await sync(backupDir);
   } catch (error) {
     if (handle) await handle.close();
     await rm(temporary, { force: true });
+    if (published && error && typeof error === 'object') publishedReceiptErrors.add(error);
     throw error;
   }
   return signed;
@@ -213,13 +244,14 @@ async function verifyArtifact(backupDir, artifact, expectedSha) {
   } finally { await handle.close(); }
 }
 
-export async function verifyLedgerReceipt(backupDir, { now = Date.now, maxAgeMs = LEDGER_RECEIPT_MAX_AGE_MS, sourcePath, receiptKeyPath } = {}) {
+export async function verifyLedgerReceipt(backupDir, { now = Date.now, maxAgeMs = LEDGER_RECEIPT_MAX_AGE_MS, sourcePath, receiptKeyPath, backupDirs } = {}) {
   if (typeof backupDir !== 'string' || !backupDir.startsWith('/') || !Number.isSafeInteger(maxAgeMs) || maxAgeMs <= 0) {
     fail('ledger_backup_paths_invalid');
   }
   await validateLedgerPaths(sourcePath, backupDir);
   const canonicalSourcePath = sourcePath;
-  const keyPath = resolveReceiptKeyPath(backupDir, receiptKeyPath);
+  const enrolled = Array.isArray(backupDirs) && backupDirs.length ? [...new Set([backupDir, ...backupDirs])] : [backupDir];
+  const keyPath = await validateReceiptKeyPath(enrolled, receiptKeyPath);
   let text;
   try {
     ({ text } = await readPrivateFile(join(backupDir, LEDGER_RECEIPT_FILE), 16384, 'ledger_restore_receipt_invalid'));
@@ -308,20 +340,34 @@ export async function runLedgerDrill({ baseline, now = Date.now, copyToTarget, r
   let checked;
   try { checked = validateBaseline(baseline); } catch { fail('ledger_backup_baseline_invalid'); }
   const entries = checked.sqlite.filter(entry => entry.backupDir !== undefined || entry.kind !== undefined);
+  const backupDirs = entries.map(entry => entry.backupDir).filter(dir => typeof dir === 'string');
   const results = [];
+  if (entries.length) {
+    try {
+      await validateReceiptKeyPath(backupDirs, receiptKeyPath);
+    } catch (error) {
+      for (const entry of entries) {
+        results.push({ ...(typeof entry?.path === 'string' && entry.path.startsWith('/') && { path: entry.path }),
+          ok: false, code: safeCode(error) });
+      }
+      return results;
+    }
+  }
   for (const entry of entries) {
     let db;
     try {
       if (entry.kind !== 'decision-ledger') fail('ledger_backup_paths_invalid');
-      resolveReceiptKeyPath(entry.backupDir, receiptKeyPath);
+      await validateReceiptKeyPath(backupDirs, receiptKeyPath);
       db = new DatabaseSync(entry.path, { readOnly: true });
       const receipt = await drillLedger(entry, db, { now, ...(copyToTarget && { copyToTarget }) });
       let signed;
-      try { signed = await writeSignedReceipt(entry.backupDir, receipt, { receiptKeyPath }); }
+      try { signed = await writeSignedReceipt(entry.backupDir, receipt, { receiptKeyPath, backupDirs }); }
       catch (error) {
-        const artifactDir = dirname(receipt.artifact);
-        if (inside(entry.backupDir, artifactDir) && basename(artifactDir).startsWith('snapshot-')) {
-          await rm(artifactDir, { recursive: true, force: true });
+        if (!(error && typeof error === 'object' && publishedReceiptErrors.has(error))) {
+          const artifactDir = dirname(receipt.artifact);
+          if (inside(entry.backupDir, artifactDir) && basename(artifactDir).startsWith('snapshot-')) {
+            await rm(artifactDir, { recursive: true, force: true });
+          }
         }
         throw error;
       }
