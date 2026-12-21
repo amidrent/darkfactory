@@ -16,11 +16,21 @@ function chunk(type, data) {
 // The source deliberately uses only round polylines and discs. Read their
 // coordinates from the same SVG the shell uses, without a native SVG renderer.
 const svg = await readFile("public/icons/icon.svg", "utf8");
-const [, left, top, width, height] = svg.match(/viewBox="(-?\d+) (-?\d+) (\d+) (\d+)"/).map(Number);
+function required(pattern, field) {
+  const match = svg.match(pattern);
+  if (!match) throw new Error(`Invalid public/icons/icon.svg: expected ${field}`);
+  return match.slice(1);
+}
+const [left, top, width, height] = required(
+  /viewBox="(-?\d+) (-?\d+) (\d+) (\d+)"/,
+  "an integer viewBox",
+).map(Number);
 const centerX = left + width / 2;
 const centerY = top + height / 2;
-const rgb = Buffer.from(svg.match(/<rect [^>]*fill="#([a-f\d]{6})"/i)[1], "hex");
-const radius = Number(svg.match(/stroke-width="([\d.]+)"/)[1]) / 2;
+const [tile] = required(/<rect [^>]*fill="#([a-f\d]{6})"/i, "a six-digit hex rect fill");
+const [stroke] = required(/stroke-width="(\d+(?:\.\d+)?)"/, "a numeric stroke-width");
+const rgb = Buffer.from(tile, "hex");
+const radius = Number(stroke) / 2;
 const nodes = [...svg.matchAll(/<circle cx="([\d.]+)" cy="([\d.]+)" r="([\d.]+)"/g)].map(
   ([, x, y, r]) => ({ x: Number(x), y: Number(y), r: Number(r) }),
 );

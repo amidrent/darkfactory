@@ -15,14 +15,8 @@
   --ok: #116348;
   --warn: #963c10;
   --danger: #a32435;
-  --second: #ad5527;
   --edge: #777a82;
-  --swatch-graphite: #295cc8;
-  --swatch-onyx: #007678;
-  --swatch-stone: #b6603b;
-  --swatch-dusk: #7857c2;
   --line: color-mix(in srgb, var(--ink) 12%, var(--panel));
-  --track: color-mix(in srgb, var(--ink) 10%, var(--panel));
   --tint: color-mix(in srgb, var(--accent) 8%, var(--panel));
   --warm: color-mix(in srgb, var(--warn) 8%, var(--panel));
   --lift: 0 1px 3px rgb(26 26 27 / 10%), 0 2px 8px rgb(26 26 27 / 4%);
@@ -68,7 +62,6 @@
   --ok: #77d6ac;
   --warn: #ffbb8a;
   --danger: #ff9b9b;
-  --second: #eea874;
   --edge: #9799a2;
   --lift: 0 1px 3px rgb(0 0 0 / 25%);
   --scrim: rgb(0 0 0 / 58%);
@@ -82,7 +75,6 @@
   --accent: #006275;
   --ok: #006747;
   --warn: #963817;
-  --second: #9b621f;
   --edge: #5d787d;
 }
 :root[data-palette="onyx"][data-theme="dark"] {
@@ -95,7 +87,6 @@
   --on-accent: #08292e;
   --ok: #66dfa8;
   --warn: #ffaf85;
-  --second: #e3b36e;
   --edge: #829fa6;
 }
 :root[data-palette="stone"][data-theme="light"] {
@@ -107,7 +98,6 @@
   --accent: #923b1e;
   --ok: #385d4c;
   --warn: #863517;
-  --second: #47657a;
   --edge: #827568;
 }
 :root[data-palette="stone"][data-theme="dark"] {
@@ -120,7 +110,6 @@
   --on-accent: #391f10;
   --ok: #a0d8b3;
   --warn: #ffd08e;
-  --second: #a0c4dc;
   --edge: #afa094;
 }
 :root[data-palette="dusk"][data-theme="light"] {
@@ -132,7 +121,6 @@
   --accent: #5838aa;
   --ok: #23605c;
   --warn: #834708;
-  --second: #a66510;
   --edge: #727895;
 }
 :root[data-palette="dusk"][data-theme="dark"] {
@@ -145,7 +133,6 @@
   --on-accent: #271d46;
   --ok: #85daca;
   --warn: #ffce78;
-  --second: #f0bf62;
   --edge: #9a9fca;
 }
 ::selection {
@@ -466,8 +453,22 @@ details {
   height: 34px;
   flex-shrink: 0;
   color: var(--accent);
-  background: currentColor;
-  mask: url("/icons/icon.svg#mark");
+}
+@supports (mask-image: none) or (-webkit-mask-image: none) {
+  .brand svg {
+    /* Match icon.svg without the tile; no external fragment request on /miniapp/. */
+    --dag-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Cg fill='%23ffffff'%3E%3Cg fill='none' stroke='%23ffffff' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6,18 17,7 26,7'/%3E%3Cpolyline points='6,18 17,29 29,18'/%3E%3Cpolyline points='23,18 29,18 29,24'/%3E%3C/g%3E%3Ccircle cx='6' cy='18' r='4.6'/%3E%3Ccircle cx='17' cy='29' r='4'/%3E%3Ccircle cx='28' cy='7' r='4.5'/%3E%3C/g%3E%3C/svg%3E");
+    fill: none;
+    background-color: currentColor;
+    -webkit-mask-image: var(--dag-mask);
+    mask-image: var(--dag-mask);
+    -webkit-mask-size: contain;
+    mask-size: contain;
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
+    -webkit-mask-position: center;
+    mask-position: center;
+  }
 }
 @media (forced-colors: active) {
   .brand svg {

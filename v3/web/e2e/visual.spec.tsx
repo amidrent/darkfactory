@@ -91,11 +91,15 @@ for (const [width, height] of [
       test.use({ viewport: { width, height }, colorScheme: theme, isMobile: mobile, hasTouch: mobile });
       test("three screens, safe confirmations and sheets", async ({ page }) => {
         await login(page);
-        await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
-        await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute(
-          "content",
-          theme === "dark" ? "#101318" : "#EDEFF2",
-        );
+        await expect(page.locator("html")).toHaveAttribute("data-palette", "graphite");
+        for (const scheme of [theme, theme === "dark" ? "light" : "dark", theme] as const) {
+          await page.emulateMedia({ colorScheme: scheme });
+          await expect(page.locator("html")).toHaveAttribute("data-theme", scheme);
+          await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute(
+            "content",
+            scheme === "dark" ? "#171719" : "#f4f4f2",
+          );
+        }
         await expect(page.locator("nav .count")).toHaveText("1");
         const nav = page.getByRole("navigation");
         if (mobile) {
