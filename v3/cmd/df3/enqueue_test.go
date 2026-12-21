@@ -3,10 +3,13 @@ package main
 import (
 	"df3/internal/book"
 	"df3/internal/engine"
+	"df3/internal/fault"
 	"df3/internal/runtime"
 	"df3/internal/specreview"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -90,7 +93,7 @@ func writeEnqueueCLIEnrollment(t *testing.T, dir, defaultProfile string, publish
 		t.Fatal(err)
 	}
 	err = b.Change(0, "enroll", func(x *book.Tx) error {
-		x.Put(book.Project{ID: "demo", Slots: 1, DefaultProfile: defaultProfile})
+		x.Put(book.Project{ID: "demo", Slots: 1, DefaultProfile: defaultProfile, Push: publish})
 		return nil
 	})
 	b.Close()
@@ -411,7 +414,203 @@ func assertCLIFaultCode(t *testing.T, err error, want string) {
 	if err == nil {
 		t.Fatalf("expected fault %q, got nil", want)
 	}
-	if !strings.HasPrefix(err.Error(), want) {
-		t.Fatalf("expected fault %q, got %v", want, err)
+	var flt *fault.Fault
+	if !errors.As(err, &flt) {
+		t.Fatalf("expected *fault.Fault %q, got %T (%v)", want, err, err)
+	}
+	if flt.Code != want {
+		t.Fatalf("expected fault code %q, got %q (%s)", want, flt.Code, flt.Detail)
+	}
+}
+
+func writeEnqueueCLIEnrollmentPolicy(t *testing.T, dir, bookProfile string, bookPush bool, yamlProfile string, yamlPublish bool) (string, string) {
+	t.Helper()
+	for _, args := range [][]string{
+		{"init", "-b", "main"},
+		{"config", "user.name", "Test"},
+		{"config", "user.email", "test@localhost"},
+		{"commit", "--allow-empty", "-m", "base"},
+	} {
+		if _, err := runtime.Git(dir, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db := filepath.Join(dir, "private", "book.db")
+	b, err := book.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = b.Change(0, "enroll", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "demo", Slots: 1, DefaultProfile: bookProfile, Push: bookPush})
+		return nil
+	})
+	b.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fleet := filepath.Join(dir, "fleet.yaml")
+	policy := fmt.Sprintf("projects:\n  - project: demo\n    repo: %q\n    default_profile: %s\n    publish: %t\n    seats: [{provider: agy, family: google, model: gemini-4-neon}]\n", dir, yamlProfile, yamlPublish)
+	if err := os.WriteFile(fleet, []byte(policy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return db, fleet
+}
+
+func TestEnqueueCLIPolicyCrossCheckValidateAndWrite(t *testing.T) {
+	cases := []struct {
+		name        string
+		bookProfile string
+		yamlProfile string
+		bookPush    bool
+		yamlPublish bool
+		planProfile string
+		wantCode    string
+	}{
+		{"downgrade", book.ProfileFeature, book.ProfileQuick, false, false, book.ProfileQuick, "PROFILE_DOWNGRADE"},
+		{"profile_mismatch", book.ProfileQuick, book.ProfileFeature, false, false, book.ProfileFeature, "PROJECT_POLICY_MISMATCH"},
+		{"push_mismatch", book.ProfileQuick, book.ProfileQuick, false, true, book.ProfileQuick, "PROJECT_POLICY_MISMATCH"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			db, fleet := writeEnqueueCLIEnrollmentPolicy(t, dir, tc.bookProfile, tc.bookPush, tc.yamlProfile, tc.yamlPublish)
+			plan := fmt.Sprintf(`{"plan_id":"cli-policy-%s","project":"demo","profile":"%s","outcome":"Small clean fix","tickets":[{"id_ref":"t1","title":"Small fix","dod":"Tests pass","allowed_paths":["a.go"],"priority":2,"stack":"go","field":"brownfield","review_mode":"code_only"}]}`, tc.name, tc.planProfile)
+			if err := os.WriteFile(filepath.Join(dir, "plan.json"), []byte(plan), 0600); err != nil {
+				t.Fatal(err)
+			}
+			before := bookEventCount(t, db)
+			for _, mode := range []string{"--validate", "--write"} {
+				t.Run(mode, func(t *testing.T) {
+					var out, errOut strings.Builder
+					args := []string{mode, "--book", db, "--fleet", fleet, "--project", "demo", "--plan-file", "plan.json", "--fast-track", "--fast-track-reason", "small fix", "--json"}
+					err := runEnqueueWithIO(t.Context(), args, &out, strings.NewReader(""), &errOut)
+					assertCLIFaultCode(t, err, tc.wantCode)
+					if after := bookEventCount(t, db); after != before {
+						t.Fatalf("%s mutated Book: before=%d after=%d", mode, before, after)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestEnqueueCLIRequestProfileMismatchValidateAndWrite(t *testing.T) {
+	dir := t.TempDir()
+	db, fleet := writeEnqueueCLIEnrollment(t, dir, book.ProfileFeature, false)
+	b, err := book.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = b.Change(0, "intake", func(x *book.Tx) error {
+		x.Put(book.Request{ID: "R1", Project: "demo", Title: "T", Outcome: "O", Raw: "O", Profile: book.ProfileQuick, Priority: 2, Status: "waiting_spec_review", Created: x.At})
+		return nil
+	})
+	b.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := `{"plan_id":"cli-request-profile","project":"demo","profile":"feature","outcome":"Small clean fix","tickets":[{"id_ref":"t1","title":"Small fix","dod":"Tests pass","allowed_paths":["a.go"],"priority":2,"stack":"go","field":"brownfield","review_mode":"code_only"}]}`
+	if err := os.WriteFile(filepath.Join(dir, "plan.json"), []byte(plan), 0600); err != nil {
+		t.Fatal(err)
+	}
+	before := bookEventCount(t, db)
+	for _, mode := range []string{"--validate", "--write"} {
+		t.Run(mode, func(t *testing.T) {
+			var out, errOut strings.Builder
+			args := []string{mode, "--book", db, "--fleet", fleet, "--project", "demo", "--plan-file", "plan.json", "--request-id", "R1", "--fast-track", "--fast-track-reason", "small fix", "--json"}
+			err := runEnqueueWithIO(t.Context(), args, &out, strings.NewReader(""), &errOut)
+			assertCLIFaultCode(t, err, "REQUEST_PROFILE_MISMATCH")
+			if after := bookEventCount(t, db); after != before {
+				t.Fatalf("%s mutated Book: before=%d after=%d", mode, before, after)
+			}
+		})
+	}
+	state, err := book.Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := state.View(0)
+	state.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := st.Requests["R1"]; r.Status != "waiting_spec_review" || r.Profile != book.ProfileQuick {
+		t.Fatalf("request mutated on profile mismatch: %+v", r)
+	}
+}
+
+func TestEnqueueWriteRejectsInvalidPlanBeforeCreatingBook(t *testing.T) {
+	dir := t.TempDir()
+	_, fleet := writeEnqueueCLIEnrollment(t, dir, book.ProfileFeature, true)
+	multi := `{"plan_id":"cli-publish-multi","project":"demo","profile":"feature","outcome":"Publish work","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"One","dod":"D","allowed_paths":["a.go"],"priority":2,"stack":"go","field":"brownfield"},{"id_ref":"t2","deps":["t1"],"title":"Two","dod":"D","allowed_paths":["b.go"],"priority":2,"stack":"go","field":"brownfield"}]}`
+	if err := os.WriteFile(filepath.Join(dir, "plan.json"), []byte(multi), 0600); err != nil {
+		t.Fatal(err)
+	}
+	missingBook := filepath.Join(dir, "never-created", "book.db")
+	var out, errOut strings.Builder
+	args := []string{"--write", "--book", missingBook, "--fleet", fleet, "--project", "demo", "--plan-file", "plan.json", "--spec-review-id", "SR1", "--json"}
+	err := runEnqueueWithIO(t.Context(), args, &out, strings.NewReader(""), &errOut)
+	assertCLIFaultCode(t, err, "PUBLISH_SINGLE_REQUIRED")
+	if _, statErr := os.Stat(missingBook); !os.IsNotExist(statErr) {
+		t.Fatalf("invalid write created Book file: stat err=%v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Dir(missingBook)); !os.IsNotExist(statErr) {
+		t.Fatalf("invalid write created Book parent directory: stat err=%v", statErr)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "bad.json"), []byte(`{"plan_id":`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	missingBook2 := filepath.Join(dir, "never-created-2", "book.db")
+	args[2], args[8] = missingBook2, "bad.json"
+	err = runEnqueueWithIO(t.Context(), args, &out, strings.NewReader(""), &errOut)
+	assertCLIFaultCode(t, err, "PLAN_JSON")
+	if _, statErr := os.Stat(filepath.Dir(missingBook2)); !os.IsNotExist(statErr) {
+		t.Fatalf("malformed write created Book parent directory: stat err=%v", statErr)
+	}
+}
+
+func TestEnqueueDraftCLISeparatesPlanStdoutAndDiagnosticsStderr(t *testing.T) {
+	dir := t.TempDir()
+	fleet := filepath.Join(dir, "fleet.yaml")
+	policy := fmt.Sprintf("projects:\n  - project: demo\n    repo: %q\n    default_profile: feature\n    publish: false\n    seats: [{provider: agy, family: google, model: gemini-4-neon}]\n", dir)
+	if err := os.WriteFile(fleet, []byte(policy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	input := `{"plan_id":"cli-draft-diag","outcome":"Fix report","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Fix report","dod":"Report tests pass","allowed_paths":["report.go"],"stack":"go"}]}`
+	var out, errOut strings.Builder
+	if err := runEnqueueWithIO(t.Context(), []string{"--draft", "--fleet", fleet, "--project", "demo", "--input", "-", "--json"}, &out, strings.NewReader(input), &errOut); err != nil {
+		t.Fatalf("draft CLI: %v", err)
+	}
+	dec := json.NewDecoder(strings.NewReader(out.String()))
+	dec.DisallowUnknownFields()
+	var plan engine.EnqueuePlan
+	if err := dec.Decode(&plan); err != nil {
+		t.Fatalf("stdout must parse strictly as EnqueuePlan: %v (%s)", err, out.String())
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		t.Fatalf("stdout must contain exactly one JSON plan object: %v (%s)", err, out.String())
+	}
+	if plan.PlanID != "cli-draft-diag" || plan.Project != "demo" || plan.Profile != book.ProfileFeature || len(plan.Tickets) != 1 || plan.Tickets[0].ReviewMode != "dual" {
+		t.Fatalf("unexpected drafted plan: %+v", plan)
+	}
+	if strings.Contains(out.String(), "require_spec_review") || strings.Contains(out.String(), `"gates"`) {
+		t.Fatalf("stdout contaminated with diagnostics: %s", out.String())
+	}
+	var diag engine.EnqueueDiagnostics
+	if err := json.Unmarshal([]byte(errOut.String()), &diag); err != nil {
+		t.Fatalf("stderr must be structured diagnostics JSON: %v (%s)", err, errOut.String())
+	}
+	if diag.Profile != book.ProfileFeature || !diag.Simplify || !diag.Stage3Required || len(diag.Gates) != 1 {
+		t.Fatalf("unexpected stderr diagnostics: %+v", diag)
+	}
+	gate := diag.Gates[0]
+	if gate.IDRef != "t1" || gate.Role != "worker" || !gate.RequireSpecReview || gate.SecurityAudit || !gate.Stage3Required || !gate.Simplify {
+		t.Fatalf("unexpected stderr gate diagnostics: %+v", gate)
+	}
+	for _, want := range []string{`"profile":"feature"`, `"simplify":true`, `"require_spec_review":true`, `"security_audit":false`, `"stage3_required":true`} {
+		if !strings.Contains(errOut.String(), want) {
+			t.Fatalf("stderr diagnostics missing %s: %s", want, errOut.String())
+		}
 	}
 }

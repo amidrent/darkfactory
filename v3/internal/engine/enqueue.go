@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"df3/internal/book"
+	"errors"
 	"df3/internal/fault"
 	"df3/internal/runtime"
 	"df3/internal/specreview"
@@ -28,11 +29,21 @@ const (
 )
 
 const (
-	enqueueDraftFix   = "rebuild with dfc enqueue --draft --fleet FLEET --project ID --input - --json"
-	enqueueReviewFix  = "run dfc spec-review --write --book DB --fleet FLEET --project ID --spec SPEC --plan PLAN --session-id SESSION --json then retry with --spec-review-id SR_ID"
-	enqueueReplayFix  = "reuse the exact original enqueue flags or choose a new plan_id"
-	enqueuePublishFix = "split publication into one plan containing exactly one release ticket"
+	enqueueDraftFix            = "rebuild with dfc enqueue --draft --fleet FLEET --project ID --input - --json"
+	enqueueReplayFix           = "reuse the exact original enqueue flags or choose a new plan_id"
+	enqueuePublishFix          = "split publication into one plan containing exactly one release ticket"
+	enqueueSpecReviewStaleFix  = "rerun dfc spec-review on the exact current spec, plan, tickets, and profile then retry with the new --spec-review-id"
+	enqueueSpecReviewLatestFix = "use the latest SpecReview round ID or rerun dfc spec-review"
+	enqueueUrgentDecisionFix   = "record a fresh owner-approved urgent_fast_track decision for this project and plan_id via dfc decide"
 )
+
+func specReviewCommandFix(ticketsPath string) string {
+	tickets := ""
+	if ticketsPath != "" {
+		tickets = " --tickets " + ticketsPath
+	}
+	return "run dfc spec-review --write --book DB --fleet FLEET --project ID --spec SPEC --plan PLAN" + tickets + " --session-id SESSION --json then retry with --spec-review-id SR_ID"
+}
 
 func enqueueFault(code, detail, fix string) error {
 	if fix != "" {
@@ -56,6 +67,7 @@ type EnqueueConfig struct {
 	Repo               string
 	Branch             string
 	Publish            bool
+	ProjectScope       []string
 	Seats              []runtime.Seat
 	RoleProviders      map[string][]string
 	StoreDir           string
@@ -70,6 +82,7 @@ type DraftConfig struct {
 	Seats          []runtime.Seat
 	RoleProviders  map[string][]string
 	Publish        bool
+	ProjectScope   []string
 	Simplify       bool
 }
 
@@ -343,6 +356,9 @@ func Draft(cfg DraftConfig, req DraftRequest) (DraftResult, error) {
 	if project == "" || !book.Clean(project) {
 		return DraftResult{}, enqueueFault("ENQUEUE_FLAGS", "Project ID is required and must be clean", "supply --project ID with a valid enrolled project")
 	}
+	if len(cfg.Seats) == 0 {
+		return DraftResult{}, enqueueFault("PROJECT_SEATS", "Enrolled project must configure at least one seat", "enroll worker-eligible seats in the fleet YAML")
+	}
 	if len(req.Input) == 0 || len(req.Input) > maxEnqueueDraftInputBytes {
 		return DraftResult{}, enqueueFault("PLAN_JSON", "Intake input must be a non-empty bounded JSON object", enqueueDraftFix)
 	}
@@ -379,7 +395,7 @@ func Draft(cfg DraftConfig, req DraftRequest) (DraftResult, error) {
 			field = *dt.Field
 		}
 		reviewMode := "dual"
-		if dt.ReviewMode != nil {
+		if dt.ReviewMode != nil && *dt.ReviewMode != "" {
 			reviewMode = *dt.ReviewMode
 		}
 		deps := slices.Clone(dt.Deps)
@@ -409,7 +425,7 @@ func Draft(cfg DraftConfig, req DraftRequest) (DraftResult, error) {
 	}
 	plan.Simplify = &effectiveSimplify
 	workerPool := workerEligibleSeats(cfg.Seats, cfg.RoleProviders)
-	validated, err := validatePlan(project, plan, false, workerPool, cfg.Publish, cfg.DefaultProfile)
+	validated, err := validatePlan(project, plan, false, workerPool, cfg.Publish, cfg.DefaultProfile, cfg.ProjectScope)
 	if err != nil {
 		return DraftResult{}, err
 	}
@@ -425,6 +441,14 @@ func Draft(cfg DraftConfig, req DraftRequest) (DraftResult, error) {
 		Gates:          gates,
 	}
 	return DraftResult{Plan: plan, Diagnostics: diag}, nil
+}
+
+// PrepareEnqueue runs shared strict preflight for an enqueue request without
+// reading or mutating Book. Callers can run it before opening a writable Book
+// so rejected plans never create the database file or its parent directory.
+func PrepareEnqueue(cfg EnqueueConfig, req EnqueueRequest) error {
+	_, err := prepareEnqueue(cfg, req)
+	return err
 }
 
 func prepareEnqueue(cfg EnqueueConfig, req EnqueueRequest) (preparedEnqueue, error) {
@@ -467,9 +491,6 @@ func prepareEnqueue(cfg EnqueueConfig, req EnqueueRequest) (preparedEnqueue, err
 			return preparedEnqueue{}, enqueueFault("FAST_TRACK_REASON", "Fast-track enqueue requires a clean non-empty --fast-track-reason", "pass --fast-track-reason TEXT for the explicit exception")
 		}
 	} else {
-		if reqSpecReviewID == "" {
-			return preparedEnqueue{}, enqueueFault("SPEC_REVIEW_REQUIRED", "Normal enqueue requires --spec-review-id", enqueueReviewFix)
-		}
 		if reqFastTrackReason != "" {
 			return preparedEnqueue{}, enqueueFault("ENQUEUE_MODE", "--fast-track-reason requires --fast-track", "remove --fast-track-reason or opt into explicit fast-track")
 		}
@@ -491,9 +512,16 @@ func prepareEnqueue(cfg EnqueueConfig, req EnqueueRequest) (preparedEnqueue, err
 	if err != nil {
 		return preparedEnqueue{}, err
 	}
+	if !req.FastTrack && reqSpecReviewID == "" {
+		ticketsPath := ""
+		if c, ok := book.CleanRepoRelPath(strings.TrimSpace(plan.TicketsPath)); ok {
+			ticketsPath = c
+		}
+		return preparedEnqueue{}, enqueueFault("SPEC_REVIEW_REQUIRED", "Normal enqueue requires --spec-review-id", specReviewCommandFix(ticketsPath))
+	}
 
 	workerPool := workerEligibleSeats(cfg.Seats, cfg.RoleProviders)
-	validated, err := validatePlan(project, plan, req.FastTrack, workerPool, cfg.Publish, cfg.DefaultProfile)
+	validated, err := validatePlan(project, plan, req.FastTrack, workerPool, cfg.Publish, cfg.DefaultProfile, cfg.ProjectScope)
 	if err != nil {
 		return preparedEnqueue{}, err
 	}
@@ -641,8 +669,31 @@ func validateRequestBinding(state book.State, project, requestID string) error {
 }
 
 func inspectEnqueueState(cfg EnqueueConfig, p preparedEnqueue, req EnqueueRequest, state book.State, now int64) (*EnqueueResult, bool, error) {
-	if state.Projects[p.project].ID == "" {
+	proj, ok := state.Projects[p.project]
+	if !ok || proj.ID == "" {
 		return nil, false, enqueueFault("PROJECT_NOT_ENROLLED", "Project is not enrolled in Book", "enroll the project in Book before enqueueing")
+	}
+	if proj.DefaultProfile != "" {
+		if !book.ValidProfile(proj.DefaultProfile) {
+			return nil, false, enqueueFault("PROJECT_POLICY_MISMATCH", "Book project default_profile is invalid", "re-enroll the project with a valid default_profile")
+		}
+		if profilePolicyRank(p.plan.Profile) < profilePolicyRank(proj.DefaultProfile) {
+			return nil, false, enqueueFault("PROFILE_DOWNGRADE", "plan.profile downgrades the Book-enrolled project policy", "keep the enrolled default or choose a stricter profile")
+		}
+		if cfg.DefaultProfile != "" && cfg.DefaultProfile != proj.DefaultProfile {
+			return nil, false, enqueueFault("PROJECT_POLICY_MISMATCH", "Enrolled fleet default_profile disagrees with Book project policy", "align default_profile in the 0600 fleet YAML with Book or re-enroll the project")
+		}
+	}
+	if proj.Push != cfg.Publish {
+		return nil, false, enqueueFault("PROJECT_POLICY_MISMATCH", "Enrolled fleet publication policy disagrees with Book project push policy", "align publish in the 0600 fleet YAML with Book or re-enroll the project")
+	}
+	if proj.Push && len(p.plan.Tickets) != 1 {
+		return nil, false, enqueueFault("PUBLISH_SINGLE_REQUIRED", "Publishing plans require exactly one release ticket", enqueuePublishFix)
+	}
+	if p.reqRequestID != "" {
+		if existingReq, ok := state.Requests[p.reqRequestID]; ok && existingReq.ID != "" && existingReq.Profile != "" && existingReq.Profile != p.plan.Profile {
+			return nil, false, enqueueFault("REQUEST_PROFILE_MISMATCH", fmt.Sprintf("Existing Request %s profile %q does not match resolved plan profile %q", existingReq.ID, existingReq.Profile, p.plan.Profile), "choose a Request with the matching profile or omit --request-id")
+		}
 	}
 	urgentConsume := false
 	sigID := enqueueSignalID(p.project, p.plan.PlanID)
@@ -932,7 +983,7 @@ func decodeStrictPlan(raw []byte) (EnqueuePlan, error) {
 	return plan, nil
 }
 
-func validatePlan(project string, plan EnqueuePlan, fastTrack bool, workerPool []runtime.Seat, publish bool, defaultProfile string) (validatedPlan, error) {
+func validatePlan(project string, plan EnqueuePlan, fastTrack bool, workerPool []runtime.Seat, publish bool, defaultProfile string, projectScope []string) (validatedPlan, error) {
 	if !planIDPattern.MatchString(plan.PlanID) {
 		return validatedPlan{}, enqueueFault("PLAN_ID", "plan_id must match ^[a-z0-9][a-z0-9_-]{1,63}$", enqueueDraftFix)
 	}
@@ -1020,6 +1071,12 @@ func validatePlan(project string, plan EnqueuePlan, fastTrack bool, workerPool [
 				return validatedPlan{}, enqueueFault("PLAN_ALLOWED_PATHS", fmt.Sprintf("tickets[%d].allowed_paths[%d] must be a clean repo-relative path without leading slash or ..", i, j), enqueueDraftFix)
 			}
 		}
+		if len(projectScope) > 0 {
+			intersected, scopeErr := runtime.IntersectScope(tk.AllowedPaths, projectScope)
+			if scopeErr != nil || len(intersected) == 0 {
+				return validatedPlan{}, enqueueFault("PLAN_SCOPE_EMPTY", fmt.Sprintf("tickets[%d].allowed_paths has empty intersection with the enrolled project scope %s", i, strings.Join(projectScope, ", ")), "set allowed_paths inside the enrolled project scope")
+			}
+		}
 		if tk.Priority < 1 || tk.Priority > 5 {
 			return validatedPlan{}, enqueueFault("PLAN_PRIORITY", fmt.Sprintf("tickets[%d].priority must be between 1 and 5", i), enqueueDraftFix)
 		}
@@ -1077,7 +1134,7 @@ func validatePlan(project string, plan EnqueuePlan, fastTrack bool, workerPool [
 			}
 			seenDep[dep] = true
 			if dep == tk.IDRef {
-				return validatedPlan{}, enqueueFault("PLAN_CYCLE", fmt.Sprintf("tickets[%d].deps cannot reference its own id_ref", i), enqueueDraftFix)
+				return validatedPlan{}, enqueueFault("PLAN_CYCLE", fmt.Sprintf("tickets[%d].deps[%d] cannot reference its own id_ref", i, j), enqueueDraftFix)
 			}
 			depIdx, ok := idToIdx[dep]
 			if !ok {
@@ -1107,7 +1164,13 @@ func validatePlan(project string, plan EnqueuePlan, fastTrack bool, workerPool [
 		}
 	}
 	if len(topoOrder) != len(plan.Tickets) {
-		return validatedPlan{}, enqueueFault("PLAN_CYCLE", "Ticket dependency graph contains a cycle", enqueueDraftFix)
+		var cyclic []string
+		for i, deg := range inDegree {
+			if deg > 0 {
+				cyclic = append(cyclic, fmt.Sprintf("tickets[%d]", i))
+			}
+		}
+		return validatedPlan{}, enqueueFault("PLAN_CYCLE", "Ticket dependency graph contains a cycle among "+strings.Join(cyclic, ", "), enqueueDraftFix)
 	}
 
 	return validatedPlan{
@@ -1236,25 +1299,29 @@ func verifySpecReviewBinding(
 	// Must point to the latest round of its CaseID.
 	for _, other := range s.SpecReviews {
 		if other.CaseID == sr.CaseID && other.Round > sr.Round {
-			return fault.New("SPEC_REVIEW_SUPERSEDED", "SpecReview has been superseded by a newer round")
+			return enqueueFault("SPEC_REVIEW_SUPERSEDED", "SpecReview has been superseded by a newer round", enqueueSpecReviewLatestFix)
 		}
 	}
 	if sr.Status != "pass" || sr.OpenFindings != 0 {
 		return fault.New("SPEC_REVIEW_NOT_PASSED", "SpecReview must have status pass and zero open findings")
 	}
 	if sr.SpecPath != specPath || sr.Profile != profile || sr.TicketsPath != ticketsPath {
-		return fault.New("SPEC_REVIEW_STALE", "Plan spec_path, tickets_path, or profile no longer matches SpecReview")
+		return enqueueFault("SPEC_REVIEW_STALE", "Plan spec_path, tickets_path, or profile no longer matches SpecReview", enqueueSpecReviewStaleFix)
 	}
 	if sr.PlanPath != "" && sr.PlanPath != planRelPath {
-		return fault.New("SPEC_REVIEW_STALE", "Plan path no longer matches SpecReview")
+		return enqueueFault("SPEC_REVIEW_STALE", "Plan path no longer matches SpecReview", enqueueSpecReviewStaleFix)
 	}
 	if sr.ManifestSHA256 == "" || sr.ManifestSHA256 != manifestSHA {
-		return fault.New("SPEC_REVIEW_STALE", "Recomputed ManifestSHA256 does not match SpecReview")
+		return enqueueFault("SPEC_REVIEW_STALE", "Recomputed ManifestSHA256 does not match SpecReview", enqueueSpecReviewStaleFix)
 	}
 	if sr.SpecSHA256 != specSHA || sr.PlanSHA256 != planSHA || sr.TicketsSHA256 != ticketsSHA {
-		return fault.New("SPEC_REVIEW_STALE", "Recomputed artifact SHA-256 hashes do not match SpecReview")
+		return enqueueFault("SPEC_REVIEW_STALE", "Recomputed artifact SHA-256 hashes do not match SpecReview", enqueueSpecReviewStaleFix)
 	}
 	if err := verifyPermanentReport(cfg.StoreDir, cfg.AllowTempStoreTest, sr); err != nil {
+		var flt *fault.Fault
+		if errors.As(err, &flt) && flt.Code == "SPEC_REVIEW_STALE" {
+			return enqueueFault(flt.Code, flt.Detail, enqueueSpecReviewStaleFix)
+		}
 		return err
 	}
 	return nil
@@ -1282,20 +1349,20 @@ func verifyPermanentReport(storeDir string, allowTemp bool, sr book.SpecReview) 
 func verifyUrgentDecisionState(s book.State, project, planID, decisionID string, now int64) (bool, error) {
 	d, ok := s.Decisions[decisionID]
 	if !ok || d.ID == "" {
-		return false, fault.New("URGENT_DECISION_MISMATCH", "Urgent decision ID not found")
+		return false, enqueueFault("URGENT_DECISION_MISMATCH", "Urgent decision ID not found", enqueueUrgentDecisionFix)
 	}
 	revoked, expired, consumedBy := s.DecisionStatus(d.ID, now)
 	if revoked {
-		return false, fault.New("URGENT_DECISION_REVOKED", "Urgent decision has been revoked")
+		return false, enqueueFault("URGENT_DECISION_REVOKED", "Urgent decision has been revoked", enqueueUrgentDecisionFix)
 	}
 	if expired {
-		return false, fault.New("URGENT_DECISION_EXPIRED", "Urgent decision has expired")
+		return false, enqueueFault("URGENT_DECISION_EXPIRED", "Urgent decision has expired", enqueueUrgentDecisionFix)
 	}
 	if consumedBy != "" && consumedBy != planID {
-		return false, fault.New("URGENT_DECISION_REUSED", "Urgent decision was already consumed by another plan")
+		return false, enqueueFault("URGENT_DECISION_REUSED", "Urgent decision was already consumed by another plan", enqueueUrgentDecisionFix)
 	}
 	if d.Actor != "owner" || d.Kind != "urgent_fast_track" || d.Project != project || d.Ref != planID || d.Outcome != "approved" {
-		return false, fault.New("URGENT_DECISION_MISMATCH", "Urgent decision must be an owner-approved urgent_fast_track decision matching project and plan_id")
+		return false, enqueueFault("URGENT_DECISION_MISMATCH", "Urgent decision must be an owner-approved urgent_fast_track decision matching project and plan_id", enqueueUrgentDecisionFix)
 	}
 	return consumedBy == "", nil
 }

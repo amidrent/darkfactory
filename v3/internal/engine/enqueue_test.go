@@ -1538,7 +1538,7 @@ func TestDraftResolvesStrictDefaultsProfilesAndDiagnostics(t *testing.T) {
 	if err != nil {
 		t.Fatalf("draft output must decode as strict plan: %v", err)
 	}
-	if _, err := validatePlan("demo", decoded, false, workerEligibleSeats(seats, nil), false, ""); err != nil {
+	if _, err := validatePlan("demo", decoded, false, workerEligibleSeats(seats, nil), false, "", nil); err != nil {
 		t.Fatalf("draft output must pass shared validation: %v", err)
 	}
 	if !res.Diagnostics.Valid || res.Diagnostics.Profile != book.ProfileFeature || !res.Diagnostics.Simplify || !res.Diagnostics.Stage3Required || len(res.Diagnostics.Gates) != 1 {
@@ -1640,6 +1640,12 @@ func TestDraftResolvesStrictDefaultsProfilesAndDiagnostics(t *testing.T) {
 func TestEnqueueSharedScopePublishPolicyAndMissingReview(t *testing.T) {
 	t.Run("publish_single_guard_before_mutation", func(t *testing.T) {
 		env := newEnqueueTestEnv(t)
+		if err := env.book.Change(env.now, "policy", func(x *book.Tx) error {
+			x.Put(book.Project{ID: "demo", Name: "Demo", Space: "sp1", Slots: 2, Rank: 1, Push: true})
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 		cfg := env.cfg()
 		cfg.Publish = true
 		plan := validNormalPlan()
@@ -1988,4 +1994,256 @@ func TestDraftOutputRoundTripsThroughReviewedEnqueue(t *testing.T) {
 	if err != nil || !diagReplay.Idempotent || diagReplay.Digest != res.Digest {
 		t.Fatalf("Validate replay after roundtrip: %+v, %v", diagReplay, err)
 	}
+}
+
+func (e *enqueueTestEnv) setProjectPolicy(profile string, push bool) {
+	e.t.Helper()
+	if err := e.book.Change(e.now, "policy", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "demo", Name: "Demo", Space: "sp1", Slots: 2, Rank: 1, DefaultProfile: profile, Push: push})
+		return nil
+	}); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func fastTrackPlan(planID, profile string) EnqueuePlan {
+	return EnqueuePlan{
+		PlanID:  planID,
+		Project: "demo",
+		Profile: profile,
+		Outcome: "Small clean fix",
+		Tickets: []EnqueueTicket{{
+			IDRef:        "t1",
+			Title:        "Small fix",
+			DoD:          "Regression test passes",
+			AllowedPaths: []string{"a.go"},
+			Priority:     2,
+			Stack:        "go",
+			Field:        "brownfield",
+			ReviewMode:   "code_only",
+		}},
+	}
+}
+
+func TestEnqueueBookPolicyCrossCheckValidateAndEnqueue(t *testing.T) {
+	t.Run("book_default_profile_downgrade", func(t *testing.T) {
+		env := newEnqueueTestEnv(t)
+		env.setProjectPolicy(book.ProfileFeature, false)
+		plan := fastTrackPlan("policy-downgrade", book.ProfileQuick)
+		env.writeRepoFile("docs/policy-downgrade.json", marshalPlan(t, plan))
+		req := EnqueueRequest{PlanFile: "docs/policy-downgrade.json", FastTrack: true, FastTrackReason: "small fix"}
+		before, _ := env.book.Count()
+
+		_, err := Enqueue(env.cfg(), req)
+		assertFaultCode(t, err, "PROFILE_DOWNGRADE")
+		if !strings.Contains(err.Error(), " · ") {
+			t.Fatalf("expected corrective hint, got %v", err)
+		}
+		state, _ := env.book.View(0)
+		_, err = Validate(env.cfg(), state, req)
+		assertFaultCode(t, err, "PROFILE_DOWNGRADE")
+		after, _ := env.book.Count()
+		if after != before {
+			t.Fatalf("policy downgrade mutated Book: before=%d after=%d", before, after)
+		}
+	})
+
+	t.Run("book_yaml_default_profile_mismatch", func(t *testing.T) {
+		env := newEnqueueTestEnv(t)
+		env.setProjectPolicy(book.ProfileQuick, false)
+		plan := fastTrackPlan("policy-profile-mismatch", book.ProfileFeature)
+		env.writeRepoFile("docs/policy-profile-mismatch.json", marshalPlan(t, plan))
+		cfg := env.cfg()
+		cfg.DefaultProfile = book.ProfileFeature
+		req := EnqueueRequest{PlanFile: "docs/policy-profile-mismatch.json", FastTrack: true, FastTrackReason: "small fix"}
+		before, _ := env.book.Count()
+
+		_, err := Enqueue(cfg, req)
+		assertFaultCode(t, err, "PROJECT_POLICY_MISMATCH")
+		state, _ := env.book.View(0)
+		_, err = Validate(cfg, state, req)
+		assertFaultCode(t, err, "PROJECT_POLICY_MISMATCH")
+		after, _ := env.book.Count()
+		if after != before {
+			t.Fatalf("policy mismatch mutated Book: before=%d after=%d", before, after)
+		}
+	})
+
+	t.Run("book_push_mismatch_both_directions", func(t *testing.T) {
+		env := newEnqueueTestEnv(t)
+		env.setProjectPolicy(book.ProfileQuick, true)
+		plan := fastTrackPlan("policy-push-stale-false", book.ProfileQuick)
+		env.writeRepoFile("docs/policy-push-a.json", marshalPlan(t, plan))
+		req := EnqueueRequest{PlanFile: "docs/policy-push-a.json", FastTrack: true, FastTrackReason: "small fix"}
+		before, _ := env.book.Count()
+
+		_, err := Enqueue(env.cfg(), req)
+		assertFaultCode(t, err, "PROJECT_POLICY_MISMATCH")
+		state, _ := env.book.View(0)
+		_, err = Validate(env.cfg(), state, req)
+		assertFaultCode(t, err, "PROJECT_POLICY_MISMATCH")
+		after, _ := env.book.Count()
+		if after != before {
+			t.Fatalf("push mismatch mutated Book: before=%d after=%d", before, after)
+		}
+
+		env2 := newEnqueueTestEnv(t)
+		env2.setProjectPolicy(book.ProfileQuick, false)
+		plan2 := fastTrackPlan("policy-push-stale-true", book.ProfileQuick)
+		env2.writeRepoFile("docs/policy-push-b.json", marshalPlan(t, plan2))
+		cfg2 := env2.cfg()
+		cfg2.Publish = true
+		req2 := EnqueueRequest{PlanFile: "docs/policy-push-b.json", FastTrack: true, FastTrackReason: "small fix"}
+		_, err = Enqueue(cfg2, req2)
+		assertFaultCode(t, err, "PROJECT_POLICY_MISMATCH")
+		state2, _ := env2.book.View(0)
+		_, err = Validate(cfg2, state2, req2)
+		assertFaultCode(t, err, "PROJECT_POLICY_MISMATCH")
+	})
+
+	t.Run("book_push_multi_ticket_guard", func(t *testing.T) {
+		env := newEnqueueTestEnv(t)
+		env.setProjectPolicy(book.ProfileQuick, true)
+		plan := validNormalPlan()
+		plan.PlanID = "policy-push-multi"
+		env.writeRepoFile("docs/policy-push-multi.json", marshalPlan(t, plan))
+		cfg := env.cfg()
+		cfg.Publish = true
+		req := EnqueueRequest{PlanFile: "docs/policy-push-multi.json", SpecReviewID: "SR1"}
+		before, _ := env.book.Count()
+
+		_, err := Enqueue(cfg, req)
+		assertFaultCode(t, err, "PUBLISH_SINGLE_REQUIRED")
+		state, _ := env.book.View(0)
+		_, err = Validate(cfg, state, req)
+		assertFaultCode(t, err, "PUBLISH_SINGLE_REQUIRED")
+		after, _ := env.book.Count()
+		if after != before {
+			t.Fatalf("publish guard mutated Book: before=%d after=%d", before, after)
+		}
+	})
+}
+
+func TestEnqueueProjectScopeIntersectionDraftValidateEnqueue(t *testing.T) {
+	env := newEnqueueTestEnv(t)
+	scope := []string{"v3/internal/engine/"}
+	bad := fastTrackPlan("scope-out", book.ProfileQuick)
+	bad.Tickets[0].AllowedPaths = []string{"docs/outside.md"}
+	env.writeRepoFile("docs/scope-out.json", marshalPlan(t, bad))
+	badInput := []byte(`{"plan_id":"scope-draft-out","outcome":"Fix","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Fix","dod":"D","allowed_paths":["docs/outside.md"],"stack":"go"}]}`)
+
+	_, err := Draft(DraftConfig{Project: "demo", Seats: env.seats, ProjectScope: scope}, DraftRequest{Input: badInput})
+	assertFaultCode(t, err, "PLAN_SCOPE_EMPTY")
+	if !strings.Contains(err.Error(), "tickets[0].allowed_paths") || !strings.Contains(err.Error(), "v3/internal/engine/") {
+		t.Fatalf("scope error must be indexed and mention enrolled scope: %v", err)
+	}
+
+	cfg := env.cfg()
+	cfg.ProjectScope = scope
+	req := EnqueueRequest{PlanFile: "docs/scope-out.json", FastTrack: true, FastTrackReason: "small fix"}
+	before, _ := env.book.Count()
+	_, err = Enqueue(cfg, req)
+	assertFaultCode(t, err, "PLAN_SCOPE_EMPTY")
+	state, _ := env.book.View(0)
+	_, err = Validate(cfg, state, req)
+	assertFaultCode(t, err, "PLAN_SCOPE_EMPTY")
+	after, _ := env.book.Count()
+	if after != before {
+		t.Fatalf("scope rejection mutated Book: before=%d after=%d", before, after)
+	}
+
+	goodInput := []byte(`{"plan_id":"scope-draft-in","outcome":"Fix","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Fix","dod":"D","allowed_paths":["v3/internal/engine/enqueue.go"],"stack":"go"}]}`)
+	if _, err := Draft(DraftConfig{Project: "demo", Seats: env.seats, ProjectScope: scope}, DraftRequest{Input: goodInput}); err != nil {
+		t.Fatalf("in-scope draft rejected: %v", err)
+	}
+	good := fastTrackPlan("scope-in", book.ProfileQuick)
+	good.Tickets[0].AllowedPaths = []string{"v3/internal/engine/enqueue.go"}
+	env.writeRepoFile("docs/scope-in.json", marshalPlan(t, good))
+	if _, err := Enqueue(cfg, EnqueueRequest{PlanFile: "docs/scope-in.json", FastTrack: true, FastTrackReason: "small fix"}); err != nil {
+		t.Fatalf("in-scope enqueue rejected: %v", err)
+	}
+}
+
+func TestEnqueueRequestProfileMismatchValidateAndEnqueue(t *testing.T) {
+	env := newEnqueueTestEnv(t)
+	if err := env.book.Change(0, "intake", func(x *book.Tx) error {
+		x.Put(book.Request{ID: "R1", Project: "demo", Title: "T", Outcome: "O", Raw: "O", Profile: book.ProfileQuick, Priority: 2, Status: "waiting_spec_review", Created: x.At})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	plan := fastTrackPlan("request-profile-mismatch", book.ProfileFeature)
+	env.writeRepoFile("docs/request-profile-mismatch.json", marshalPlan(t, plan))
+	req := EnqueueRequest{PlanFile: "docs/request-profile-mismatch.json", FastTrack: true, FastTrackReason: "small fix", RequestID: "R1"}
+	before, _ := env.book.Count()
+
+	_, err := Enqueue(env.cfg(), req)
+	assertFaultCode(t, err, "REQUEST_PROFILE_MISMATCH")
+	if !strings.Contains(err.Error(), " · ") {
+		t.Fatalf("expected corrective fix hint, got %v", err)
+	}
+	state, _ := env.book.View(0)
+	_, err = Validate(env.cfg(), state, req)
+	assertFaultCode(t, err, "REQUEST_PROFILE_MISMATCH")
+	after, _ := env.book.Count()
+	if after != before {
+		t.Fatalf("request profile mismatch mutated Book: before=%d after=%d", before, after)
+	}
+	stateAfter, _ := env.book.View(0)
+	if stateAfter.Requests["R1"].Status != "waiting_spec_review" || stateAfter.Requests["R1"].Profile != book.ProfileQuick {
+		t.Fatalf("request mutated on profile mismatch: %+v", stateAfter.Requests["R1"])
+	}
+}
+
+func TestEnqueueActionableHintsCycleIndicesTicketsPathAndDraftConsistency(t *testing.T) {
+	env := newEnqueueTestEnv(t)
+	env.writeRepoFile("docs/spec.md", []byte("# Spec\n"))
+	env.writeRepoFile("docs/tickets.md", []byte("# Tickets\n"))
+
+	plan := validNormalPlan()
+	plan.PlanID = "hint-tickets-path"
+	plan.Tickets = plan.Tickets[:1]
+	plan.TicketsPath = "docs/tickets.md"
+	env.writeRepoFile("docs/hint-tickets-path.json", marshalPlan(t, plan))
+	_, err := Enqueue(env.cfg(), EnqueueRequest{PlanFile: "docs/hint-tickets-path.json"})
+	assertFaultCode(t, err, "SPEC_REVIEW_REQUIRED")
+	if !strings.Contains(err.Error(), "--tickets docs/tickets.md") {
+		t.Fatalf("spec-review fix hint must include --tickets when plan has tickets_path: %v", err)
+	}
+
+	cycle := EnqueuePlan{
+		PlanID:   "hint-cycle",
+		Project:  "demo",
+		Profile:  book.ProfileFeature,
+		Outcome:  "Cycle detection",
+		SpecPath: "docs/spec.md",
+		Tickets: []EnqueueTicket{
+			{IDRef: "t1", Title: "One", DoD: "D", AllowedPaths: []string{"a.go"}, Deps: []string{"t3"}, Priority: 2, Stack: "go", Field: "brownfield"},
+			{IDRef: "t2", Title: "Two", DoD: "D", AllowedPaths: []string{"b.go"}, Deps: []string{"t1"}, Priority: 2, Stack: "go", Field: "brownfield"},
+			{IDRef: "t3", Title: "Three", DoD: "D", AllowedPaths: []string{"c.go"}, Deps: []string{"t2"}, Priority: 2, Stack: "go", Field: "brownfield"},
+		},
+	}
+	env.writeRepoFile("docs/hint-cycle.json", marshalPlan(t, cycle))
+	_, err = Enqueue(env.cfg(), EnqueueRequest{PlanFile: "docs/hint-cycle.json", SpecReviewID: "SR1"})
+	assertFaultCode(t, err, "PLAN_CYCLE")
+	for _, field := range []string{"tickets[0]", "tickets[1]", "tickets[2]"} {
+		if !strings.Contains(err.Error(), field) {
+			t.Fatalf("cycle error missing field index %s: %v", field, err)
+		}
+	}
+
+	seats := []runtime.Seat{
+		{Provider: "agy", Family: "google", Model: "gemini-4-neon"},
+	}
+	reviewModeEmpty := []byte(`{"plan_id":"hint-review-mode","outcome":"Fix","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Fix","dod":"D","allowed_paths":["a.go"],"stack":"go","review_mode":""}]}`)
+	res, err := Draft(DraftConfig{Project: "demo", Seats: seats}, DraftRequest{Input: reviewModeEmpty})
+	if err != nil {
+		t.Fatalf("Draft explicit empty review_mode: %v", err)
+	}
+	if res.Plan.Tickets[0].ReviewMode != "dual" || len(res.Diagnostics.Gates) != 1 || !res.Diagnostics.Gates[0].RequireSpecReview {
+		t.Fatalf("explicit empty review_mode must inherit dual: %+v, %+v", res.Plan.Tickets[0], res.Diagnostics.Gates)
+	}
+	minimal := []byte(`{"plan_id":"hint-no-seats","outcome":"Fix","spec_path":"docs/spec.md","tickets":[{"id_ref":"t1","title":"Fix","dod":"D","allowed_paths":["a.go"],"stack":"go"}]}`)
+	_, err = Draft(DraftConfig{Project: "demo"}, DraftRequest{Input: minimal})
+	assertFaultCode(t, err, "PROJECT_SEATS")
 }

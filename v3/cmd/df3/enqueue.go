@@ -17,10 +17,17 @@ import (
 const maxEnqueueInputBytes = 1 << 20
 
 func runEnqueue(ctx context.Context, args []string, out io.Writer) error {
-	return runEnqueueWithInput(ctx, args, out, os.Stdin)
+	return runEnqueueWithIO(ctx, args, out, os.Stdin, os.Stderr)
 }
 
 func runEnqueueWithInput(ctx context.Context, args []string, out io.Writer, stdin io.Reader) error {
+	return runEnqueueWithIO(ctx, args, out, stdin, os.Stderr)
+}
+
+func runEnqueueWithIO(ctx context.Context, args []string, out io.Writer, stdin io.Reader, errOut io.Writer) error {
+	if errOut == nil {
+		errOut = io.Discard
+	}
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
 		fmt.Fprintln(out, `dfc enqueue --write --book DB [--fleet PATH] --project ID --plan-file PATH [--spec-review-id SR_ID | --fast-track --fast-track-reason TEXT [--urgent-decision-id D_ID]] [--request-id R_ID] [--simplify] [--json]
 dfc enqueue --validate --book DB [--fleet PATH] --project ID --plan-file PATH [--spec-review-id SR_ID | --fast-track --fast-track-reason TEXT [--urgent-decision-id D_ID]] [--request-id R_ID] [--simplify] [--json]
@@ -40,7 +47,8 @@ dfc enqueue --draft --fleet PATH --project ID --input - [--profile quick|feature
 --draft reads a strict bounded JSON object from stdin (--input -), resolves the
 enrolled project default_profile (or explicit matching input/--profile), defaults
 deps:[], priority:2, field:brownfield, review_mode:dual, and prints one complete
-strict plan to stdout without opening or mutating Book.
+strict plan to stdout without opening or mutating Book. Resolved pre-Stage-3 gate
+diagnostics (effective profile, simplify and per-ticket gates) go to stderr.
 --validate runs read-only full preflight against Book without --write and reports
 profile, effective Simplify and ticket gates as diagnostics.
 project must match --project; profile: quick | feature | hardened | research.
@@ -135,6 +143,7 @@ security_audit (boolean), new_service (boolean), exception and preferred_model (
 			Seats:          p.Seats,
 			RoleProviders:  p.RoleProviders,
 			Publish:        p.Publish,
+			ProjectScope:   p.Scope,
 			Simplify:       *simplify,
 		}, engine.DraftRequest{Input: raw, Profile: *profile})
 		if err != nil {
@@ -142,7 +151,12 @@ security_audit (boolean), new_service (boolean), exception and preferred_model (
 		}
 		enc := json.NewEncoder(out)
 		enc.SetEscapeHTML(false)
-		return enc.Encode(res.Plan)
+		if err := enc.Encode(res.Plan); err != nil {
+			return err
+		}
+		diagEnc := json.NewEncoder(errOut)
+		diagEnc.SetEscapeHTML(false)
+		return diagEnc.Encode(res.Diagnostics)
 	}
 
 	if strings.TrimSpace(*profile) != "" {
@@ -164,6 +178,7 @@ security_audit (boolean), new_service (boolean), exception and preferred_model (
 		Repo:           p.Repo,
 		Branch:         p.Branch,
 		Publish:        p.Publish,
+		ProjectScope:   p.Scope,
 		Seats:          p.Seats,
 		RoleProviders:  p.RoleProviders,
 	}
@@ -199,6 +214,9 @@ security_audit (boolean), new_service (boolean), exception and preferred_model (
 
 	if !*write {
 		return fault.New("ENQUEUE_WRITE", "Pass --write to enqueue a plan into the Book")
+	}
+	if err := engine.PrepareEnqueue(cfg, req); err != nil {
+		return err
 	}
 	b, err := book.Open(strings.TrimSpace(*bookPath))
 	if err != nil {
