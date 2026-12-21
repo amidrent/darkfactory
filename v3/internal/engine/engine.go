@@ -304,18 +304,8 @@ func (e *Engine) dispatch(free int, launch func(book.Lease)) error {
 	for range limits.Slots {
 		var l book.Lease
 		err = e.B.Change(0, "dispatch", func(x *book.Tx) error {
-			// A controller may claim only the global winner. Yield to the enrolled peer otherwise.
-			for _, row := range scheduler.Rank(x.State, limits) {
-				if row.Blocked == "" {
-					if x.Tasks[row.ID].Project != e.Project {
-						x.Put(book.Queue{ID: fmt.Sprint(x.At), At: x.At, Rows: scheduler.Rank(x.State, limits), Free: limits.FreeMiB, Slots: limits.Slots, Quota: limits.Quota, SlotMiB: limits.SlotMiB, Killed: limits.Killed})
-						return nil
-					}
-					break
-				}
-			}
 			var err error
-			l, err = scheduler.Tick(x, limits, "")
+			l, err = scheduler.TickProject(x, limits, e.Project)
 			return err
 		})
 		if err != nil {

@@ -11,7 +11,6 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"slices"
 	"sync"
 	"time"
 )
@@ -128,22 +127,6 @@ func (p *Portfolio) dispatch(free int, launch func(*Engine, book.Lease)) error {
 				if ready[id] == nil {
 					project.Slots = 0
 					x.Projects[id] = project
-				}
-			}
-			if len(x.Queues) > 0 {
-				var recent book.Queue
-				for _, q := range x.Queues {
-					if q.At > recent.At {
-						recent = q
-					}
-				}
-				if recent.Chosen == "" && recent.Killed == l.Killed && recent.At > x.At-14000 && maps.Equal(recent.Quota, l.Quota) {
-					rows := scheduler.Rank(x.State, l)
-					if slices.EqualFunc(rows, recent.Rows, func(a, b book.Candidate) bool {
-						return a.ID == b.ID && a.Blocked == b.Blocked && a.Priority == b.Priority && a.Boost == b.Boost && a.Recovery == b.Recovery && slices.Equal(a.Needs, b.Needs)
-					}) {
-						return nil
-					}
 				}
 			}
 			var err error

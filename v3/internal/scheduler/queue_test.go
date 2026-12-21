@@ -1,7 +1,10 @@
 package scheduler
 
 import (
+	"crypto/sha256"
 	"df3/internal/book"
+	"fmt"
+	"path/filepath"
 	"testing"
 )
 
@@ -50,5 +53,225 @@ func TestRankAndFence(t *testing.T) {
 	x.At = v.Until
 	if Renew(x, v, true) == nil {
 		t.Fatal("stale")
+	}
+}
+
+func TestDecisionSHA256Canonical(t *testing.T) {
+	s := book.State{
+		Projects: map[string]book.Project{"z": {Slots: 1}, "a": {Slots: 3}},
+		Leases: map[string]book.Lease{
+			"b": {Project: "z", Branch: "a", Token: "held", Until: 100},
+			"c": {Project: "a", Branch: "z", Token: "held"},
+			"a": {Project: "a", Branch: "b", Token: "held"},
+			"d": {Project: "a", Branch: "a"},
+		},
+	}
+	q := book.Queue{ID: "snapshot", At: 200, Free: 400, Quota: map[string]int{"seat": 73},
+		Rows: []book.Candidate{
+			{ID: "z", Rank: 1, Priority: 2, Boost: "y", Recovery: true},
+			{ID: "a", Blocked: "deps", Needs: []string{"z", "b"}},
+		}, Expected: "z", Chosen: "a", Killed: true, Slots: 4, SlotMiB: 8,
+	}
+	// Pin the projection for offline replay, independently of the encoder.
+	const canonical = `{"Rows":[{"ID":"z","Boost":"y","Blocked":"","Priority":2,"Rank":1,"Recovery":true,"Needs":[]},` +
+		`{"ID":"a","Boost":"","Blocked":"deps","Priority":0,"Rank":0,"Recovery":false,"Needs":["z","b"]}],` +
+		`"Expected":"z","Chosen":"a","Killed":true,"Slots":4,"SlotMiB":8,"ProjectSlots":{"a":3,"z":1},` +
+		`"Occupied":[["a","b","a"],["a","z","c"],["z","a","b"]]}`
+	want := fmt.Sprintf("%x", sha256.Sum256([]byte(canonical)))
+	for range 10 {
+		got, err := DecisionSHA256(s, q)
+		if err != nil || got != want {
+			t.Fatalf("decision digest %q, want %q: %v", got, want, err)
+		}
+		q.Rows[0].Needs = []string{}
+		q.At++
+		q.Free++
+		q.Quota["seat"]++
+	}
+	q.Rows = nil
+	empty, err := DecisionSHA256(s, q)
+	q.Rows = []book.Candidate{}
+	if got, e := DecisionSHA256(s, q); err != nil || e != nil || got != empty || got == want {
+		t.Fatal("nil and empty rows must normalize to the same distinct key", err, e)
+	}
+}
+
+func TestTickDecisionTransitions(t *testing.T) {
+	x := &book.Tx{}
+	x.Put(book.Project{ID: "p", Slots: 1})
+	l := Limits{Slots: 3, SlotMiB: 1, FreeMiB: 10}
+	check := func(name string, write bool) {
+		t.Helper()
+		x.At++
+		lease, err := Tick(x, l, "")
+		q, ok := x.Queues[fmt.Sprint(x.At)]
+		if err != nil || lease.Token != "" || ok != write || ok && q.DecisionSHA256 == "" {
+			t.Fatalf("%s: write=%t, want %t, err=%v", name, ok, write, err)
+		}
+	}
+	check("initial idle", false)
+	l.Killed = true
+	check("stop", true)
+	check("same stop", false)
+	l.Killed = false
+	check("resume", true)
+	l.Slots++
+	check("global slots", true)
+	l.SlotMiB++
+	check("slot size", true)
+	x.Put(book.Project{ID: "p", Slots: 2})
+	check("project slots", true)
+	v := book.Lease{ID: "a", Project: "p", Branch: "b", Token: "held", Until: 1}
+	x.Put(v)
+	check("occupied even past deadline", true)
+	v.Until, v.Token, v.Run = 1000, "renewed", "run"
+	x.Put(v)
+	check("same owner", false)
+	v.Branch = "other"
+	x.Put(v)
+	check("branch changed", true)
+	v.Project = "other"
+	x.Put(v)
+	check("project changed", true)
+	x.Put(book.Lease{ID: v.ID})
+	v.ID = "b"
+	x.Put(v)
+	check("task changed", true)
+	x.Put(book.Lease{ID: v.ID})
+	check("last release", true)
+	check("continued idle", false)
+	// A matching older snapshot must not mask a more recent legacy one.
+	x.Put(book.Queue{ID: "legacy", At: x.At, Slots: l.Slots, SlotMiB: l.SlotMiB})
+	check("missing legacy key", true)
+	check("key established", false)
+	x.Put(book.Queue{ID: "tie", At: x.At - 1})
+	check("ambiguous latest", true)
+	check("unambiguous latest", false)
+}
+
+func TestTickProjectGuards(t *testing.T) {
+	x := &book.Tx{At: 1}
+	x.Put(book.Project{ID: "p", Slots: 1})
+	l := Limits{Slots: 1, SlotMiB: 1, FreeMiB: 10}
+	x.Put(book.Lease{ID: "held", Project: "p", Branch: "b", Token: "held"})
+	if _, err := TickProject(x, l, "p"); err != nil || len(x.Queues) != 1 {
+		t.Fatal("initial occupied slot mistaken for empty idle", err)
+	}
+	x.At++
+	x.Put(book.Lease{ID: "held"})
+	x.Put(book.Task{ID: "task", Project: "p", Branch: "b", Status: "queued"})
+	if _, err := TickProject(x, l, ""); err != book.ErrDenied {
+		t.Fatal("empty project must not authorize a global grant", err)
+	}
+	// An invalid comparison input must fail before staging any grant facts.
+	x.Put(book.Project{ID: "\xff", Slots: 1})
+	if _, err := TickProject(x, l, "p"); err == nil || x.Tasks["task"].Status != "queued" ||
+		x.Leases["task"].Token != "" || len(x.Queues) != 1 {
+		t.Fatal("invalid digest input produced a partial grant", err)
+	}
+}
+
+func TestTickTenThousandNoOps(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "store", "book.db")
+	b, err := book.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if err := b.Change(1, "seed", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "p", Slots: 1})
+		x.Put(book.Task{ID: "t", Project: "p", Branch: "b", Status: "queued"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	l := Limits{Slots: 1, SlotMiB: 10, FreeMiB: 10, Quota: map[string]int{}}
+	l.QuotaReady = func(book.Task) bool { return l.Quota["seat"] >= 5 }
+	run := func(at int64, ticks int) {
+		t.Helper()
+		if err := b.Change(at, "dispatch", func(x *book.Tx) error {
+			for range ticks {
+				l.FreeMiB++
+				l.Quota["seat"] = (l.Quota["seat"] + 1) % 5
+				if _, err := Tick(x, l, ""); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(at, err)
+		}
+	}
+	run(2, 1)
+	// Amortize SQLite schema checks under -race. A single Put anywhere in
+	// a batch makes its patch nonempty and advances the event count.
+	for i := range 100 {
+		run(2+int64(i+1)*15_001, 100)
+	}
+	if n, err := b.Count(); err != nil || n != 2 {
+		t.Fatalf("seed + baseline: got %d events: %v", n, err)
+	}
+	s, err := b.View(0)
+	q := s.Queues["2"]
+	if err != nil || s.Seq != 2 || s.Last != 2 || len(q.Rows) != 1 || q.Rows[0].Blocked != "quota" || q.DecisionSHA256 == "" {
+		t.Fatalf("unstable baseline: seq=%d last=%d queue=%+v err=%v", s.Seq, s.Last, q, err)
+	}
+}
+
+func TestRepeatedGrantAndDeviationAreAtomic(t *testing.T) {
+	for _, actual := range []string{"a", "b"} {
+		t.Run(actual, func(t *testing.T) {
+			b, err := book.Open(filepath.Join(t.TempDir(), "store", "book.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer b.Close()
+			if err := b.Change(1, "seed", func(x *book.Tx) error {
+				x.Put(book.Project{ID: "p", Slots: 1})
+				for _, id := range []string{"a", "b"} {
+					x.Put(book.Task{ID: id, Branch: id, Project: "p", Status: "queued"})
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			limits := Limits{Slots: 1, SlotMiB: 1, FreeMiB: 10}
+			if err := b.Change(2, "dispatch", func(x *book.Tx) error {
+				_, err := Tick(x, limits, "unknown")
+				return err
+			}); err != book.ErrDenied {
+				t.Fatal("invalid override", err)
+			}
+			var lastToken, lastKey string
+			for _, at := range []int64{2, 4} {
+				var lease book.Lease
+				if err := b.Change(at, "dispatch", func(x *book.Tx) error {
+					var err error
+					lease, err = Tick(x, limits, actual)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				s, err := b.View(at)
+				q := s.Queues[fmt.Sprint(at)]
+				if err != nil || s.Seq != int(at) || q.Expected != "a" || q.Chosen != actual || s.Tasks[actual].Status != "running" ||
+					lease.Token == "" || lease.Token == lastToken || s.Leases[actual].Token != lease.Token {
+					t.Fatalf("non-atomic grant at %d: seq=%d queue=%+v err=%v", at, s.Seq, q, err)
+				}
+				key, err := DecisionSHA256(s, q)
+				if err != nil || q.DecisionSHA256 != key || at == 4 && key != lastKey {
+					t.Fatal("grant digest must include post-allocation ownership, not token", err)
+				}
+				lastToken, lastKey = lease.Token, key
+				if err := b.Change(at+1, "rework", func(x *book.Tx) error {
+					task := x.Tasks[actual]
+					task.Status = "rework"
+					x.Put(task)
+					return Renew(x, lease, true)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
 	}
 }

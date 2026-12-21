@@ -94,6 +94,82 @@ func TestNineSharedProjects(t *testing.T) {
 	}
 }
 
+func TestPortfolioDecisionSuppression(t *testing.T) {
+	root, base, b := setupProfileEnv(t, false)
+	e := makeProfileEngine(root, base, b, &profileHarness{}, false)
+	e.Seats = []runtime.Seat{agentB}
+	e.Limits.Slots, e.Limits.SlotMiB = 1, 10
+	p := Portfolio{B: b, Members: []Member{{Engine: &e}}, Limits: e.Limits}
+	var grant book.Lease
+	dispatch := func(free, quota, writes int, chosen string) book.State {
+		t.Helper()
+		before := dispatchState(t, b)
+		e.Limits.Quota = map[string]int{key(agentB): quota}
+		var launched string
+		if err := p.dispatch(free, func(_ *Engine, l book.Lease) {
+			launched, grant = l.ID, l
+		}); err != nil {
+			t.Fatal(err)
+		}
+		s := dispatchState(t, b)
+		if s.Seq != before.Seq+writes || launched != chosen || writes == 0 && s.Last != before.Last {
+			t.Fatalf("free=%d quota=%d: writes=%d launch=%q, want %d/%q", free, quota, s.Seq-before.Seq, launched, writes, chosen)
+		}
+		if writes != 0 {
+			q := s.Queues[fmt.Sprint(s.Last)]
+			if q.DecisionSHA256 == "" || q.Chosen != chosen || s.Projects[e.Project].Slots != 2 {
+				t.Fatalf("missing decision or leaked project mask: %+v", q)
+			}
+		}
+		return s
+	}
+	dispatch(20, 90, 0, "") // No initial empty idle event.
+	if err := b.Change(0, "seed", func(x *book.Tx) error {
+		x.Put(book.Task{ID: "task", Branch: "branch", Project: e.Project, Role: "teamlead", Status: "queued"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	blocked := dispatch(20, 1, 1, "")
+	if row, ok := latestQueueRow(blocked, "task"); !ok || row.Blocked != "quota" {
+		t.Fatal("expected quota block", row)
+	}
+	if err := b.Change(blocked.Last+60_000, "heartbeat", func(x *book.Tx) error {
+		x.Put(book.Signal{ID: "pulse", At: x.At})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dispatch(20, 1, 0, "") // No timer-based re-emission.
+	dispatch(30, 4, 0, "")
+	blocked = dispatch(9, 4, 1, "")
+	if row, ok := latestQueueRow(blocked, "task"); !ok || row.Blocked != "ram" {
+		t.Fatal("expected memory block", row)
+	}
+	dispatch(8, 90, 0, "") // Quota now sufficient, but RAM still blocks.
+	e.Limits.Killed = true
+	dispatch(8, 90, 1, "") // Effective project slots changed, ranking did not.
+	dispatch(8, 90, 0, "")
+	e.Limits.Killed = false
+	dispatch(8, 90, 1, "")
+	allocated := dispatch(10, 90, 1, "task")
+	if grant.Token == "" || allocated.Leases[grant.ID].Token != grant.Token || allocated.Tasks[grant.ID].Status != "running" {
+		t.Fatal("missing atomic grant")
+	}
+	dispatch(20, 60, 1, "") // Empty candidate list, but the slot is held.
+	dispatch(25, 50, 0, "")
+	if err := b.Change(0, "finish", func(x *book.Tx) error {
+		task := x.Tasks[grant.ID]
+		task.Status = "done"
+		x.Put(task)
+		return scheduler.Renew(x, grant, true)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dispatch(25, 50, 1, "") // Same empty ranking; ownership was released.
+	dispatch(15, 25, 0, "")
+}
+
 func TestProviderRefresh(t *testing.T) {
 	root := t.TempDir()
 	b, err := book.Open(filepath.Join(root, "data", "book.db"))

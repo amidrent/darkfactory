@@ -3,9 +3,12 @@ package scheduler
 import (
 	"cmp"
 	"crypto/rand"
+	"crypto/sha256"
 	"df3/internal/book"
 	"df3/internal/release"
+	"encoding/json/v2"
 	"fmt"
+	"maps"
 	"slices"
 )
 
@@ -122,7 +125,80 @@ func Rank(s book.State, l Limits) []book.Candidate {
 	}
 	return rows
 }
+
+// DecisionSHA256 takes the state after allocation, including all lease changes
+// in the transaction. Replay can use the same projection before trimming it.
+func DecisionSHA256(s book.State, q book.Queue) (string, error) {
+	d := struct {
+		Rows             []book.Candidate
+		Expected, Chosen string
+		Killed           bool
+		Slots, SlotMiB   int
+		ProjectSlots     map[string]int
+		Occupied         [][3]string
+	}{
+		Rows: q.Rows, Expected: q.Expected, Chosen: q.Chosen,
+		Killed: q.Killed, Slots: q.Slots, SlotMiB: q.SlotMiB,
+		ProjectSlots: make(map[string]int, len(s.Projects)),
+	}
+	for id, p := range s.Projects {
+		d.ProjectSlots[id] = p.Slots
+	}
+	for id, lease := range s.Leases {
+		if lease.Token != "" {
+			d.Occupied = append(d.Occupied, [3]string{lease.Project, lease.Branch, id})
+		}
+	}
+	slices.SortFunc(d.Occupied, func(a, b [3]string) int { return slices.Compare(a[:], b[:]) })
+	// JSON v2 encodes nil slices (including Needs) as [], and Deterministic
+	// sorts map keys without disturbing the scheduler's row or dependency order.
+	data, err := json.Marshal(d, json.Deterministic(true))
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
+}
+
+func unchangedDecision(s book.State, q book.Queue) bool {
+	if len(s.Queues) == 0 {
+		// An initial stop or an occupied slot is not empty idle.
+		if q.Killed || len(q.Rows) != 0 {
+			return false
+		}
+		for _, lease := range s.Leases {
+			if lease.Token != "" {
+				return false
+			}
+		}
+		return true
+	}
+	// Older deviations survive trim. Never fall back to one of them when
+	// the latest snapshot has no digest, or a latest tie is ambiguous.
+	latest := int64(-1)
+	same := false
+	for _, prev := range s.Queues {
+		if prev.At > latest {
+			latest, same = prev.At, prev.DecisionSHA256 == q.DecisionSHA256
+		} else if prev.At == latest && prev.DecisionSHA256 != q.DecisionSHA256 {
+			same = false
+		}
+	}
+	return same
+}
+
 func Tick(x *book.Tx, l Limits, actual string) (book.Lease, error) {
+	return tick(x, l, actual, "")
+}
+
+// TickProject may claim only the global winner, and only for this project.
+func TickProject(x *book.Tx, l Limits, project string) (book.Lease, error) {
+	if project == "" {
+		return book.Lease{}, book.ErrDenied
+	}
+	return tick(x, l, "", project)
+}
+
+func tick(x *book.Tx, l Limits, actual, project string) (book.Lease, error) {
 	q := book.Queue{ID: fmt.Sprint(x.At), Rows: Rank(x.State, l), At: x.At, Slots: l.Slots, Free: l.FreeMiB, SlotMiB: l.SlotMiB, Killed: l.Killed, Quota: l.Quota}
 	valid := false
 	for _, r := range q.Rows {
@@ -138,16 +214,38 @@ func Tick(x *book.Tx, l Limits, actual string) (book.Lease, error) {
 	if actual != "" && !valid {
 		return book.Lease{}, book.ErrDenied
 	}
+	if project != "" && q.Expected != "" && x.Tasks[q.Expected].Project != project {
+		// The ordered rows identify the foreign winner. Yielding is not a
+		// local allocation or a queue deviation.
+		q.Expected = ""
+	}
 	q.Chosen = cmp.Or(actual, q.Expected)
-	x.Put(q)
-	if q.Chosen == "" {
+	var task book.Task
+	var lease book.Lease
+	after := x.State
+	if q.Chosen != "" {
+		task = x.Tasks[q.Chosen]
+		lease = book.Lease{ID: task.ID, Token: rand.Text(), Branch: task.Branch, Project: task.Project, Until: x.At + 30000}
+		// Include the pending grant without changing the patch's last fact.
+		after.Leases = make(map[string]book.Lease, len(x.Leases)+1)
+		maps.Copy(after.Leases, x.Leases)
+		after.Leases[lease.ID] = lease
+	}
+	var err error
+	q.DecisionSHA256, err = DecisionSHA256(after, q)
+	if err != nil {
+		return book.Lease{}, err
+	}
+	// A grant is a new audit fact even when a retry has the same decision.
+	if q.Chosen == "" && unchangedDecision(x.State, q) {
 		return book.Lease{}, nil
 	}
-	t := x.Tasks[q.Chosen]
-	lease := book.Lease{ID: t.ID, Token: rand.Text(), Branch: t.Branch, Project: t.Project, Until: x.At + 30000}
-	t.Status = "running"
-	x.Put(t)
-	x.Put(lease)
+	x.Put(q)
+	if q.Chosen != "" {
+		task.Status = "running"
+		x.Put(task)
+		x.Put(lease)
+	}
 	return lease, nil
 }
 func Renew(x *book.Tx, l book.Lease, finish bool) error {
