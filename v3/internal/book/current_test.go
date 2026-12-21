@@ -294,6 +294,64 @@ func TestReadCurrentReadOnlyAndPrivate(t *testing.T) {
 	}
 }
 
+func TestReadCurrentPrivateReadOnlyDir(t *testing.T) {
+	b, path := openTestBook(t)
+	seedProjection(t, b, 3)
+	want, head := cloneState(b.live), b.verified.hash
+	dir := filepath.Dir(path)
+	chmod := func(mode os.FileMode) {
+		t.Helper()
+		if err := os.Chmod(dir, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer chmod(0700)
+	if sealed, err := closedBook(path); err != nil || sealed {
+		t.Fatalf("fixture must have a materialized WAL pair: sealed=%t err=%v", sealed, err)
+	}
+	check := func() {
+		t.Helper()
+		got, hash, err := ReadCurrent(t.Context(), path)
+		if err != nil || hash != head || !reflect.DeepEqual(got, want) {
+			t.Fatalf("private read-only directory: seq=%d hash=%q err=%v", got.Seq, hash, err)
+		}
+	}
+	chmod(0500)
+	check()
+	check() // cached snapshot still validates the directory and journal
+	rejectProjectionOpen(t, path)
+	rejectProjectionChange(t, b)
+	for _, mode := range []os.FileMode{0755, 0555, 0750, 0777} {
+		chmod(mode)
+		rejectCurrent(t, path)
+		if _, err := Verify(path); !errors.Is(err, ErrBookSchema) {
+			t.Fatalf("verify allowed %o: %v", mode, err)
+		}
+	}
+	chmod(0700)
+	if err := os.WriteFile(path+migrationJournalSuffix, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	chmod(0500)
+	if _, _, err := ReadCurrent(t.Context(), path); !errors.Is(err, ErrMaintenance) {
+		t.Fatalf("read through migration: %v", err)
+	}
+	if _, err := Verify(path); !errors.Is(err, ErrBookBusy) {
+		t.Fatalf("verified through migration: %v", err)
+	}
+	chmod(0700)
+	if err := os.Remove(path + migrationJournalSuffix); err != nil {
+		t.Fatal(err)
+	}
+	b.Close()
+	chmod(0500)
+	check() // checkpointed immutable read
+	if guard, err := LockMaintenance(path); err == nil {
+		_ = guard.Close()
+		t.Fatal("maintenance allowed on 0500 directory")
+	}
+}
+
 func TestReadCurrentClosedBookDoesNotCreateSidecars(t *testing.T) {
 	b, path := openTestBook(t)
 	seedProjection(t, b, 3)

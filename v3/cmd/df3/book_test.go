@@ -5,20 +5,33 @@ import (
 	"context"
 	"database/sql"
 	"df3/internal/book"
+	"df3/internal/fault"
+	"df3/internal/notify"
 	"encoding/json"
 	"errors"
-	"net/http"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func bookVerifyPath(t *testing.T) string {
 	t.Helper()
 	return filepath.Join(t.TempDir(), "private", "book.db")
+}
+
+func bookReceiptPath(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(dir, "head")
 }
 
 func bookVerifySeed(t *testing.T, path string, n int) {
@@ -60,12 +73,18 @@ func bookVerifyJSON(t *testing.T, ctx context.Context, args ...string) (map[stri
 	var out bytes.Buffer
 	err := runWithOut(ctx, args, &out)
 	raw := out.String()
-	if strings.TrimSpace(raw) == "" {
-		return nil, err, raw
-	}
 	var parsed map[string]json.RawMessage
-	if jsonErr := json.Unmarshal([]byte(strings.TrimSpace(raw)), &parsed); jsonErr != nil {
-		return nil, err, raw
+	if jsonErr := json.Unmarshal(out.Bytes(), &parsed); jsonErr != nil || parsed == nil {
+		t.Fatalf("%v: missing or invalid JSON: %q (%v, command error %v)", args, raw, jsonErr, err)
+	}
+	if err != nil {
+		var f *fault.Fault
+		var code string
+		if !errors.As(err, &f) || len(parsed) != 3 || string(parsed["ok"]) != "false" ||
+			json.Unmarshal(parsed["code"], &code) != nil || code == "" || code != f.Code ||
+			string(parsed["retryable"]) != fmt.Sprint(code == "BOOK_BUSY" || code == "TIMEOUT") {
+			t.Fatalf("%v: invalid failure envelope: %s (%v)", args, raw, err)
+		}
 	}
 	return parsed, err, raw
 }
@@ -100,8 +119,8 @@ func TestBookVerifyCurrentJSONAndFlags(t *testing.T) {
 		json.Unmarshal(parsed["state_sha256"], &state) != nil || len(state) != 64 {
 		t.Fatalf("missing hashes: %s", raw)
 	}
-	if fi, err := os.Lstat(book.HeadReceiptPath(path)); err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0600 {
-		t.Fatalf("head receipt not protected: %v %v", fi, err)
+	if _, err := os.Lstat(path + ".head"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("default verify created a receipt: %v", err)
 	}
 	var human bytes.Buffer
 	if err := runWithOut(t.Context(), []string{"book", "verify", "--book", path}, &human); err != nil {
@@ -110,21 +129,34 @@ func TestBookVerifyCurrentJSONAndFlags(t *testing.T) {
 	if !strings.Contains(human.String(), "ok=true format=1 seq=2") {
 		t.Fatalf("human output: %s", human.String())
 	}
-	// Replay is idempotent for an already pinned head.
-	if _, err, _ := bookVerifyJSON(t, t.Context(), "book", "verify", "--book", path, "--json"); err != nil {
+	if _, err, _ := bookVerifyJSON(t, t.Context(), "book", "verify", "-book="+path, "-json"); err != nil {
 		t.Fatal(err)
 	}
-
-	var help bytes.Buffer
-	if err := runWithOut(t.Context(), []string{"book", "--help"}, &help); err != nil || !strings.Contains(help.String(), "verify --book DB") {
-		t.Fatalf("help: %q %v", help.String(), err)
+	for _, args := range [][]string{{"book", "--help"}, {"book", "verify", "--help"}, {"book", "verify", "-h"}} {
+		var help bytes.Buffer
+		if err := runWithOut(t.Context(), args, &help); err != nil || !strings.Contains(help.String(), "verify --book DB") || !strings.Contains(help.String(), "--pin-receipt") {
+			t.Fatalf("help: %q %v", help.String(), err)
+		}
+	}
+	for _, args := range [][]string{{"book"}, {"book", "migrate"}} {
+		var out bytes.Buffer
+		if err := runWithOut(t.Context(), args, &out); err == nil || !strings.Contains(err.Error(), "BOOK_COMMAND") || out.Len() != 0 {
+			t.Fatalf("%v: expected BOOK_COMMAND, got %v %q", args, err, out.String())
+		}
 	}
 	for _, tc := range []struct {
 		args []string
 		code string
 	}{
-		{[]string{"book"}, "BOOK_COMMAND"},
-		{[]string{"book", "migrate"}, "BOOK_COMMAND"},
+		{[]string{"book", "migrate", "--json"}, "BOOK_COMMAND"},
+		{[]string{"book", "verify", "--book", "--json"}, "BOOK_FLAGS"},
+		{[]string{"book", "verify", "--book", "--legacy", "--json"}, "BOOK_FLAGS"},
+		{[]string{"book", "verify", "---book", path, "--json"}, "BOOK_FLAGS"},
+		{[]string{"book", "verify", "--book", path, "--receipt", "--json"}, "BOOK_FLAGS"},
+		{[]string{"book", "verify", "--book", path, "--pin-receipt", "--json"}, "BOOK_FLAGS"},
+		{[]string{"book", "verify", "--book", path, "--pin-receipt=", "--json"}, "BOOK_FLAGS"},
+		{[]string{"book", "verify", "--book", path, "--receipt=x", "--pin-receipt=y", "--json"}, "BOOK_FLAGS"},
+		{[]string{"book", "verify", "--book", path, "--json=false", "--json"}, "BOOK_FLAGS"},
 		{[]string{"book", "verify", "--book", path, "--book", path, "--json"}, "BOOK_FLAGS"},
 		{[]string{"book", "verify", "--book", path, "--write", "--json"}, "BOOK_FLAGS"},
 		{[]string{"book", "verify", "--book", path, "extra", "--json"}, "BOOK_FLAGS"},
@@ -134,16 +166,81 @@ func TestBookVerifyCurrentJSONAndFlags(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), tc.code) {
 			t.Fatalf("%v: expected %s, got %v raw=%s", tc.args, tc.code, err, raw)
 		}
-		if len(parsed) != 0 {
-			var ok bool
-			var code string
-			var retryable bool
-			if json.Unmarshal(parsed["ok"], &ok) != nil || ok ||
-				json.Unmarshal(parsed["code"], &code) != nil || code != tc.code ||
-				json.Unmarshal(parsed["retryable"], &retryable) != nil || retryable {
-				t.Fatalf("%v: unexpected failure JSON: %s", tc.args, raw)
+		if string(parsed["code"]) != `"`+tc.code+`"` {
+			t.Fatalf("%v: unexpected failure JSON: %s", tc.args, raw)
+		}
+	}
+}
+
+func TestBookVerifyReadOnlyByDefault(t *testing.T) {
+	for _, mode := range []os.FileMode{0700, 0500} {
+		for _, kind := range []string{"current", "live WAL", "legacy"} {
+			t.Run(fmt.Sprintf("%04o/%s", mode, kind), func(t *testing.T) {
+				path := bookVerifyPath(t)
+				bookVerifySeed(t, path, 3)
+				args := []string{"book", "verify", "--book", path, "--json"}
+				wantSeq := "3"
+				switch kind {
+				case "live WAL":
+					wantSeq = "4"
+					b, err := book.OpenExisting(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer b.Close()
+					if err := b.Change(4, "seed", func(x *book.Tx) error { x.Put(book.Task{ID: "D"}); return nil }); err != nil {
+						t.Fatal(err)
+					}
+				case "legacy":
+					bookVerifySQL(t, path, `DROP TABLE book_state`, `PRAGMA user_version=0`)
+					args = append(args, "--legacy")
+				}
+				dir := filepath.Dir(path)
+				if err := os.Chmod(dir, mode); err != nil {
+					t.Fatal(err)
+				}
+				defer os.Chmod(dir, 0700)
+				before, err := os.ReadDir(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Also catch temporary sidecars created and unlinked within the call.
+				fd, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer unix.Close(fd)
+				if _, err := unix.InotifyAddWatch(fd, dir, unix.IN_CREATE|unix.IN_DELETE|unix.IN_MOVE|unix.IN_MODIFY); err != nil {
+					t.Fatal(err)
+				}
+				if parsed, err, raw := bookVerifyJSON(t, t.Context(), args...); err != nil || string(parsed["seq"]) != wantSeq {
+					t.Fatalf("read-only verify expected seq=%s: %v %s", wantSeq, err, raw)
+				}
+				after, err := os.ReadDir(dir)
+				if err != nil || !reflect.DeepEqual(before, after) {
+					t.Fatalf("Book directory changed: %v -> %v (%v)", before, after, err)
+				}
+				if n, err := unix.Read(fd, make([]byte, 4096)); !errors.Is(err, unix.EAGAIN) {
+					t.Fatalf("verification changed the Book directory: %d bytes of events (%v)", n, err)
+				}
+			})
+		}
+	}
+}
+
+func TestBookVerifyReceiptMustBeOffDB(t *testing.T) {
+	path := bookVerifyPath(t)
+	bookVerifySeed(t, path, 1)
+	for _, suffix := range []string{"", "-wal", "-shm", ".migration", ".head", ".other"} {
+		for _, flag := range []string{"--receipt", "--pin-receipt"} {
+			parsed, err, raw := bookVerifyJSON(t, t.Context(), "book", "verify", "--book", path, flag, path+suffix, "--json")
+			if err == nil || string(parsed["code"]) != `"BOOK_CHAIN"` {
+				t.Fatalf("%s %s: %v %s", flag, suffix, err, raw)
 			}
 		}
+	}
+	if files, err := os.ReadDir(filepath.Dir(path)); err != nil || len(files) != 1 || files[0].Name() != filepath.Base(path) {
+		t.Fatalf("rejected paths created files: %v %v", files, err)
 	}
 }
 
@@ -168,7 +265,7 @@ func TestBookVerifyModesAndPhaseErrors(t *testing.T) {
 	if json.Unmarshal(parsed["ok"], &ok) != nil || ok || json.Unmarshal(parsed["code"], &code) != nil || code != "BOOK_SCHEMA" {
 		t.Fatalf("legacy rejection JSON: %s", raw)
 	}
-	if _, err := os.Lstat(book.HeadReceiptPath(legacy)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(legacy + ".head"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("failed verify created receipt: %v", err)
 	}
 	parsed, err, raw = bookVerifyJSON(t, t.Context(), "book", "verify", "--legacy", "--book", legacy, "--json")
@@ -179,6 +276,19 @@ func TestBookVerifyModesAndPhaseErrors(t *testing.T) {
 	if json.Unmarshal(parsed["format"], &format) != nil || format != 0 ||
 		json.Unmarshal(parsed["seq"], &seq) != nil || seq != 2 {
 		t.Fatalf("legacy result: %s", raw)
+	}
+
+	receipt := bookReceiptPath(t)
+	if parsed, err, raw := bookVerifyJSON(t, t.Context(), "book", "verify", "--legacy", "--book", legacy, "--pin-receipt", receipt, "--json"); err == nil || string(parsed["code"]) != `"BOOK_FLAGS"` {
+		t.Fatalf("legacy pin accepted: %v %s", err, raw)
+	}
+	if entries, err := os.ReadDir(filepath.Dir(receipt)); err != nil || len(entries) != 0 {
+		t.Fatalf("legacy pin touched receipt directory: %v %v", entries, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if parsed, err, raw := bookVerifyJSON(t, ctx, "book", "verify", "--book", current, "--json"); err == nil || string(parsed["code"]) != `"CANCELLED"` {
+		t.Fatalf("cancellation: %v %s", err, raw)
 	}
 
 	schema := bookVerifyPath(t)
@@ -232,7 +342,7 @@ func TestBookVerifyModesAndPhaseErrors(t *testing.T) {
 	if len(beforeEntries) != len(afterEntries) || !bytes.Equal(beforeDB, afterDB) {
 		t.Fatalf("corrupt verify changed files: %v -> %v", beforeEntries, afterEntries)
 	}
-	if _, err := os.Lstat(book.HeadReceiptPath(state)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(state + ".head"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("corrupt verify wrote receipt: %v", err)
 	}
 
@@ -251,6 +361,27 @@ func TestBookVerifyModesAndPhaseErrors(t *testing.T) {
 	if json.Unmarshal(parsed["code"], &code) != nil || code != "BOOK_BUSY" ||
 		json.Unmarshal(parsed["retryable"], &retryable) != nil || !retryable {
 		t.Fatalf("busy failure JSON: %s", raw)
+	}
+}
+
+func TestBookVerifyReplayMismatch(t *testing.T) {
+	// Both rows and their digests are genuine; only the projection lags.
+	path, earlier := bookVerifyPath(t), bookVerifyPath(t)
+	bookVerifySeed(t, path, 2)
+	bookVerifySeed(t, earlier, 1)
+	db, err := sql.Open("sqlite", "file:"+path+"?mode=rw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`ATTACH DATABASE ? AS earlier;
+		DELETE FROM main.book_state;
+		INSERT INTO main.book_state SELECT * FROM earlier.book_state`, earlier)
+	if closeErr := db.Close(); err != nil || closeErr != nil {
+		t.Fatalf("stale projection fixture: %v %v", err, closeErr)
+	}
+	parsed, err, raw := bookVerifyJSON(t, t.Context(), "book", "verify", "--book", path, "--json")
+	if err == nil || string(parsed["code"]) != `"BOOK_STATE_MISMATCH"` {
+		t.Fatalf("stale projection accepted: %v %s", err, raw)
 	}
 }
 
@@ -313,7 +444,11 @@ func TestBookVerifyProofGreenAndFailure(t *testing.T) {
 	if json.Unmarshal(parsed["ok"], &ok) != nil || ok || json.Unmarshal(parsed["code"], &code) != nil || code != "BOOK_PROOF" {
 		t.Fatalf("proof failure JSON: %s", raw)
 	}
-	if _, err := os.Lstat(book.HeadReceiptPath(failure)); !errors.Is(err, os.ErrNotExist) {
+	receipt := bookReceiptPath(t)
+	if parsed, err, raw := bookVerifyJSON(t, t.Context(), "book", "verify", "--book", failure, "--pin-receipt", receipt, "--json"); err == nil || string(parsed["code"]) != `"BOOK_PROOF"` {
+		t.Fatalf("pinned non-green proof: %v %s", err, raw)
+	}
+	if _, err := os.Lstat(receipt); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("proof failure wrote receipt: %v", err)
 	}
 }
@@ -325,9 +460,20 @@ func TestBookVerifyHeadReceiptContinuity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	parsed, err, raw := bookVerifyJSON(t, t.Context(), "book", "verify", "--book", path, "--json")
+	receiptPath := bookReceiptPath(t)
+	verify := func(flag string) (map[string]json.RawMessage, error, string) {
+		return bookVerifyJSON(t, t.Context(), "book", "verify", "--book", path, flag, receiptPath, "--json")
+	}
+	if parsed, err, raw := verify("--receipt"); err == nil || string(parsed["code"]) != `"BOOK_CHAIN"` {
+		t.Fatalf("missing receipt accepted: %v %s", err, raw)
+	}
+	parsed, err, raw := verify("--pin-receipt")
 	if err != nil {
-		t.Fatalf("initial verify: %v raw=%s", err, raw)
+		t.Fatalf("initial pin: %v raw=%s", err, raw)
+	}
+	before, err := os.ReadFile(receiptPath)
+	if err != nil {
+		t.Fatal(err)
 	}
 	var seq int
 	if json.Unmarshal(parsed["seq"], &seq) != nil || seq != 2 {
@@ -346,28 +492,46 @@ func TestBookVerifyHeadReceiptContinuity(t *testing.T) {
 		t.Fatal(err)
 	}
 	b.Close()
-	parsed, err, raw = bookVerifyJSON(t, t.Context(), "book", "verify", "--book", path, "--json")
+	parsed, err, raw = verify("--receipt")
 	if err != nil || json.Unmarshal(parsed["seq"], &seq) != nil || seq != 3 {
 		t.Fatalf("descendant verify: %v raw=%s", err, raw)
 	}
-	receiptPath := book.HeadReceiptPath(path)
-	pinned, err := os.ReadFile(receiptPath)
-	if err != nil {
+	if after, err := os.ReadFile(receiptPath); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("read-only check advanced the receipt: %v", err)
+	}
+	if _, err, _ := verify("--pin-receipt"); err != nil {
 		t.Fatal(err)
+	}
+	pinned, err := os.ReadFile(receiptPath)
+	if err != nil || bytes.Equal(before, pinned) {
+		t.Fatalf("explicit pin did not advance receipt: %v", err)
 	}
 	// Restoring an internally valid older image must fail receipt continuity
 	// and must not rewrite the receipt.
 	if err := os.WriteFile(path, seq2Image, 0600); err != nil {
 		t.Fatal(err)
 	}
-	parsed, err, raw = bookVerifyJSON(t, t.Context(), "book", "verify", "--book", path, "--json")
-	if err == nil || !strings.Contains(err.Error(), "BOOK_CHAIN") {
-		t.Fatalf("rollback behind receipt accepted: %v raw=%s", err, raw)
+	for _, flag := range []string{"--receipt", "--pin-receipt"} {
+		if parsed, err, raw = verify(flag); err == nil || string(parsed["code"]) != `"BOOK_CHAIN"` {
+			t.Fatalf("%s accepted rollback: %v raw=%s", flag, err, raw)
+		}
 	}
-	var ok bool
-	var code string
-	if json.Unmarshal(parsed["ok"], &ok) != nil || ok || json.Unmarshal(parsed["code"], &code) != nil || code != "BOOK_CHAIN" {
-		t.Fatalf("rollback failure JSON: %s", raw)
+	clearServeEnv(t)
+	for _, fromEnv := range []bool{false, true} {
+		args := []string{"serve", "--book", path, "--addr", "127.0.0.1:0"}
+		t.Setenv("DF_BOOK_HEAD_RECEIPT", "")
+		if fromEnv {
+			t.Setenv("DF_BOOK_HEAD_RECEIPT", receiptPath)
+		} else {
+			args = append(args, "--head-receipt", receiptPath)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		var out bytes.Buffer
+		err := runWithOut(ctx, args, &out)
+		cancel()
+		if err == nil || !strings.Contains(err.Error(), "BOOK_CHAIN") {
+			t.Fatalf("serve accepted rollback (env=%v): %v", fromEnv, err)
+		}
 	}
 	stillPinned, err := os.ReadFile(receiptPath)
 	if err != nil || !reflect.DeepEqual(stillPinned, pinned) {
@@ -375,29 +539,91 @@ func TestBookVerifyHeadReceiptContinuity(t *testing.T) {
 	}
 }
 
-func TestServeValidatesCurrentReaderBeforeWarmup(t *testing.T) {
-	path := bookVerifyPath(t)
-	bookVerifySeed(t, path, 3)
-	bookVerifySQL(t, path,
-		`DROP TRIGGER immutable`,
-		`UPDATE book_events SET event_kind='changed' WHERE seq=1`,
-		`CREATE TRIGGER immutable BEFORE UPDATE ON book_events BEGIN SELECT RAISE(ABORT,'immutable'); END`)
-	live, err := book.Open(path)
+type admissionProbe struct {
+	*book.Book
+	views, events, listens int
+	viewErr                error
+}
+
+func (p *admissionProbe) View(at int64) (book.State, error) {
+	p.views++
+	if p.viewErr != nil {
+		return book.State{}, p.viewErr
+	}
+	return p.Book.View(at)
+}
+
+func (p *admissionProbe) EventsSinceContext(context.Context, int64, int, int) (notify.Response, error) {
+	p.events++
+	return notify.Response{}, nil
+}
+
+func (p *admissionProbe) ListenAndServe() error { p.listens++; return nil }
+func (p *admissionProbe) Close() error          { return nil }
+
+func TestServeAdmitsGreenBookWithReceipt(t *testing.T) {
+	path, receipt := bookVerifyPath(t), bookReceiptPath(t)
+	bookVerifyProofFixture(t, path, true)
+	if _, err, _ := bookVerifyJSON(t, t.Context(), "book", "verify", "--book", path, "--pin-receipt", receipt, "--json"); err != nil {
+		t.Fatal(err)
+	}
+	live, err := book.OpenExisting(path)
 	if err != nil {
-		t.Fatalf("interior tamper unexpectedly failed cold open: %v", err)
+		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-	srv := &http.Server{Addr: "127.0.0.1:0", Handler: http.NotFoundHandler()}
-	if err := serveWithWarmup(ctx, srv, live); !errors.Is(err, book.ErrBookChain) {
-		live.Close()
-		t.Fatalf("serveWithWarmup accepted corrupt current state: %v", err)
+	defer live.Close()
+	probe := &admissionProbe{Book: live}
+	if err := serveVerified(t.Context(), probe, probe, receipt); err != nil || probe.views != 1 || probe.events != 1 || probe.listens != 1 {
+		t.Fatalf("admission: err=%v views=%d events=%d listens=%d", err, probe.views, probe.events, probe.listens)
 	}
-	live.Close()
-	// The CLI must surface the Book phase code, never a bind/listen fallback.
-	var out bytes.Buffer
-	err = runWithOut(ctx, []string{"serve", "--book", path, "--addr", "127.0.0.1:0"}, &out)
-	if err == nil || !strings.Contains(err.Error(), "BOOK_CHAIN") || strings.Contains(err.Error(), "SERVE_LISTEN") {
-		t.Fatalf("serve CLI corrupt current state: %v", err)
+}
+
+func TestServeValidatesCurrentReaderBeforeWarmup(t *testing.T) {
+	clearServeEnv(t)
+	t.Setenv("DF_BOOK_HEAD_RECEIPT", "")
+	for _, tc := range []struct {
+		name  string
+		want  error
+		views int
+	}{
+		{"interior tamper", book.ErrBookChain, 0},
+		{"non-green proof", book.ErrBookProof, 1},
+		{"view failure", book.ErrBookStateMismatch, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := bookVerifyPath(t)
+			var viewErr error
+			switch tc.want {
+			case book.ErrBookChain:
+				bookVerifySeed(t, path, 3)
+				bookVerifySQL(t, path, `DROP TRIGGER immutable`,
+					`UPDATE book_events SET event_kind='changed' WHERE seq=1`,
+					`CREATE TRIGGER immutable BEFORE UPDATE ON book_events BEGIN SELECT RAISE(ABORT,'immutable'); END`)
+			case book.ErrBookProof:
+				bookVerifyProofFixture(t, path, false)
+			default:
+				bookVerifySeed(t, path, 1)
+				viewErr = errors.New("live projection unavailable")
+			}
+			live, err := book.Open(path)
+			if err != nil {
+				t.Fatalf("fixture unexpectedly failed cold open: %v", err)
+			}
+			probe := &admissionProbe{Book: live, viewErr: viewErr}
+			err = serveVerified(t.Context(), probe, probe, "")
+			live.Close()
+			if !errors.Is(err, tc.want) || viewErr != nil && !errors.Is(err, viewErr) || probe.views != tc.views || probe.events != 0 || probe.listens != 0 {
+				t.Fatalf("admission: err=%v views=%d events=%d listens=%d", err, probe.views, probe.events, probe.listens)
+			}
+			if viewErr == nil {
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+				defer cancel()
+				var out bytes.Buffer
+				err = runWithOut(ctx, []string{"serve", "--book", path, "--addr", "127.0.0.1:0"}, &out)
+				if err == nil || !strings.Contains(err.Error(), tc.want.Error()) || strings.Contains(err.Error(), "SERVE_LISTEN") {
+					t.Fatalf("serve CLI expected %v: %v", tc.want, err)
+				}
+			}
+		})
 	}
 }

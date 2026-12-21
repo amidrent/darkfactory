@@ -3,6 +3,7 @@ package book
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"database/sql"
 	jsonv2 "encoding/json/v2"
 	"errors"
@@ -13,9 +14,9 @@ import (
 	"reflect"
 	"sort"
 	"strings"
-	"syscall"
+	"time"
 
-	"df3/internal/notify"
+	"golang.org/x/sys/unix"
 )
 
 // Stable verification phase errors. They are deliberately exported so the CLI
@@ -31,12 +32,10 @@ var (
 
 const (
 	headReceiptVersion = 1
-	headReceiptSuffix  = ".head"
 	headReceiptLimit   = 4096
 )
 
-// HeadReceipt pins the last fully verified head outside the database file. It
-// is protected by the private directory, mode 0600 and nlink=1.
+// HeadReceipt pins a verified prefix in a separate private directory.
 type HeadReceipt struct {
 	Version     int    `json:"version"`
 	Format      int    `json:"format"`
@@ -64,53 +63,29 @@ func verifyError(code error, detail string) error {
 	return fmt.Errorf("%w: %s", code, detail)
 }
 
-func isVerifyBusy(err error) bool {
-	if errors.Is(err, ErrMaintenance) {
-		return true
+// A cancelled transaction can surface as ErrTxDone, a closed Rows or a
+// driver-specific error. Never classify it as corruption or contention.
+func verifySQLError(ctx context.Context, err, phase error, detail string) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	if err == nil {
-		return false
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "database is locked") || strings.Contains(msg, "sqlite_busy") || strings.Contains(msg, "busy")
-}
-
-func mapVerifyOpenError(err error) error {
-	if err == nil {
-		return nil
-	}
-	if isVerifyBusy(err) {
+	if errors.Is(err, ErrMaintenance) || strings.Contains(msg, "database is locked") || strings.Contains(msg, "sqlite_busy") {
 		return verifyError(ErrBookBusy, "book is busy or fenced")
 	}
-	if errors.Is(err, errBookSchema) || errors.Is(err, errBookHead) || errors.Is(err, errBookState) ||
-		errors.Is(err, notify.ErrBookCorrupt) || errors.Is(err, ErrDenied) || errors.Is(err, os.ErrNotExist) {
-		return verifyError(ErrBookSchema, "book schema or container is unsupported")
-	}
-	return verifyError(ErrBookSchema, "book cannot be opened read-only")
+	return verifyError(phase, detail)
 }
 
-// HeadReceiptPath returns the protected off-DB receipt sibling for a Book.
-func HeadReceiptPath(bookPath string) string {
-	abs, err := filepath.Abs(bookPath)
-	if err != nil {
-		return bookPath + headReceiptSuffix
-	}
-	return abs + headReceiptSuffix
-}
-
-func validBookHash(h string) bool {
-	return decisionDigest.MatchString(h)
-}
+func validBookHash(h string) bool { return decisionDigest.MatchString(h) }
 
 func validHeadForSeq(seq int, head string) bool {
 	if seq == 0 {
 		return head == ""
 	}
-	return validBookHash(head)
-}
-
-func canonicalReceipt(r HeadReceipt) ([]byte, error) {
-	return jsonv2.Marshal(r)
+	return seq > 0 && validBookHash(head)
 }
 
 func parseHeadReceipt(raw []byte) (HeadReceipt, error) {
@@ -118,148 +93,205 @@ func parseHeadReceipt(raw []byte) (HeadReceipt, error) {
 	if len(raw) == 0 || len(raw) > headReceiptLimit || jsonv2.Unmarshal(raw, &r, jsonv2.RejectUnknownMembers(true)) != nil {
 		return HeadReceipt{}, verifyError(ErrBookChain, "head receipt is malformed")
 	}
-	canonical, err := canonicalReceipt(r)
+	canonical, err := jsonv2.Marshal(r)
 	if err != nil || !bytes.Equal(raw, canonical) || r.Version != headReceiptVersion ||
-		(r.Format != 0 && r.Format != projectionFormat) || r.Seq < 0 ||
-		!validHeadForSeq(r.Seq, r.HeadSHA256) || !validBookHash(r.StateSHA256) {
+		(r.Format != 0 && r.Format != projectionFormat) || !validHeadForSeq(r.Seq, r.HeadSHA256) || !validBookHash(r.StateSHA256) {
 		return HeadReceipt{}, verifyError(ErrBookChain, "head receipt is invalid")
 	}
 	return r, nil
 }
 
-func readHeadReceipt(bookPath string) (HeadReceipt, bool, error) {
-	path := HeadReceiptPath(bookPath)
-	fi, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return HeadReceipt{}, false, nil
-	}
-	if err != nil {
-		return HeadReceipt{}, false, verifyError(ErrBookChain, "head receipt cannot be inspected")
-	}
-	if !fi.Mode().IsRegular() || fi.Mode().Perm() != 0600 {
-		return HeadReceipt{}, false, verifyError(ErrBookChain, "head receipt permissions are unsafe")
-	}
-	if nlink, ok := fileNlinkFromInfo(fi); !ok || nlink != 1 {
-		return HeadReceipt{}, false, verifyError(ErrBookChain, "head receipt link count is unsafe")
-	}
-	id, ok := fileIdentityFromInfo(fi)
-	if !ok {
-		return HeadReceipt{}, false, verifyError(ErrBookChain, "head receipt identity is unsafe")
-	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return HeadReceipt{}, false, verifyError(ErrBookChain, "head receipt cannot be opened")
-	}
-	defer f.Close()
-	actual, err := f.Stat()
-	if err != nil {
-		return HeadReceipt{}, false, verifyError(ErrBookChain, "head receipt cannot be opened")
-	}
-	actualID, ok := fileIdentityFromInfo(actual)
-	if !ok || actualID != id || !actual.Mode().IsRegular() || actual.Mode().Perm() != 0600 {
-		return HeadReceipt{}, false, verifyError(ErrBookChain, "head receipt identity changed")
-	}
-	raw, err := io.ReadAll(io.LimitReader(f, headReceiptLimit+1))
-	if err != nil || len(raw) > headReceiptLimit {
-		return HeadReceipt{}, false, verifyError(ErrBookChain, "head receipt cannot be read")
-	}
-	r, err := parseHeadReceipt(raw)
-	if err != nil {
-		return HeadReceipt{}, false, err
-	}
-	return r, true, nil
+// Keep every operation, including the lock, staging and rename, relative to
+// the same checked directory FD. A receipt is never a Book sidecar.
+type receiptFile struct {
+	dir  *os.File
+	id   fileIdentity
+	name string
+	lock *os.File
 }
 
-// PinVerifiedHead atomically advances the protected off-DB head receipt after
-// a successful full verification. It never repairs an invalid receipt and
-// never moves the receipt backwards.
-func PinVerifiedHead(bookPath string, result VerifyResult) error {
-	if !validHeadForSeq(result.Seq, result.HeadSHA256) || !validBookHash(result.StateSHA256) ||
-		(result.Format != 0 && result.Format != projectionFormat) {
-		return verifyError(ErrBookSchema, "verification result is invalid")
+func openReceipt(ctx context.Context, path, bookPath string, bookDir fileIdentity, pin bool) (*receiptFile, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil || strings.TrimSpace(path) == "" || abs == filepath.Dir(bookPath) || strings.HasPrefix(abs, filepath.Dir(bookPath)+"/") {
+		return nil, verifyError(ErrBookChain, "use a separate head receipt directory")
 	}
-	abs, err := filepath.Abs(bookPath)
+	dir, err := openDirNoFollow(filepath.Dir(abs), false)
 	if err != nil {
-		return verifyError(ErrBookSchema, "book path is invalid")
+		return nil, verifyError(ErrBookChain, "head receipt directory is unavailable")
 	}
-	dir := filepath.Dir(abs)
-	if _, err := validateExistingDirPath(dir, nil); err != nil {
-		return verifyError(ErrBookSchema, "book directory is unsafe")
+	var st unix.Stat_t
+	if unix.Fstat(int(dir.Fd()), &st) != nil || !privateDirMode(st.Mode, !pin) || (fileIdentity{uint64(st.Dev), st.Ino}) == bookDir {
+		dir.Close()
+		return nil, verifyError(ErrBookChain, "head receipt directory is unsafe")
 	}
-	current, exists, err := readHeadReceipt(abs)
+	r := &receiptFile{dir: dir, id: fileIdentity{uint64(st.Dev), st.Ino}, name: filepath.Base(abs)}
+	if pin {
+		if err := r.lockExclusive(ctx); err != nil {
+			r.close()
+			return nil, err
+		}
+	}
+	return r, nil
+}
+
+func (r *receiptFile) close() {
+	if r.lock != nil {
+		_ = r.lock.Close()
+	}
+	_ = r.dir.Close()
+}
+
+func (r *receiptFile) matches(name string, f *os.File) bool {
+	var st, actual unix.Stat_t
+	return unix.Fstatat(int(r.dir.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW) == nil &&
+		unix.Fstat(int(f.Fd()), &actual) == nil && actual.Dev == st.Dev && actual.Ino == st.Ino &&
+		actual.Mode == unix.S_IFREG|0600 && actual.Nlink == 1
+}
+
+// A lock survives receipt replacement. Wait without making cancellation
+// depend on another process releasing its flock.
+func (r *receiptFile) lockExclusive(ctx context.Context) error {
+	name := r.name + ".lock"
+	fd, err := unix.Openat(int(r.dir.Fd()), name, unix.O_RDWR|unix.O_CREAT|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0600)
 	if err != nil {
-		return err
+		return verifyError(ErrBookChain, "head receipt lock is unavailable")
 	}
-	next := HeadReceipt{Version: headReceiptVersion, Format: result.Format, Seq: result.Seq, HeadSHA256: result.HeadSHA256, StateSHA256: result.StateSHA256}
-	if exists {
-		if current.Format != next.Format {
-			return verifyError(ErrBookChain, "head receipt format differs")
+	r.lock = os.NewFile(uintptr(fd), name)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if current.Seq > next.Seq {
-			return verifyError(ErrBookChain, "head receipt would move backwards")
+		if !r.matches(name, r.lock) {
+			return verifyError(ErrBookChain, "head receipt lock is unsafe")
 		}
-		if current.Seq == next.Seq {
-			if current != next {
-				return verifyError(ErrBookChain, "head receipt conflicts at the verified head")
-			}
+		err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
 			return nil
 		}
+		if !errors.Is(err, unix.EWOULDBLOCK) {
+			return verifyError(ErrBookBusy, "head receipt cannot be locked")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
-	raw, err := canonicalReceipt(next)
+}
+
+func (r *receiptFile) read() (*HeadReceipt, error) {
+	validate := validateReadDirPath
+	if r.lock != nil {
+		validate = validateExistingDirPath
+		if !r.matches(r.name+".lock", r.lock) {
+			return nil, verifyError(ErrBookChain, "head receipt lock changed")
+		}
+	}
+	if _, err := validate(r.dir.Name(), &r.id); err != nil {
+		return nil, verifyError(ErrBookChain, "head receipt directory changed")
+	}
+	dirFD := int(r.dir.Fd())
+	var st unix.Stat_t
+	err := unix.Fstatat(dirFD, r.name, &st, unix.AT_SYMLINK_NOFOLLOW)
+	if errors.Is(err, unix.ENOENT) && r.lock != nil {
+		return nil, nil // only explicit pinning may initialize an absent receipt
+	}
+	if err != nil || st.Mode != unix.S_IFREG|0600 || st.Nlink != 1 {
+		return nil, verifyError(ErrBookChain, "head receipt is missing or unsafe")
+	}
+	fd, err := unix.Openat(dirFD, r.name, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return verifyError(ErrBookSchema, "head receipt cannot be encoded")
+		return nil, verifyError(ErrBookChain, "head receipt cannot be opened")
 	}
-	tmp, err := os.CreateTemp(dir, ".book-head-*")
+	f := os.NewFile(uintptr(fd), r.name)
+	defer f.Close()
+	var actual unix.Stat_t
+	if unix.Fstat(fd, &actual) != nil || actual.Dev != st.Dev || actual.Ino != st.Ino || actual.Mode != unix.S_IFREG|0600 || actual.Nlink != 1 {
+		return nil, verifyError(ErrBookChain, "head receipt identity changed")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, headReceiptLimit+1))
+	if err != nil || !r.matches(r.name, f) {
+		return nil, verifyError(ErrBookChain, "head receipt cannot be read")
+	}
+	head, err := parseHeadReceipt(raw)
+	if err != nil {
+		return nil, err
+	}
+	return &head, nil
+}
+
+func (r *receiptFile) publish(ctx context.Context, old *HeadReceipt, result VerifyResult) error {
+	next := HeadReceipt{headReceiptVersion, result.Format, result.Seq, result.HeadSHA256, result.StateSHA256}
+	if old != nil {
+		if old.Format != next.Format || old.Seq > next.Seq || old.Seq == next.Seq && *old != next {
+			return verifyError(ErrBookChain, "head receipt would regress or conflict")
+		}
+		if *old == next {
+			return r.syncDir() // also retry a previous post-rename sync failure
+		}
+	}
+	raw, err := jsonv2.Marshal(next)
+	if err != nil {
+		return verifyError(ErrBookChain, "head receipt cannot be encoded")
+	}
+	dirFD := int(r.dir.Fd())
+	name := ".book-head-" + rand.Text()
+	fd, err := unix.Openat(dirFD, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
 	if err != nil {
 		return verifyError(ErrBookBusy, "head receipt cannot be staged")
 	}
-	tmpName := tmp.Name()
-	cleanup := func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
+	published := false
+	defer func() {
+		if !published {
+			_ = unix.Unlinkat(dirFD, name, 0)
+		}
+	}()
+	tmp := os.NewFile(uintptr(fd), name)
+	if err = tmp.Chmod(0600); err == nil {
+		_, err = tmp.Write(raw)
 	}
-	if err := tmp.Chmod(0600); err != nil {
-		cleanup()
+	if err == nil {
+		err = tmp.Sync()
+	}
+	safe := r.matches(name, tmp)
+	if closeErr := tmp.Close(); err != nil || closeErr != nil || !safe {
 		return verifyError(ErrBookBusy, "head receipt cannot be staged")
 	}
-	if _, err := tmp.Write(raw); err != nil {
-		cleanup()
-		return verifyError(ErrBookBusy, "head receipt cannot be staged")
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	if err := tmp.Sync(); err != nil {
-		cleanup()
-		return verifyError(ErrBookBusy, "head receipt cannot be staged")
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return verifyError(ErrBookBusy, "head receipt cannot be staged")
-	}
-	if err := os.Rename(tmpName, abs+headReceiptSuffix); err != nil {
-		_ = os.Remove(tmpName)
+	if err := unix.Renameat(dirFD, name, dirFD, r.name); err != nil {
 		return verifyError(ErrBookBusy, "head receipt cannot be published")
 	}
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	} else {
-		return verifyError(ErrBookBusy, "head receipt directory cannot be synced")
+	published = true
+	return r.syncDir()
+}
+
+func (r *receiptFile) syncDir() error {
+	if err := r.dir.Sync(); err != nil {
+		return fmt.Errorf("%w: head receipt directory cannot be synced: %w", ErrBookBusy, err)
 	}
 	return nil
 }
 
-func verifySchemaManifest(tx *sql.Tx, sealed bool, format int) error {
+func verifySchemaManifest(ctx context.Context, tx *sql.Tx, sealed bool, format int) error {
+	// Immutable reads report journal_mode=delete; their actual WAL header
+	// was verified on the physical reader before any SQL ran.
 	if !sealed {
-		if err := checkBookSchema(tx, format); err != nil {
-			if isVerifyBusy(err) {
-				return verifyError(ErrBookBusy, "book schema check is busy")
-			}
-			return verifyError(ErrBookSchema, "book schema or version is unsupported")
+		var mode string
+		if err := tx.QueryRowContext(ctx, `PRAGMA main.journal_mode`).Scan(&mode); err != nil {
+			return err
 		}
-		return nil
+		if mode != "wal" {
+			return errBookSchema
+		}
 	}
 	var version int
-	if err := tx.QueryRow(`PRAGMA main.user_version`).Scan(&version); err != nil || version != format {
-		return verifyError(ErrBookSchema, "book version is unsupported")
+	if err := tx.QueryRowContext(ctx, `PRAGMA main.user_version`).Scan(&version); err != nil {
+		return err
+	}
+	if version != format {
+		return errBookSchema
 	}
 	want := make(map[string]bool, len(eventDDL)+1)
 	for _, ddl := range eventDDL {
@@ -268,13 +300,10 @@ func verifySchemaManifest(tx *sql.Tx, sealed bool, format int) error {
 	if format == projectionFormat {
 		want[stateDDL] = true
 	}
-	rows, err := tx.Query(`SELECT type,name,tbl_name,sql FROM main.sqlite_schema
+	rows, err := tx.QueryContext(ctx, `SELECT type,name,tbl_name,sql FROM main.sqlite_schema
 		UNION ALL SELECT 'temp',name,tbl_name,sql FROM temp.sqlite_schema`)
 	if err != nil {
-		if isVerifyBusy(err) {
-			return verifyError(ErrBookBusy, "book schema check is busy")
-		}
-		return verifyError(ErrBookSchema, "book schema manifest is unreadable")
+		return err
 	}
 	defer rows.Close()
 	autoIndex := false
@@ -282,14 +311,14 @@ func verifySchemaManifest(tx *sql.Tx, sealed bool, format int) error {
 		var kind, name, table string
 		var ddl sql.NullString
 		if err := rows.Scan(&kind, &name, &table, &ddl); err != nil {
-			return verifyError(ErrBookSchema, "book schema manifest is unreadable")
+			return err
 		}
 		if !ddl.Valid && kind == "index" && table == "book_events" && name == "sqlite_autoindex_book_events_1" && !autoIndex {
 			autoIndex = true
 			continue
 		}
 		if !want[ddl.String] {
-			return verifyError(ErrBookSchema, "book schema manifest has an unexpected object")
+			return errBookSchema
 		}
 		prefix := "CREATE " + strings.ToUpper(kind) + " " + name
 		owner := name
@@ -297,299 +326,338 @@ func verifySchemaManifest(tx *sql.Tx, sealed bool, format int) error {
 			owner = "book_events"
 		}
 		if table != owner || !(strings.HasPrefix(ddl.String, prefix+" ") || strings.HasPrefix(ddl.String, prefix+"(")) {
-			return verifyError(ErrBookSchema, "book schema manifest object is malformed")
+			return errBookSchema
 		}
 		delete(want, ddl.String)
 	}
 	if err := rows.Err(); err != nil {
-		return verifyError(ErrBookSchema, "book schema manifest is unreadable")
+		return err
 	}
 	if !autoIndex || len(want) != 0 {
-		return verifyError(ErrBookSchema, "book schema manifest is incomplete")
+		return errBookSchema
 	}
 	return nil
 }
 
-func verifyIntegrity(tx *sql.Tx) error {
-	rows, err := tx.Query(`PRAGMA main.integrity_check`)
+func verifyIntegrity(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `PRAGMA main.integrity_check`)
 	if err != nil {
-		if isVerifyBusy(err) {
-			return verifyError(ErrBookBusy, "book integrity check is busy")
-		}
-		return verifyError(ErrBookSchema, "book integrity check failed to run")
+		return err
 	}
 	defer rows.Close()
 	count := 0
-	ok := false
 	for rows.Next() {
 		var line string
 		if err := rows.Scan(&line); err != nil {
-			return verifyError(ErrBookSchema, "book integrity check failed to run")
+			return err
+		}
+		if line != "ok" {
+			return errBookSchema
 		}
 		count++
-		ok = line == "ok"
 	}
-	if err := rows.Err(); err != nil || count != 1 || !ok {
-		return verifyError(ErrBookSchema, "book integrity check failed")
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if count != 1 {
+		return errBookSchema
 	}
 	return nil
 }
 
-func verifyBook(ctx context.Context, path string, legacy bool) (VerifyResult, error) {
-	if err := ctx.Err(); err != nil {
-		return VerifyResult{}, err
-	}
-	if strings.TrimSpace(path) == "" {
-		return VerifyResult{}, verifyError(ErrBookSchema, "book path is required")
-	}
-	abs, err := filepath.Abs(path)
+func verifyStateRow(ctx context.Context, tx *sql.Tx) (projectionHead, []byte, error) {
+	var h projectionHead
+	var format, count int
+	var raw []byte
+	err := tx.QueryRowContext(ctx, `SELECT format,seq,head_sha256,state_json,state_sha256,updated_at_ms,(SELECT count(*) FROM main.book_state)
+		FROM main.book_state WHERE singleton=1`).Scan(&format, &h.seq, &h.hash, &raw, &h.checksum, &h.last, &count)
 	if err != nil {
-		return VerifyResult{}, verifyError(ErrBookSchema, "book path is invalid")
+		return h, nil, verifySQLError(ctx, err, ErrBookStateMismatch, "book state row cannot be read")
 	}
-	dir, err := validateExistingDirPath(filepath.Dir(abs), nil)
-	if err != nil {
-		return VerifyResult{}, verifyError(ErrBookSchema, "book directory is unsafe")
+	if count != 1 || format != projectionFormat || h.last < int64(h.seq) || h.seq == 0 && h.last != 0 ||
+		!validHeadForSeq(h.seq, h.hash) || h.checksum != projectionDigest(format, h.seq, h.hash, h.last, raw) {
+		return h, nil, verifyError(ErrBookStateMismatch, "book state row digest or bounds are invalid")
 	}
-	id, err := validateExistingFilePath(abs, nil)
-	if err != nil {
-		return VerifyResult{}, verifyError(ErrBookSchema, "book file is unsafe")
-	}
-	format := projectionFormat
-	if legacy {
-		format = 0
-	}
-	receipt, hasReceipt, err := readHeadReceipt(abs)
-	if err != nil {
-		return VerifyResult{}, err
-	}
-	if err := ctx.Err(); err != nil {
-		return VerifyResult{}, err
-	}
-	db, sealed, err := openFileReader(abs, id)
-	if err != nil {
-		return VerifyResult{}, mapVerifyOpenError(err)
-	}
-	acquireBookFDRef(id)
-	defer releaseBookFDRef(id)
-	defer db.Close()
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		if ctx.Err() != nil {
-			return VerifyResult{}, ctx.Err()
-		}
-		return VerifyResult{}, mapVerifyOpenError(err)
-	}
-	defer conn.Close()
-	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		if ctx.Err() != nil {
-			return VerifyResult{}, ctx.Err()
-		}
-		return VerifyResult{}, mapVerifyOpenError(err)
-	}
-	defer tx.Rollback()
-	if err := verifySchemaManifest(tx, sealed, format); err != nil {
-		return VerifyResult{}, err
-	}
-	if err := verifyIntegrity(tx); err != nil {
-		return VerifyResult{}, err
-	}
-	if hasReceipt && receipt.Format != format {
-		return VerifyResult{}, verifyError(ErrBookChain, "head receipt format differs")
-	}
+	return h, raw, nil
+}
 
-	var row struct {
-		format      int
-		seq         int
-		head        string
-		state       []byte
-		stateSHA    string
-		updatedAtMS int64
+func verifyPrefix(receipt *HeadReceipt, s State, head string) error {
+	if receipt == nil || receipt.Seq != s.Seq {
+		return nil
 	}
-	if !legacy {
-		var count int
-		if err := tx.QueryRow(`SELECT count(*) FROM main.book_state`).Scan(&count); err != nil {
-			if isVerifyBusy(err) {
-				return VerifyResult{}, verifyError(ErrBookBusy, "book state is busy")
-			}
-			return VerifyResult{}, verifyError(ErrBookStateMismatch, "book state row cannot be read")
-		}
-		if count != 1 {
-			return VerifyResult{}, verifyError(ErrBookStateMismatch, "book state singleton is missing or duplicated")
-		}
-		err := tx.QueryRow(`SELECT format,seq,head_sha256,state_json,state_sha256,updated_at_ms
-			FROM main.book_state WHERE singleton=1`).Scan(&row.format, &row.seq, &row.head, &row.state, &row.stateSHA, &row.updatedAtMS)
-		if err != nil {
-			return VerifyResult{}, verifyError(ErrBookStateMismatch, "book state row cannot be read")
-		}
-		if row.format != projectionFormat || row.seq < 0 || row.updatedAtMS < 0 || row.updatedAtMS < int64(row.seq) ||
-			(row.seq == 0 && (row.head != "" || row.updatedAtMS != 0)) || !validHeadForSeq(row.seq, row.head) ||
-			!validBookHash(row.stateSHA) ||
-			row.stateSHA != projectionDigest(row.format, row.seq, row.head, row.updatedAtMS, row.state) {
-			return VerifyResult{}, verifyError(ErrBookStateMismatch, "book state row digest or bounds are invalid")
-		}
+	canonical, err := marshalProjection(s)
+	if err != nil || head != receipt.HeadSHA256 || projectionDigest(receipt.Format, s.Seq, head, s.Last, canonical) != receipt.StateSHA256 {
+		return verifyError(ErrBookChain, "verified head receipt continuity failed")
 	}
+	return nil
+}
 
+func verifyReplay(ctx context.Context, tx *sql.Tx, receipt *HeadReceipt) (State, string, error) {
 	var s State
 	head := ""
-	var prefixHead, prefixState string
-	prefixSet := false
-	if hasReceipt && receipt.Seq == 0 {
-		p, err := marshalProjection(State{})
-		if err != nil {
-			return VerifyResult{}, verifyError(ErrBookStateMismatch, "empty state cannot be canonicalized")
-		}
-		prefixHead = ""
-		prefixState = projectionDigest(format, 0, "", 0, p)
-		prefixSet = true
+	if err := verifyPrefix(receipt, s, head); err != nil {
+		return State{}, "", err
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT seq,ts,entity_type,entity_id,event_kind,payload_json,sha256_prev,sha256
 		FROM main.book_events ORDER BY seq`)
 	if err != nil {
-		if ctx.Err() != nil {
-			return VerifyResult{}, ctx.Err()
-		}
-		if isVerifyBusy(err) {
-			return VerifyResult{}, verifyError(ErrBookBusy, "book events are busy")
-		}
-		return VerifyResult{}, verifyError(ErrBookSchema, "book events cannot be read")
+		return State{}, "", verifySQLError(ctx, err, ErrBookSchema, "book events cannot be read")
 	}
-	expectedSeq := 0
+	defer rows.Close()
 	for rows.Next() {
 		if err := ctx.Err(); err != nil {
-			rows.Close()
-			return VerifyResult{}, err
+			return State{}, "", err
 		}
 		var seq int
 		var m Mark
 		var typ, prev, hash string
 		var p []byte
 		if err := rows.Scan(&seq, &m.At, &typ, &m.ID, &m.Kind, &p, &prev, &hash); err != nil {
-			rows.Close()
-			return VerifyResult{}, verifyError(ErrBookChain, "book event row cannot be read")
+			return State{}, "", verifySQLError(ctx, err, ErrBookChain, "book event row cannot be read")
 		}
-		expectedSeq++
-		if seq != expectedSeq || m.At <= s.Last || prev != head || digest(seq, m, typ, prev, p) != hash {
-			rows.Close()
-			return VerifyResult{}, verifyError(ErrBookChain, fmt.Sprintf("broken event chain at seq %d", seq))
+		if seq != s.Seq+1 || m.At <= s.Last || prev != head || digest(seq, m, typ, prev, p) != hash {
+			return State{}, "", verifyError(ErrBookChain, fmt.Sprintf("broken event chain at seq %d", seq))
 		}
 		if err := reduceEvent(&s, seq, m, typ, p, reduceReplay); err != nil {
-			rows.Close()
-			return VerifyResult{}, verifyError(ErrBookReduce, fmt.Sprintf("event patch cannot be reduced at seq %d", seq))
+			return State{}, "", verifyError(ErrBookReduce, fmt.Sprintf("event patch cannot be reduced at seq %d", seq))
 		}
 		head = hash
-		if hasReceipt && receipt.Seq == s.Seq {
-			canonical, err := marshalProjection(s)
-			if err != nil {
-				rows.Close()
-				return VerifyResult{}, verifyError(ErrBookStateMismatch, "state cannot be canonicalized")
-			}
-			prefixHead = head
-			prefixState = projectionDigest(format, s.Seq, head, s.Last, canonical)
-			prefixSet = true
+		if err := verifyPrefix(receipt, s, head); err != nil {
+			return State{}, "", err
 		}
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
-		if isVerifyBusy(err) {
-			return VerifyResult{}, verifyError(ErrBookBusy, "book events are busy")
-		}
-		return VerifyResult{}, verifyError(ErrBookChain, "book events cannot be read")
+		return State{}, "", verifySQLError(ctx, err, ErrBookChain, "book events cannot be read")
 	}
-	rows.Close()
+	if receipt != nil && receipt.Seq > s.Seq {
+		return State{}, "", verifyError(ErrBookChain, "book is behind the verified receipt")
+	}
+	return s, head, nil
+}
 
-	var stateSHA string
-	if !legacy {
-		projected, err := decodeProjection(projectionHead{row.seq, row.head, row.updatedAtMS, row.stateSHA}, row.state)
+func verifySnapshot(ctx context.Context, tx *sql.Tx, sealed bool, format int, receipt *HeadReceipt) (VerifyResult, error) {
+	if err := verifySchemaManifest(ctx, tx, sealed, format); err != nil {
+		return VerifyResult{}, verifySQLError(ctx, err, ErrBookSchema, "book schema or version is unsupported")
+	}
+	if err := verifyIntegrity(ctx, tx); err != nil {
+		return VerifyResult{}, verifySQLError(ctx, err, ErrBookSchema, "book integrity check failed")
+	}
+	if receipt != nil && receipt.Format != format {
+		return VerifyResult{}, verifyError(ErrBookChain, "head receipt format differs")
+	}
+	var h projectionHead
+	var raw []byte
+	if format == projectionFormat {
+		var err error
+		h, raw, err = verifyStateRow(ctx, tx)
+		if err != nil {
+			return VerifyResult{}, err
+		}
+	}
+	s, head, err := verifyReplay(ctx, tx, receipt)
+	if err != nil {
+		return VerifyResult{}, err
+	}
+	canonical, err := marshalProjection(s)
+	if err != nil {
+		return VerifyResult{}, verifyError(ErrBookStateMismatch, "replayed state cannot be canonicalized")
+	}
+	sum := projectionDigest(format, s.Seq, head, s.Last, canonical)
+	if format == projectionFormat {
+		projected, err := decodeProjection(h, raw)
 		if err != nil {
 			return VerifyResult{}, verifyError(ErrBookStateMismatch, "book state envelope is invalid")
 		}
-		canonical, err := marshalProjection(s)
-		if err != nil {
-			return VerifyResult{}, verifyError(ErrBookStateMismatch, "replayed state cannot be canonicalized")
-		}
-		if s.Seq != row.seq || s.Last != row.updatedAtMS || head != row.head ||
-			!bytes.Equal(canonical, row.state) || !reflect.DeepEqual(s, projected) ||
-			row.stateSHA != projectionDigest(projectionFormat, row.seq, row.head, row.updatedAtMS, canonical) {
+		if s.Seq != h.seq || s.Last != h.last || head != h.hash || sum != h.checksum ||
+			!bytes.Equal(canonical, raw) || !reflect.DeepEqual(s, projected) {
 			return VerifyResult{}, verifyError(ErrBookStateMismatch, "projection differs from full replay")
 		}
-		stateSHA = row.stateSHA
-	} else {
-		canonical, err := marshalProjection(s)
+	}
+	ids := make([]string, 0, len(s.Proofs))
+	for id := range s.Proofs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return VerifyResult{OK: true, Format: format, Seq: s.Seq, HeadSHA256: head, StateSHA256: sum,
+		Proofs: len(ids), ProofIDs: ids, State: s}, nil
+}
+
+type verifyOptions struct {
+	legacy  bool
+	receipt string
+	pin     bool
+	check   func(State) error
+	live    *Book
+}
+
+// The checked-out physical reader owns the directory flock (exclusive for
+// immutable images). Keep it checked out even after SQL commit, through the
+// final continuity check, proof gate, rename and directory fsync.
+func verifyBook(ctx context.Context, path string, opts verifyOptions) (VerifyResult, error) {
+	if err := ctx.Err(); err != nil {
+		return VerifyResult{}, err
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil || strings.TrimSpace(path) == "" {
+		return VerifyResult{}, verifyError(ErrBookSchema, "book path is invalid")
+	}
+	dir, err := validateReadDirPath(filepath.Dir(abs), nil)
+	if err != nil {
+		return VerifyResult{}, verifyError(ErrBookSchema, "book directory is unsafe")
+	}
+	id, err := validateExistingFilePath(abs, nil)
+	if err != nil || opts.live != nil && (opts.live.dirID != dir || opts.live.fileID != id) {
+		return VerifyResult{}, verifyError(ErrBookSchema, "book file or generation is unsafe")
+	}
+	var file *receiptFile
+	if opts.pin || opts.receipt != "" {
+		file, err = openReceipt(ctx, opts.receipt, abs, dir, opts.pin)
 		if err != nil {
-			return VerifyResult{}, verifyError(ErrBookStateMismatch, "legacy state cannot be canonicalized")
+			return VerifyResult{}, err
 		}
-		stateSHA = projectionDigest(0, s.Seq, head, s.Last, canonical)
+		defer file.close()
 	}
-	if hasReceipt {
-		if receipt.Seq > s.Seq || !prefixSet || prefixHead != receipt.HeadSHA256 || prefixState != receipt.StateSHA256 {
-			return VerifyResult{}, verifyError(ErrBookChain, "verified head receipt continuity failed")
+	db, sealed, err := openSnapshotReader(abs, dir, id)
+	if err != nil {
+		return VerifyResult{}, verifySQLError(ctx, err, ErrBookSchema, "book cannot be opened read-only")
+	}
+	acquireBookFDRef(id)
+	defer releaseBookFDRef(id)
+	defer db.Close()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return VerifyResult{}, verifySQLError(ctx, err, ErrBookSchema, "book cannot be opened read-only")
+	}
+	defer conn.Close()
+	checkFence := func(raw any) error {
+		dc, ok := raw.(*eventsDriverConn)
+		if !ok || dc.fence == nil || dc.fence.id != dir || dc.id != id || dc.sealed != sealed {
+			return ErrDenied
+		}
+		if _, err := validateReadDirPath(filepath.Dir(abs), &dir); err != nil {
+			return err
+		}
+		if _, err := validateExistingFilePath(abs, &id); err != nil {
+			return err
+		}
+		if closed, err := closedBook(abs); err != nil || closed != sealed {
+			return ErrDenied
+		}
+		return dc.fence.checkJournal(abs)
+	}
+	if err := conn.Raw(checkFence); err != nil {
+		return VerifyResult{}, verifySQLError(ctx, err, ErrBookSchema, "book changed during open")
+	}
+	var receipt *HeadReceipt
+	if file != nil {
+		receipt, err = file.read()
+		if err != nil {
+			return VerifyResult{}, err
 		}
 	}
-	proofIDs := sortedProofIDs(s.Proofs)
-	result := VerifyResult{
-		OK:          true,
-		Format:      format,
-		Seq:         s.Seq,
-		HeadSHA256:  head,
-		StateSHA256: stateSHA,
-		Proofs:      len(proofIDs),
-		ProofIDs:    proofIDs,
-		State:       s,
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return VerifyResult{}, verifySQLError(ctx, err, ErrBookSchema, "book snapshot cannot be opened")
 	}
-	if _, err := validateExistingFilePath(abs, &id); err != nil {
-		return VerifyResult{}, verifyError(ErrBookSchema, "book file changed during verification")
+	defer tx.Rollback()
+	format := projectionFormat
+	if opts.legacy {
+		format = 0
 	}
-	if _, err := validateExistingDirPath(filepath.Dir(abs), &dir); err != nil {
-		return VerifyResult{}, verifyError(ErrBookSchema, "book directory changed during verification")
+	result, err := verifySnapshot(ctx, tx, sealed, format, receipt)
+	if ctx.Err() != nil {
+		return VerifyResult{}, ctx.Err()
+	}
+	if err != nil {
+		return VerifyResult{}, err
 	}
 	if err := tx.Commit(); err != nil {
-		if isVerifyBusy(err) {
-			return VerifyResult{}, verifyError(ErrBookBusy, "book verification commit is busy")
+		return VerifyResult{}, verifySQLError(ctx, err, ErrBookSchema, "book snapshot cannot be closed")
+	}
+	if opts.check != nil {
+		if err := opts.check(result.State); err != nil {
+			return VerifyResult{}, err
 		}
-		return VerifyResult{}, verifyError(ErrBookSchema, "book read snapshot cannot be closed")
+	}
+	if err := ctx.Err(); err != nil {
+		return VerifyResult{}, err
+	}
+	if err := conn.Raw(checkFence); err != nil {
+		return VerifyResult{}, verifySQLError(ctx, err, ErrBookSchema, "book changed during verification")
+	}
+	if file != nil {
+		current, err := file.read()
+		if err != nil {
+			return VerifyResult{}, err
+		}
+		if !reflect.DeepEqual(current, receipt) {
+			return VerifyResult{}, verifyError(ErrBookBusy, "head receipt changed during verification")
+		}
+		if opts.pin {
+			if err := file.publish(ctx, receipt, result); err != nil {
+				return VerifyResult{}, err
+			}
+		}
 	}
 	markEventsReaderIdle(conn, abs)
 	return result, nil
 }
 
-func sortedProofIDs(proofs map[string]Proof) []string {
-	ids := make([]string, 0, len(proofs))
-	for id := range proofs {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	return ids
-}
-
-// Verify performs a full, cache-free, read-only current-format verification.
-// It also checks existing off-DB head receipt continuity, but never writes one.
+// Verify performs full, cache-free, read-only current-format verification.
 func Verify(path string) (VerifyResult, error) {
 	return VerifyContext(context.Background(), path)
 }
 
 // VerifyContext is Verify with cancellation.
 func VerifyContext(ctx context.Context, path string) (VerifyResult, error) {
-	return verifyBook(ctx, path, false)
+	return verifyBook(ctx, path, verifyOptions{})
 }
 
-// VerifyLegacy explicitly verifies a complete pre-projection Book (format 0)
-// by full replay without reading or requiring a projection row.
+// VerifyLegacy explicitly verifies a complete pre-projection Book (format 0).
 func VerifyLegacy(path string) (VerifyResult, error) {
 	return VerifyLegacyContext(context.Background(), path)
 }
 
 // VerifyLegacyContext is VerifyLegacy with cancellation.
 func VerifyLegacyContext(ctx context.Context, path string) (VerifyResult, error) {
-	return verifyBook(ctx, path, true)
+	return verifyBook(ctx, path, verifyOptions{legacy: true})
 }
 
-// ValidateCurrent re-verifies the pinned Book path from genesis before a
-// server accepts requests. It is read-only and checks receipt continuity.
-func (b *Book) ValidateCurrent(ctx context.Context) error {
-	if b == nil || b.path == "" {
-		return verifyError(ErrBookSchema, "book path is unavailable")
+// VerifyWithReceipt requires an existing protected prefix. Neither the Book
+// nor the receipt directory needs to be writable.
+func VerifyWithReceipt(ctx context.Context, path, receiptPath string, legacy bool) (VerifyResult, error) {
+	if receiptPath == "" {
+		return VerifyResult{}, verifyError(ErrBookChain, "head receipt path is required")
 	}
-	_, err := verifyBook(ctx, b.path, false)
+	return verifyBook(ctx, path, verifyOptions{legacy: legacy, receipt: receiptPath})
+}
+
+// PinVerifiedHead serializes a fresh current-format replay and publication.
+// No caller-supplied verification result can be used to advance a receipt.
+func PinVerifiedHead(ctx context.Context, bookPath, receiptPath string) error {
+	_, err := VerifyAndPin(ctx, bookPath, receiptPath, nil)
+	return err
+}
+
+// VerifyAndPin lets an upper layer check proofs on the very snapshot being
+// published, without a package cycle or a second, potentially different read.
+func VerifyAndPin(ctx context.Context, bookPath, receiptPath string, check func(State) error) (VerifyResult, error) {
+	return verifyBook(ctx, bookPath, verifyOptions{receipt: receiptPath, pin: true, check: check})
+}
+
+// ValidateCurrent replays the generation pinned by this open Book.
+func (b *Book) ValidateCurrent(ctx context.Context) error {
+	return b.ValidateCurrentWithReceipt(ctx, "")
+}
+
+// ValidateCurrentWithReceipt additionally checks an optional off-DB prefix.
+func (b *Book) ValidateCurrentWithReceipt(ctx context.Context, receiptPath string) error {
+	if b == nil || b.fence == nil || b.path == "" {
+		return verifyError(ErrBookSchema, "book handle is unavailable")
+	}
+	if _, err := b.fence.dir.Stat(); err != nil {
+		return verifyError(ErrBookSchema, "book handle is closed")
+	}
+	_, err := verifyBook(ctx, b.path, verifyOptions{receipt: receiptPath, live: b})
 	return err
 }

@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 
 	"df3/internal/notify"
 	"golang.org/x/sys/unix"
+	"modernc.org/sqlite"
 )
 
 // ErrMaintenance means the generation is not available for normal admission.
@@ -51,8 +53,9 @@ func LockMaintenance(path string) (io.Closer, error) {
 // keeps ordinary opens fenced after a crash. Only recovery may interpret it.
 const migrationJournalSuffix = ".migration"
 
-func lockBookDir(abs string, create bool, how int) (*bookFence, error) {
-	dir := filepath.Dir(abs)
+// Walk from / so neither a Book nor an off-DB receipt can be redirected
+// through a symlink in an ancestor. Callers check the final directory mode.
+func openDirNoFollow(dir string, create bool) (*os.File, error) {
 	const flags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
 	fd, err := unix.Open("/", flags, 0)
 	if err != nil {
@@ -71,7 +74,38 @@ func lockBookDir(abs string, create bool, how int) (*bookFence, error) {
 		}
 		fd = next
 	}
-	f := os.NewFile(uintptr(fd), dir)
+	return os.NewFile(uintptr(fd), dir), nil
+}
+
+func privateDirMode(mode uint32, readOnly bool) bool {
+	return mode == unix.S_IFDIR|0700 || readOnly && mode == unix.S_IFDIR|0500
+}
+
+func validateReadDirPath(dir string, want *fileIdentity) (fileIdentity, error) {
+	var st unix.Stat_t
+	if err := unix.Lstat(dir, &st); err != nil || !privateDirMode(st.Mode, true) {
+		return fileIdentity{}, ErrDenied
+	}
+	id := fileIdentity{uint64(st.Dev), st.Ino}
+	if want != nil && *want != id {
+		return fileIdentity{}, ErrDenied
+	}
+	return id, nil
+}
+
+func lockBookDir(abs string, create bool, how int) (*bookFence, error) {
+	// Open creates under a strict 0700 fence; OpenExisting independently
+	// requires a writable directory in openPinnedExisting before SQLite open.
+	return lockPrivateDir(abs, create, how, !create && how == unix.LOCK_SH)
+}
+
+func lockPrivateDir(abs string, create bool, how int, readOnly bool) (*bookFence, error) {
+	dir := filepath.Dir(abs)
+	f, err := openDirNoFollow(dir, create)
+	if err != nil {
+		return nil, err
+	}
+	fd := int(f.Fd())
 	ok := false
 	defer func() {
 		if !ok {
@@ -79,7 +113,7 @@ func lockBookDir(abs string, create bool, how int) (*bookFence, error) {
 		}
 	}()
 	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil || st.Mode != unix.S_IFDIR|0700 {
+	if err := unix.Fstat(fd, &st); err != nil || !privateDirMode(st.Mode, readOnly) {
 		return nil, errors.New("private book directory required")
 	}
 	if err := unix.Flock(fd, how|unix.LOCK_NB); err != nil {
@@ -89,11 +123,15 @@ func lockBookDir(abs string, create bool, how int) (*bookFence, error) {
 		return nil, err
 	}
 	id := fileIdentity{uint64(st.Dev), st.Ino}
-	if _, err := validateExistingDirPath(dir, &id); err != nil {
+	validate := validateExistingDirPath
+	if readOnly {
+		validate = validateReadDirPath
+	}
+	if _, err := validate(dir, &id); err != nil {
 		return nil, err
 	}
 	fence := &bookFence{dir: f, id: id}
-	if how == unix.LOCK_SH {
+	if readOnly || how == unix.LOCK_SH {
 		if err := fence.checkJournal(abs); err != nil {
 			return nil, err
 		}
@@ -140,6 +178,103 @@ func openFileReader(path string, id fileIdentity) (*sql.DB, bool, error) {
 	}
 	db, err := openReadDB(path, id, sealed)
 	return db, sealed, err
+}
+
+// The regular events connector deliberately requires a writable private
+// directory. Only stateless snapshot readers may also use a 0500 directory.
+func openSnapshotReader(path string, dir, id fileIdentity) (*sql.DB, bool, error) {
+	if _, err := validateExistingDirPath(filepath.Dir(path), &dir); err == nil {
+		return openFileReader(path, id)
+	}
+	sealed, err := closedBook(path)
+	if err != nil {
+		return nil, false, err
+	}
+	uri := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&vfs=unix"}
+	if sealed {
+		uri.RawQuery += "&immutable=1"
+	}
+	base, err := sqlite.NewConnector(uri.String())
+	if err != nil {
+		return nil, false, err
+	}
+	db := sql.OpenDB(snapshotConnector{eventsConnector{base, path, id, dir, sealed}})
+	db.SetMaxOpenConns(1)
+	return db, sealed, nil
+}
+
+// Retain the events reader's physical FD accounting, POSIX lock lifetime and
+// parked-reader reuse. The only broader permission is on the parent, never
+// on the SQLite descriptor, main file or WAL pair.
+type snapshotConnector struct{ eventsConnector }
+
+func (c snapshotConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	how := unix.LOCK_SH
+	if c.sealed {
+		how = unix.LOCK_EX // immutable read, not a maintenance admission
+	}
+	fence, err := lockPrivateDir(c.path, false, how, true)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if fence != nil {
+			_ = fence.Close()
+		}
+	}()
+	if sealed, err := closedBook(c.path); err != nil || sealed != c.sealed || fence.id != c.dirID {
+		return nil, ErrDenied
+	}
+	if !c.sealed {
+		if dc := c.takeParkedReader(); dc != nil {
+			_, _, err := verifyEventsConn(dc, c.id)
+			if _, pathErr := validateExistingFilePath(c.path, &c.id); err != nil || pathErr != nil {
+				_ = dc.Close()
+				return nil, ErrDenied
+			}
+			if err := dc.ResetSession(ctx); err != nil {
+				_ = dc.Close()
+				return nil, err
+			}
+			return dc, nil
+		}
+	}
+	if err := acquireBookOpenSlot(ctx, c.id); err != nil {
+		return nil, err
+	}
+	conn, err := c.Connector.Connect(ctx)
+	if err != nil {
+		releaseBookOpenSlot(c.id)
+		return nil, err
+	}
+	actual, known, err := verifyEventsConn(conn, c.id)
+	if !known {
+		retireUnknownBookCloserWithSlot(conn, c.id)
+		return nil, err
+	}
+	dc, ok := conn.(eventsSQLiteConn)
+	if _, pathErr := validateExistingFilePath(c.path, &c.id); err != nil || pathErr != nil || !ok {
+		retireBookCloserWithSlot(conn, actual, c.id)
+		return nil, ErrDenied
+	}
+	reader := retiredEventsConn{eventsSQLiteConn: dc, euid: os.Geteuid(), fence: fence, sealed: c.sealed}
+	fence = nil // close the fence only with the physical reader
+	_, err = validateReadDirPath(filepath.Dir(c.path), &c.dirID)
+	if err == nil && c.sealed {
+		err = checkWALHeader(dc)
+	}
+	if err == nil {
+		_, err = dc.ExecContext(ctx, `PRAGMA query_only=1; PRAGMA busy_timeout=5000`, nil)
+	}
+	if err != nil {
+		retireBookCloserWithSlot(reader, actual, c.id)
+		return nil, err
+	}
+	bookFDState.mu.Lock()
+	releaseBookOpenSlotLocked(c.id)
+	bookFDState.eventsReaders[actual]++
+	bookFDState.mu.Unlock()
+	return &eventsDriverConn{reader, actual}, nil
 }
 
 func closedBook(path string) (bool, error) {
@@ -321,7 +456,7 @@ func ReadCurrent(ctx context.Context, path string) (State, string, error) {
 	if err != nil {
 		return State{}, "", err
 	}
-	dir, err := validateExistingDirPath(filepath.Dir(abs), nil)
+	dir, err := validateReadDirPath(filepath.Dir(abs), nil)
 	if err != nil {
 		return State{}, "", err
 	}
@@ -329,7 +464,7 @@ func ReadCurrent(ctx context.Context, path string) (State, string, error) {
 	if err != nil {
 		return State{}, "", err
 	}
-	db, sealed, err := openFileReader(abs, id)
+	db, sealed, err := openSnapshotReader(abs, dir, id)
 	if err != nil {
 		return State{}, "", err
 	}
@@ -404,9 +539,15 @@ func (b *Book) loadCurrent(ctx context.Context, conn *sql.Conn, sealed bool) err
 	if sealed && before != after {
 		return ErrDenied
 	}
-	if err := b.commitSnapshot(tx, snapshot); err != nil {
+	// commitSnapshot uses the writable projection's strict 0700 gate.
+	// currentFiles above already rechecked the main inode and link count.
+	if _, err := validateReadDirPath(filepath.Dir(b.path), &b.dirID); err != nil {
 		return err
 	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	b.projectionCache = snapshot
 	// A concurrent WAL write may have raced the snapshot. Never associate
 	// the verified prefix with a newer stamp, nor overwrite another reader.
 	if before == after {

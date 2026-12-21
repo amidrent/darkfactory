@@ -13,43 +13,56 @@ import (
 	"strings"
 )
 
+const bookVerifyUsage = `dfc book verify --book DB [--legacy] [--receipt PATH | --pin-receipt PATH] [--json]
+  Default: read-only, with no receipt or lock file created.
+  --legacy       Verify a complete pre-projection Book (format 0) offline
+  --receipt      Check an existing regular 0600 receipt outside the Book directory
+  --pin-receipt  Verify and atomically advance a current Book receipt and its .lock
+                 in a separate private 0700 directory (not with --legacy)
+  --json         Emit the redacted verification result or failure code`
+
 type bookVerifyFlags struct {
-	book   string
-	asJSON bool
-	legacy bool
+	book, receipt, pinReceipt string
+	asJSON, legacy            bool
+}
+
+func bookOption(arg string) (name, value string, hasValue bool) {
+	arg, ok := strings.CutPrefix(arg, "-")
+	if !ok {
+		return "", "", false
+	}
+	return strings.Cut(strings.TrimPrefix(arg, "-"), "=")
 }
 
 func parseBookVerifyArgs(args []string) (bookVerifyFlags, error) {
 	var out bookVerifyFlags
 	seen := map[string]bool{}
 	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "" || !strings.HasPrefix(arg, "-") || arg == "-" || arg == "--" {
-			return out, fault.New("BOOK_FLAGS", "Use dfc book verify --book DB [--legacy] [--json]")
-		}
-		name := strings.TrimLeft(arg, "-")
-		value := ""
-		hasValue := false
-		if n, v, ok := strings.Cut(name, "="); ok {
-			name, value, hasValue = n, v, true
-		}
+		name, value, hasValue := bookOption(args[i])
 		if name == "" || seen[name] {
 			return out, fault.New("BOOK_FLAGS", "Use each dfc book verify option at most once")
 		}
 		seen[name] = true
 		switch name {
-		case "book":
+		case "book", "receipt", "pin-receipt":
 			if !hasValue {
-				if i+1 >= len(args) {
-					return out, fault.New("BOOK_FLAGS", "Supply a path after --book")
+				if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
+					return out, fault.New("BOOK_FLAGS", "Supply a path after --"+name)
 				}
 				i++
 				value = args[i]
 			}
 			if strings.TrimSpace(value) == "" {
-				return out, fault.New("BOOK_FLAGS", "Supply a nonempty path after --book")
+				return out, fault.New("BOOK_FLAGS", "Supply a nonempty path after --"+name)
 			}
-			out.book = value
+			switch name {
+			case "book":
+				out.book = value
+			case "receipt":
+				out.receipt = value
+			case "pin-receipt":
+				out.pinReceipt = value
+			}
 		case "json", "legacy":
 			v := true
 			if hasValue {
@@ -65,10 +78,13 @@ func parseBookVerifyArgs(args []string) (bookVerifyFlags, error) {
 				out.legacy = v
 			}
 		default:
-			return out, fault.New("BOOK_FLAGS", "Use dfc book verify --book DB [--legacy] [--json]")
+			return out, fault.New("BOOK_FLAGS", "Use dfc book verify --help")
 		}
 	}
-	if strings.TrimSpace(out.book) == "" {
+	if out.pinReceipt != "" && (out.legacy || out.receipt != "") {
+		return out, fault.New("BOOK_FLAGS", "Do not combine --pin-receipt with --receipt or --legacy")
+	}
+	if out.book == "" {
 		return out, fault.New("BOOK_REQUIRED", "Supply --book pointing to the private Book database")
 	}
 	return out, nil
@@ -76,13 +92,10 @@ func parseBookVerifyArgs(args []string) (bookVerifyFlags, error) {
 
 func rawArgsRequestJSON(args []string) bool {
 	for _, arg := range args {
-		name := strings.TrimLeft(arg, "-")
+		name, value, hasValue := bookOption(arg)
 		if name == "json" {
-			return true
-		}
-		if n, v, ok := strings.Cut(name, "="); ok && n == "json" {
-			if parsed, err := strconv.ParseBool(v); err == nil {
-				return parsed
+			if parsed, err := strconv.ParseBool(value); !hasValue || err != nil || parsed {
+				return true
 			}
 		}
 	}
@@ -114,6 +127,8 @@ func bookVerifyCode(err error) (string, bool, bool) {
 
 func bookVerifyDetail(code string) string {
 	switch code {
+	case "BOOK_COMMAND", "BOOK_FLAGS", "BOOK_REQUIRED":
+		return "Use dfc book verify --help for required paths and options"
 	case "BOOK_SCHEMA":
 		return "The Book schema, version or container is unsupported or damaged"
 	case "BOOK_CHAIN":
@@ -146,18 +161,24 @@ func bookVerifyFailure(out io.Writer, asJSON bool, code string, retryable bool) 
 	return fault.New(code, bookVerifyDetail(code))
 }
 
+func checkBookProofs(state book.State) error {
+	for _, proof := range state.Proofs {
+		if !release.Green(state, proof) {
+			return book.ErrBookProof
+		}
+	}
+	return nil
+}
+
 func runBook(ctx context.Context, args []string, out io.Writer) error {
-	if len(args) == 0 {
-		return fault.New("BOOK_COMMAND", "Use dfc book verify --book DB [--legacy] [--json]")
+	if len(args) == 1 || len(args) == 2 && args[0] == "verify" {
+		if last := args[len(args)-1]; last == "-h" || last == "--help" {
+			_, err := fmt.Fprintln(out, bookVerifyUsage)
+			return err
+		}
 	}
-	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
-		fmt.Fprintln(out, `dfc book verify --book DB [--legacy] [--json]
-  --legacy  Explicit offline verification of a complete pre-projection Book (format 0)
-  --json    Emit the redacted verification result or failure code`)
-		return nil
-	}
-	if args[0] != "verify" {
-		return fault.New("BOOK_COMMAND", "Use dfc book verify --book DB [--legacy] [--json]")
+	if len(args) == 0 || args[0] != "verify" {
+		return bookVerifyFailure(out, rawArgsRequestJSON(args), "BOOK_COMMAND", false)
 	}
 	flags, err := parseBookVerifyArgs(args[1:])
 	if err != nil {
@@ -169,37 +190,27 @@ func runBook(ctx context.Context, args []string, out io.Writer) error {
 		return bookVerifyFailure(out, rawArgsRequestJSON(args[1:]), code, false)
 	}
 	var res book.VerifyResult
-	if flags.legacy {
+	switch {
+	case flags.pinReceipt != "":
+		res, err = book.VerifyAndPin(ctx, flags.book, flags.pinReceipt, checkBookProofs)
+	case flags.receipt != "":
+		res, err = book.VerifyWithReceipt(ctx, flags.book, flags.receipt, flags.legacy)
+	case flags.legacy:
 		res, err = book.VerifyLegacyContext(ctx, flags.book)
-	} else {
+	default:
 		res, err = book.VerifyContext(ctx, flags.book)
+	}
+	if err == nil && flags.pinReceipt == "" {
+		err = checkBookProofs(res.State)
 	}
 	if err != nil {
 		code, retryable, known := bookVerifyCode(err)
 		if !known {
-			if ctx.Err() != nil {
-				code, retryable = "CANCELLED", false
-			} else {
-				code = "BOOK_SCHEMA"
-			}
+			code = "BOOK_SCHEMA"
 		}
 		return bookVerifyFailure(out, flags.asJSON, code, retryable)
 	}
-	green := 0
-	for _, id := range res.ProofIDs {
-		if !release.Green(res.State, res.State.Proofs[id]) {
-			return bookVerifyFailure(out, flags.asJSON, "BOOK_PROOF", false)
-		}
-		green++
-	}
-	res.GreenProofs = green
-	if err := book.PinVerifiedHead(flags.book, res); err != nil {
-		code, retryable, known := bookVerifyCode(err)
-		if !known {
-			code = "BOOK_CHAIN"
-		}
-		return bookVerifyFailure(out, flags.asJSON, code, retryable)
-	}
+	res.GreenProofs = res.Proofs
 	if flags.asJSON {
 		return json.NewEncoder(out).Encode(res)
 	}

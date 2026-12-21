@@ -146,12 +146,12 @@ func runWithOut(ctx context.Context, args []string, out io.Writer) error {
   dfc decide --write --book DB --owner-key-file PATH [--expected-env-file PATH] --revoke D_ID --reason TEXT [--json]
   dfc spec-review --book DB [--fleet PATH] --project ID --spec REL_PATH --plan REL_PATH [--tickets REL_PATH] [--case-id CASE_ID] [--previous-id SR_ID] --session-id ID [--session-log PATH] [--min-step N] [--author-family FAMILY] [--write] [--json]
   dfc enqueue --write --book DB [--fleet PATH] --project ID --plan-file PATH [--spec-review-id SR_ID | --fast-track --fast-track-reason TEXT [--urgent-decision-id D_ID]] [--request-id R_ID] [--json]
-  dfc serve [--demo] [--book DB] [--addr 127.0.0.1:7313] [--write] [--meter-keys-file FILE] [--mini-only] [--mini-origin HTTPS_ORIGIN] [--public-origin HTTPS_ORIGIN]
+  dfc serve [--demo] [--book DB] [--head-receipt PATH] [--addr 127.0.0.1:7313] [--write] [--meter-keys-file FILE] [--mini-only] [--mini-origin HTTPS_ORIGIN] [--public-origin HTTPS_ORIGIN]
   dfc meter [--url http://127.0.0.1:7313/api/sample] [--machine HOST] [--role ROLE] [--key-file FILE] [--interval 15s] [--once] [--spools-dir DIR] [--herdr]
   dfc bridge --book DB [--addr 127.0.0.1:18741] --token-file FILE [--write] [--notify-webhook URL [--notify-webhook-token-file FILE]]
   dfc import-fleet [--config FLEET] [--registry DOCS] [--board] (--dry-run | --write --book DB)
   dfc hygiene-check --repo DIR [--range BASE..HEAD] [--worktree-delta] [--full-tree --allow-baseline-file PATH] [--json]
-  dfc book verify --book DB [--legacy] [--json]
+  dfc book verify --book DB [--legacy] [--receipt PATH | --pin-receipt PATH] [--json]
   dfc snapshot (--demo | --book DB)
   dfc (run | tick | telegram | preference) --write --config CONFIG --book DB
   dfc agent --help
@@ -198,6 +198,7 @@ From the assigned Herdr worktree
 	manifest := f.String("fleet", "", "fleet YAML")
 	asJSON := f.Bool("json", false, "read-only status as JSON")
 	db := f.String("book", "", "private database")
+	headReceipt := f.String("head-receipt", "", "existing off-DB receipt for serve (DF_BOOK_HEAD_RECEIPT)")
 	addr := f.String("addr", "", "loopback")
 	tokenFile := f.String("token-file", "", "0600 bearer token file")
 	notifyWebhook := f.String("notify-webhook", "", "loopback webhook URL for factory event delivery")
@@ -238,6 +239,20 @@ From the assigned Herdr worktree
 	}
 	visited := map[string]bool{}
 	f.Visit(func(fl *flag.Flag) { visited[fl.Name] = true })
+	if visited["head-receipt"] && (args[0] != "serve" || strings.TrimSpace(*headReceipt) == "") {
+		return fault.New("CLI_MODE", "Use --head-receipt PATH only with dfc serve --book DB")
+	}
+	if args[0] == "serve" {
+		if configured := os.Getenv("DF_BOOK_HEAD_RECEIPT"); configured != "" {
+			if visited["head-receipt"] && *headReceipt != configured {
+				return fault.New("ENV_CONFLICT", "Conflicting --head-receipt and DF_BOOK_HEAD_RECEIPT")
+			}
+			*headReceipt = configured
+		}
+		if *headReceipt != "" && *db == "" {
+			return fault.New("BOOK_REQUIRED", "Supply --book for receipt verification")
+		}
+	}
 	if visited["project"] && args[0] != "request" && args[0] != "status" {
 		return fault.New("CLI_MODE", "Use --project only with dfc request or dfc status")
 	}
@@ -379,7 +394,7 @@ From the assigned Herdr worktree
 	var live, story *book.Book
 	var err error
 	if *db != "" {
-		if *existingOnly {
+		if *existingOnly || *headReceipt != "" {
 			live, err = book.OpenExisting(*db)
 		} else {
 			live, err = book.Open(*db)
@@ -516,11 +531,11 @@ From the assigned Herdr worktree
 			}
 		}
 		srv := http.Server{Addr: *addr, Handler: app, ReadHeaderTimeout: 4 * time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 16384}
-		var projections serveProjections
+		var reader serveReader
 		if live != nil {
-			projections = live
+			reader = live
 		}
-		e = serveWithWarmup(ctx, &srv, projections)
+		e = serveVerified(ctx, &srv, reader, *headReceipt)
 		if e == http.ErrServerClosed {
 			return nil
 		}
@@ -536,33 +551,79 @@ From the assigned Herdr worktree
 	}
 }
 
-type serveProjections interface {
+type serveView interface {
 	View(int64) (book.State, error)
+}
+
+type serveEvents interface {
 	EventsSinceContext(context.Context, int64, int, int) (notify.Response, error)
 }
 
-// Warm the independent projections without waiting for a first HTTP request,
-// whose deadline can be shorter than a cold replay.
-func serveWithWarmup(ctx context.Context, srv *http.Server, live serveProjections) error {
+type serveListener interface {
+	ListenAndServe() error
+	Close() error
+}
+
+type serveReader interface {
+	serveView
+	serveEvents
+	ValidateCurrent(context.Context) error
+	ValidateCurrentWithReceipt(context.Context, string) error
+}
+
+// Admission is synchronous. Neither a failed genesis/continuity check nor an
+// unusable live projection or non-green proof may reach warmup or bind a port.
+func serveVerified(ctx context.Context, srv serveListener, live serveReader, receipt string) error {
+	var warmup serveEvents
 	if live != nil {
-		if validator, ok := live.(interface{ ValidateCurrent(context.Context) error }); ok {
-			if err := validator.ValidateCurrent(ctx); err != nil {
-				return err
-			}
+		var err error
+		if receipt == "" {
+			err = live.ValidateCurrent(ctx)
+		} else {
+			err = live.ValidateCurrentWithReceipt(ctx, receipt)
 		}
+		if err != nil {
+			return err
+		}
+		state, err := live.View(0)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			return fmt.Errorf("%w: %w", book.ErrBookStateMismatch, err)
+		}
+		if err := checkBookProofs(state); err != nil {
+			return err
+		}
+		// Admission already warmed View. Expose only the remaining cold
+		// projection, not a second unchecked read of the live state.
+		warmup = struct{ serveEvents }{live}
+	} else if receipt != "" {
+		return book.ErrBookChain
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return serveWithWarmup(ctx, srv, warmup)
+}
+
+// Warm the independent projections only after admission, without waiting for
+// a first HTTP request whose deadline can be shorter than a cold event scan.
+func serveWithWarmup(ctx context.Context, srv serveListener, cold serveEvents) error {
 	ctx, cancel := context.WithCancel(ctx)
 	var background sync.WaitGroup
 	defer background.Wait() // View has no context variant; drain it before Book.Close
 	defer cancel()          // also stop background work on bind failure
 	background.Go(func() { <-ctx.Done(); srv.Close() })
-	if live != nil {
+	if view, ok := cold.(serveView); ok {
 		background.Go(func() {
 			if ctx.Err() == nil {
-				_, _ = live.View(0)
+				_, _ = view.View(0)
 			}
 		})
-		background.Go(func() { _, _ = live.EventsSinceContext(ctx, 0, 0, 1) })
+	}
+	if cold != nil {
+		background.Go(func() { _, _ = cold.EventsSinceContext(ctx, 0, 0, 1) })
 	}
 	return srv.ListenAndServe()
 }
