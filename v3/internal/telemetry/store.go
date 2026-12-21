@@ -3,6 +3,7 @@ package telemetry
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"df3/internal/telemetry/meter"
 	"encoding/json"
 	"errors"
@@ -42,11 +43,7 @@ const (
 	storeMaxCounterAdd = int64(1_000_000)
 	storeMaxTimestamp  = int64(1) << 62
 	storeMaxTotalMiB   = int64(1) << 40
-	storeMaintenanceTx = 64
-	storeCompactBatch  = 32
-	storeDeleteBatch   = 8 // per table in one six-table transaction
-	storeShedBatch     = 32
-	storeVacuumBatch   = 128
+	storeSnapshotLimit = 5 * time.Second
 )
 
 var (
@@ -78,8 +75,11 @@ func storeError(err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
-	if errors.Is(err, sql.ErrConnDone) {
+	if errors.Is(err, sql.ErrConnDone) || errors.Is(err, driver.ErrBadConn) {
 		return ErrClosed
+	}
+	if errors.Is(err, unix.ENOSPC) || errors.Is(err, unix.EDQUOT) {
+		return ErrFull
 	}
 	var se *sqlite.Error
 	if errors.As(err, &se) {
@@ -131,7 +131,7 @@ type Store struct {
 	readOnly  bool
 
 	writeMu     sync.Mutex
-	closed      bool
+	closed      atomic.Bool
 	pendingLost int64 // guarded by writeMu
 	fullAlerts  atomic.Int64
 
@@ -505,7 +505,7 @@ func openStoreWriterDB(path string) (*storeWriter, error) {
 		return nil, storeError(err)
 	}
 	w := &storeWriter{Conn: conn, pool: db}
-	for _, pragma := range []string{`PRAGMA busy_timeout=250`, `PRAGMA trusted_schema=OFF`, `PRAGMA cache_spill=OFF`, `PRAGMA synchronous=FULL`, `PRAGMA max_page_count=4096`, `PRAGMA wal_autocheckpoint=128`, `PRAGMA journal_size_limit=3145728`} {
+	for _, pragma := range []string{`PRAGMA busy_timeout=250`, `PRAGMA trusted_schema=OFF`, `PRAGMA temp_store=MEMORY`, `PRAGMA cache_spill=OFF`, `PRAGMA synchronous=FULL`, `PRAGMA max_page_count=4096`, `PRAGMA wal_autocheckpoint=128`, `PRAGMA journal_size_limit=3145728`} {
 		if _, err := w.ExecContext(ctx, pragma); err != nil {
 			_ = w.Close()
 			return nil, storeError(err)
@@ -524,7 +524,7 @@ func openStoreReaderDB(path string) (*sql.DB, error) {
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxIdleTime(0)
 	db.SetConnMaxLifetime(0)
-	for _, pragma := range []string{`PRAGMA busy_timeout=250`, `PRAGMA query_only=ON`, `PRAGMA trusted_schema=OFF`} {
+	for _, pragma := range []string{`PRAGMA busy_timeout=250`, `PRAGMA query_only=ON`, `PRAGMA trusted_schema=OFF`, `PRAGMA temp_store=MEMORY`} {
 		if _, err := db.Exec(pragma); err != nil {
 			_ = db.Close()
 			return nil, storeError(err)
@@ -598,6 +598,9 @@ func verifyWriterPragmas(q storeQueryer) error {
 		return err
 	}
 	if err := verifyPragmaInt(q, "busy_timeout", StoreBusyTimeoutMs); err != nil {
+		return err
+	}
+	if err := verifyPragmaInt(q, "temp_store", 2); err != nil {
 		return err
 	}
 	if err := verifyPragmaInt(q, "cache_spill", 0); err != nil {
@@ -680,21 +683,25 @@ func (s *Store) Close() error {
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if s.closed {
+	if s.closed.Load() {
 		return nil
 	}
 	return s.closeLocked()
 }
 
 func (s *Store) closeLocked() error {
+	s.closed.Store(true)
 	if s.readOnly || s.writer == nil {
-		s.closed = true
 		return nil
 	}
 	ctx := context.Background()
+	// A previously pinned WAL may now be reclaimable. Do not strand a
+	// pending loss on close merely because the old WAL was at its limit.
+	if s.pendingLost > 0 {
+		_ = s.checkpointLocked(ctx, "TRUNCATE")
+	}
 	flushErr := s.flushLostLocked(ctx)
 	checkpointErr := s.checkpointLocked(ctx, "TRUNCATE")
-	s.closed = true
 	err := errors.Join(flushErr, checkpointErr, s.writer.Close(), s.lifecycle.Close())
 	s.writer, s.lifecycle = nil, nil
 	return err
@@ -712,7 +719,7 @@ func (s *Store) Quarantine() (string, error) {
 	if s.readOnly {
 		return "", ErrReadOnly
 	}
-	if !s.closed {
+	if !s.closed.Load() {
 		if err := s.closeLocked(); err != nil {
 			return "", err
 		}
@@ -880,12 +887,13 @@ func (s *Store) Snapshot(ctx context.Context, fn func(*Snapshot) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	s.writeMu.Lock()
-	closed := s.closed
-	s.writeMu.Unlock()
-	if closed {
+	// Never queue readers behind maintenance. BeginTx binds the read mark
+	// to this deadline even if a callback stops issuing queries.
+	if s.closed.Load() {
 		return ErrClosed
 	}
+	ctx, cancel := context.WithTimeout(ctx, storeSnapshotLimit)
+	defer cancel()
 	lifecycle, err := lockStoreDir(s.dir, false, unix.LOCK_SH)
 	if err != nil {
 		return err
@@ -924,7 +932,11 @@ func (s *Store) Snapshot(ctx context.Context, fn func(*Snapshot) error) error {
 		return err
 	}
 	sn := &Snapshot{tx: tx, ctx: ctx}
-	if err := fn(sn); err != nil {
+	err = fn(sn)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
 		return err
 	}
 	return tx.Rollback()
@@ -978,7 +990,7 @@ func (sn *Snapshot) SamplesBetween(machine string, fromMs, toMs int64) ([]Sample
 	if machine == "" {
 		return sn.querySamples(`SELECT machine,bucket_ms,step_ms,at_ms,n,role,online,heartbeat_ms,total_mib,free_mib,cpu,load,disk,other,runs_json FROM samples WHERE at_ms>=? AND at_ms<=? ORDER BY machine,step_ms,bucket_ms`, fromMs, toMs)
 	}
-	return sn.querySamples(`SELECT machine,bucket_ms,step_ms,at_ms,n,role,online,heartbeat_ms,total_mib,free_mib,cpu,load,disk,other,runs_json FROM samples WHERE machine=? AND at_ms>=? AND at_ms<=? ORDER BY machine,step_ms,bucket_ms`, machine, fromMs, toMs)
+	return sn.querySamples(`SELECT machine,bucket_ms,step_ms,at_ms,n,role,online,heartbeat_ms,total_mib,free_mib,cpu,load,disk,other,runs_json FROM samples WHERE machine=? AND step_ms IN (0,300000) AND bucket_ms BETWEEN ? AND ? AND at_ms>=? AND at_ms<=? ORDER BY machine,step_ms,bucket_ms`, machine, floorBucket(fromMs), toMs, fromMs, toMs)
 }
 
 func (sn *Snapshot) querySamples(query string, args ...any) ([]SampleRow, error) {
@@ -1354,7 +1366,9 @@ func (s *Store) PutSamples(ctx context.Context, vs []meter.Sample) error {
 			// observation needs to be compared with the persisted high-water.
 			if _, first := lastAt[v.Machine]; first {
 				var prev sql.NullInt64
-				if err := tx.QueryRowContext(ctx, `SELECT MAX(at_ms) FROM samples WHERE machine=?`, v.Machine).Scan(&prev); err != nil {
+				if err := tx.QueryRowContext(ctx, `SELECT MAX(
+					COALESCE((SELECT at_ms FROM samples WHERE machine=?1 AND step_ms=0 ORDER BY bucket_ms DESC LIMIT 1),-1),
+					COALESCE((SELECT at_ms FROM samples WHERE machine=?1 AND step_ms=300000 ORDER BY bucket_ms DESC LIMIT 1),-1))`, v.Machine).Scan(&prev); err != nil {
 					return false, storeError(err)
 				}
 				if prev.Valid && v.At <= prev.Int64 {
@@ -1458,7 +1472,7 @@ func (s *Store) AddReconcileTickN(ctx context.Context, project string, atMs, liv
 	}
 	return s.withWrite(ctx, n, estimateRowBytes(len(project)), func(tx *sql.Tx) (bool, error) {
 		var maxAt sql.NullInt64
-		if err := tx.QueryRowContext(ctx, `SELECT MAX(at_ms) FROM reconcile_ticks WHERE project=?`, project).Scan(&maxAt); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT (SELECT at_ms FROM reconcile_ticks WHERE project=? ORDER BY bucket_ms DESC LIMIT 1)`, project).Scan(&maxAt); err != nil {
 			return false, storeError(err)
 		}
 		if maxAt.Valid && atMs <= maxAt.Int64 {
@@ -1500,7 +1514,7 @@ func (s *Store) AddReconcileTickN(ctx context.Context, project string, atMs, liv
 
 func addCounterTx(ctx context.Context, tx *sql.Tx, table, keyCol, key string, atMs, n int64) error {
 	var maxAt sql.NullInt64
-	if err := tx.QueryRowContext(ctx, `SELECT MAX(at_ms) FROM `+table+` WHERE `+keyCol+`=?`, key).Scan(&maxAt); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT (SELECT at_ms FROM `+table+` WHERE `+keyCol+`=? ORDER BY bucket_ms DESC LIMIT 1)`, key).Scan(&maxAt); err != nil {
 		return storeError(err)
 	}
 	if maxAt.Valid && atMs <= maxAt.Int64 {
@@ -1621,7 +1635,7 @@ func (s *Store) PutQuotaSnapshot(ctx context.Context, seat string, atMs int64, r
 	bucket := floorBucket(atMs)
 	return s.withWrite(ctx, 1, estimateRowBytes(len(seat)+len(status)), func(tx *sql.Tx) (bool, error) {
 		var maxAt sql.NullInt64
-		if err := tx.QueryRowContext(ctx, `SELECT MAX(at_ms) FROM quota_snapshots WHERE seat=?`, seat).Scan(&maxAt); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT (SELECT at_ms FROM quota_snapshots WHERE seat=? ORDER BY bucket_ms DESC LIMIT 1)`, seat).Scan(&maxAt); err != nil {
 			return false, storeError(err)
 		}
 		if maxAt.Valid && atMs <= maxAt.Int64 {
@@ -1667,7 +1681,7 @@ func (s *Store) withWrite(ctx context.Context, weight, estBytes int64, fn func(*
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if s.closed {
+	if s.closed.Load() {
 		return ErrClosed
 	}
 	if s.readOnly || s.writer == nil {
@@ -1847,351 +1861,4 @@ func (s *Store) admitLocked(tx *sql.Tx, estBytes int64, maintenance bool) error 
 		return ErrFull
 	}
 	return nil
-}
-
-func (s *Store) checkpointLocked(ctx context.Context, mode string) error {
-	if err := checkStoreIdentity(s.path, s.fileID); err != nil {
-		return err
-	}
-	switch mode {
-	case "PASSIVE", "FULL", "RESTART", "TRUNCATE":
-	default:
-		return invalidf("invalid checkpoint mode")
-	}
-	var busy, logFrames, checkpointed int
-	if err := s.writer.QueryRowContext(ctx, `PRAGMA wal_checkpoint(`+mode+`)`).Scan(&busy, &logFrames, &checkpointed); err != nil {
-		return storeError(err)
-	}
-	if busy != 0 {
-		return ErrBusy
-	}
-	return nil
-}
-
-// Maintain compacts old raw samples, enforces the 14-day retention, runs
-// bounded truncating checkpoints/incremental vacuum and sheds optional per-run
-// detail only when the store remains above high water.
-func (s *Store) Maintain(ctx context.Context) error {
-	if s == nil {
-		return ErrClosed
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	if s.closed {
-		return ErrClosed
-	}
-	if s.readOnly || s.writer == nil {
-		return ErrReadOnly
-	}
-	return s.maintainLocked(ctx, true)
-}
-
-func (s *Store) maintainLocked(ctx context.Context, standalone bool) error {
-	if err := s.checkpointLocked(ctx, "TRUNCATE"); err != nil {
-		return err
-	}
-	nowMs := s.now().UnixMilli()
-	for i := 0; i < storeMaintenanceTx; i++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		did, err := s.compactOnceLocked(ctx, nowMs)
-		if err != nil {
-			return err
-		}
-		if !did {
-			break
-		}
-	}
-	for i := 0; i < storeMaintenanceTx; i++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		did, err := s.deleteExpiredOnceLocked(ctx, nowMs)
-		if err != nil {
-			return err
-		}
-		if !did {
-			break
-		}
-	}
-	if err := s.vacuumLocked(ctx); err != nil {
-		return err
-	}
-	if s.needsMaintenanceLocked() {
-		for i := 0; i < storeMaintenanceTx; i++ {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			did, err := s.shedRunsOnceLocked(ctx)
-			if err != nil {
-				return err
-			}
-			if !did || !s.needsMaintenanceLocked() {
-				break
-			}
-		}
-		if err := s.vacuumLocked(ctx); err != nil {
-			return err
-		}
-	}
-	// Inline maintenance must not turn a refused observation into a
-	// standalone commit. Actual maintenance mutations backfill in runTxLocked.
-	if standalone {
-		return s.flushLostLocked(ctx)
-	}
-	return nil
-}
-
-func (s *Store) vacuumLocked(ctx context.Context) error {
-	if err := s.checkpointLocked(ctx, "TRUNCATE"); err != nil {
-		return err
-	}
-	for i := 0; i < 8; i++ {
-		var free int64
-		err := s.runTxLocked(ctx, true, 3*storeVacuumBatch*StorePageSize, func(tx *sql.Tx) (bool, error) {
-			if err := tx.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&free); err != nil {
-				return false, storeError(err)
-			}
-			if free == 0 {
-				return false, nil
-			}
-			_, err := tx.ExecContext(ctx, `PRAGMA incremental_vacuum(128)`)
-			return true, storeError(err)
-		})
-		if err != nil || free <= storeVacuumBatch {
-			return err
-		}
-	}
-	return nil
-}
-
-func (s *Store) compactOnceLocked(ctx context.Context, nowMs int64) (bool, error) {
-	cutoff := nowMs - s.rawRetention
-	if cutoff <= 0 {
-		return false, nil
-	}
-	cutoffBucket := floorBucket(cutoff)
-	if cutoffBucket <= 0 {
-		return false, nil
-	}
-	var did bool
-	// Each input can remove a raw row and create a distinct aggregate.
-	estBytes := storeCompactBatch * (estimateRowBytes(storeMaxRunsJSON) + estimateRowBytes(128))
-	err := s.runTxLocked(ctx, true, estBytes, func(tx *sql.Tx) (bool, error) {
-		rows, err := tx.QueryContext(ctx, `SELECT machine,bucket_ms,at_ms,n,role,online,heartbeat_ms,total_mib,free_mib,cpu,load,disk,other FROM samples WHERE step_ms=0 AND at_ms<? ORDER BY at_ms,machine LIMIT ?`, cutoffBucket, storeCompactBatch)
-		if err != nil {
-			return false, storeError(err)
-		}
-		type groupKey struct {
-			machine string
-			bucket  int64
-		}
-		type compactGroup struct {
-			n        int64
-			sumCPU   float64
-			sumLoad  float64
-			sumOther float64
-			maxDisk  float64
-			minFree  int64
-			lastAt   int64
-			role     string
-			online   bool
-			hb       int64
-			total    int64
-		}
-		var order []groupKey
-		groups := map[groupKey]*compactGroup{}
-		type rawPK struct {
-			machine string
-			at      int64
-		}
-		var selected []rawPK
-		for rows.Next() {
-			var machine string
-			var bucket, atMs, n, hb, total, free int64
-			var role string
-			var online int
-			var cpu, load, disk, other float64
-			if err := rows.Scan(&machine, &bucket, &atMs, &n, &role, &online, &hb, &total, &free, &cpu, &load, &disk, &other); err != nil {
-				rows.Close()
-				return false, storeError(err)
-			}
-			if bucket != atMs || atMs < 0 || n <= 0 || total <= 0 || free < 0 || free > total ||
-				!finiteRange(cpu, 0, 100) || !finiteRange(load, 0, 1e9) ||
-				!finiteRange(disk, 0, 100) || !finiteRange(other, 0, 100) || hb < 0 {
-				rows.Close()
-				return false, fmt.Errorf("%w: invalid raw sample row", ErrCorrupt)
-			}
-			key := groupKey{machine: machine, bucket: floorBucket(atMs)}
-			g, ok := groups[key]
-			if !ok {
-				g = &compactGroup{minFree: free, maxDisk: disk}
-				groups[key] = g
-				order = append(order, key)
-			}
-			if g.n == 0 {
-				g.lastAt = atMs
-				g.role = role
-				g.online = online != 0
-				g.hb = hb
-				g.total = total
-			}
-			if g.n > math.MaxInt64-n {
-				rows.Close()
-				return false, invalidf("compaction counter overflow")
-			}
-			g.n += n
-			g.sumCPU += cpu * float64(n)
-			g.sumLoad += load * float64(n)
-			g.sumOther += other * float64(n)
-			if disk > g.maxDisk {
-				g.maxDisk = disk
-			}
-			if free < g.minFree {
-				g.minFree = free
-			}
-			if atMs > g.lastAt {
-				g.lastAt = atMs
-				g.role = role
-				g.online = online != 0
-				g.hb = hb
-				g.total = total
-			}
-			selected = append(selected, rawPK{machine: machine, at: atMs})
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return false, storeError(err)
-		}
-		rows.Close()
-		if len(selected) == 0 {
-			return false, nil
-		}
-		for _, k := range order {
-			g := groups[k]
-			if g.n <= 0 || !finiteRange(g.sumCPU, 0, float64(g.n)*100) ||
-				!finiteRange(g.sumLoad, 0, float64(g.n)*1e9) || !finiteRange(g.sumOther, 0, float64(g.n)*100) {
-				return false, fmt.Errorf("%w: invalid compaction aggregate", ErrCorrupt)
-			}
-			meanCPU := g.sumCPU / float64(g.n)
-			meanLoad := g.sumLoad / float64(g.n)
-			meanOther := g.sumOther / float64(g.n)
-			online := 0
-			if g.online {
-				online = 1
-			}
-			var prevN, prevAt, prevHB, prevTotal, prevFree int64
-			var prevRole string
-			var prevOnline int
-			var prevCPU, prevLoad, prevDisk, prevOther float64
-			err := tx.QueryRowContext(ctx, `SELECT n,at_ms,role,online,heartbeat_ms,total_mib,free_mib,cpu,load,disk,other FROM samples WHERE machine=? AND step_ms=300000 AND bucket_ms=?`, k.machine, k.bucket).Scan(
-				&prevN, &prevAt, &prevRole, &prevOnline, &prevHB, &prevTotal, &prevFree, &prevCPU, &prevLoad, &prevDisk, &prevOther)
-			switch {
-			case errors.Is(err, sql.ErrNoRows):
-				_, err = tx.ExecContext(ctx, `INSERT INTO samples(machine,bucket_ms,step_ms,at_ms,n,role,online,heartbeat_ms,total_mib,free_mib,cpu,load,disk,other,runs_json) VALUES(?,?,300000,?,?,?,?,?,?,?,?,?,?,?,?)`,
-					k.machine, k.bucket, g.lastAt, g.n, g.role, online, g.hb, g.total, g.minFree, meanCPU, meanLoad, g.maxDisk, meanOther, []byte(`{}`))
-			case err != nil:
-				return false, storeError(err)
-			default:
-				if prevN <= 0 || prevAt < 0 || prevTotal <= 0 || prevFree < 0 || prevFree > prevTotal {
-					return false, fmt.Errorf("%w: invalid compacted row", ErrCorrupt)
-				}
-				var newN int64
-				newN, err = checkedAddCount(prevN, g.n)
-				if err != nil {
-					return false, err
-				}
-				mergedCPU := (prevCPU*float64(prevN) + g.sumCPU) / float64(newN)
-				mergedLoad := (prevLoad*float64(prevN) + g.sumLoad) / float64(newN)
-				mergedOther := (prevOther*float64(prevN) + g.sumOther) / float64(newN)
-				mergedDisk := math.Max(prevDisk, g.maxDisk)
-				mergedFree := min(prevFree, g.minFree)
-				mergedAt, mergedRole, mergedOnline := prevAt, prevRole, prevOnline
-				mergedHB, mergedTotal := prevHB, prevTotal
-				if g.lastAt > prevAt {
-					mergedAt = g.lastAt
-					mergedRole = g.role
-					mergedOnline = online
-					mergedHB = g.hb
-					mergedTotal = g.total
-				}
-				_, err = tx.ExecContext(ctx, `UPDATE samples SET at_ms=?,n=?,role=?,online=?,heartbeat_ms=?,total_mib=?,free_mib=?,cpu=?,load=?,disk=?,other=?,runs_json=? WHERE machine=? AND step_ms=300000 AND bucket_ms=?`,
-					mergedAt, newN, mergedRole, mergedOnline, mergedHB, mergedTotal, mergedFree, mergedCPU, mergedLoad, mergedDisk, mergedOther, []byte(`{}`), k.machine, k.bucket)
-			}
-			if err != nil {
-				return false, storeError(err)
-			}
-		}
-		stmt, err := tx.PrepareContext(ctx, `DELETE FROM samples WHERE machine=? AND step_ms=0 AND bucket_ms=?`)
-		if err != nil {
-			return false, storeError(err)
-		}
-		defer stmt.Close()
-		for _, pk := range selected {
-			if _, err := stmt.ExecContext(ctx, pk.machine, pk.at); err != nil {
-				return false, storeError(err)
-			}
-		}
-		did = true
-		return true, nil
-	})
-	return did, err
-}
-
-func (s *Store) deleteExpiredOnceLocked(ctx context.Context, nowMs int64) (bool, error) {
-	cutoff := nowMs - s.retention
-	if cutoff <= 0 {
-		return false, nil
-	}
-	queries := []string{
-		`DELETE FROM samples WHERE (machine,step_ms,bucket_ms) IN (SELECT machine,step_ms,bucket_ms FROM samples WHERE at_ms<? ORDER BY machine,step_ms,bucket_ms LIMIT ?)`,
-		`DELETE FROM heartbeats WHERE (project,bucket_ms) IN (SELECT project,bucket_ms FROM heartbeats WHERE at_ms<? ORDER BY project,bucket_ms LIMIT ?)`,
-		`DELETE FROM subscriptions WHERE seat IN (SELECT seat FROM subscriptions WHERE at_ms<? ORDER BY seat LIMIT ?)`,
-		`DELETE FROM lease_heartbeats WHERE (lease_ref,bucket_ms) IN (SELECT lease_ref,bucket_ms FROM lease_heartbeats WHERE at_ms<? ORDER BY lease_ref,bucket_ms LIMIT ?)`,
-		`DELETE FROM reconcile_ticks WHERE (project,bucket_ms) IN (SELECT project,bucket_ms FROM reconcile_ticks WHERE at_ms<? ORDER BY project,bucket_ms LIMIT ?)`,
-		`DELETE FROM quota_snapshots WHERE (seat,bucket_ms) IN (SELECT seat,bucket_ms FROM quota_snapshots WHERE at_ms<? ORDER BY seat,bucket_ms LIMIT ?)`,
-	}
-	var did bool
-	estBytes := storeDeleteBatch * (estimateRowBytes(storeMaxRunsJSON) + int64(len(queries)-1)*estimateRowBytes(256))
-	err := s.runTxLocked(ctx, true, estBytes, func(tx *sql.Tx) (bool, error) {
-		for _, q := range queries {
-			res, err := tx.ExecContext(ctx, q, cutoff, storeDeleteBatch)
-			if err != nil {
-				return false, storeError(err)
-			}
-			n, err := res.RowsAffected()
-			if err != nil {
-				return false, storeError(err)
-			}
-			if n > 0 {
-				did = true
-			}
-		}
-		return did, nil
-	})
-	return did, err
-}
-
-func (s *Store) shedRunsOnceLocked(ctx context.Context) (bool, error) {
-	var did bool
-	err := s.runTxLocked(ctx, true, storeShedBatch*estimateRowBytes(storeMaxRunsJSON), func(tx *sql.Tx) (bool, error) {
-		res, err := tx.ExecContext(ctx, `UPDATE samples SET runs_json=? WHERE (machine,step_ms,bucket_ms) IN (SELECT machine,step_ms,bucket_ms FROM samples WHERE runs_json!=? ORDER BY machine,step_ms,bucket_ms LIMIT ?)`, []byte(`{}`), []byte(`{}`), storeShedBatch)
-		if err != nil {
-			return false, storeError(err)
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return false, storeError(err)
-		}
-		did = n > 0
-		return did, nil
-	})
-	return did, err
 }
