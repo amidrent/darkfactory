@@ -99,8 +99,8 @@ func fileDigestMatches(path, digest string) bool {
 	return err == nil && fmt.Sprintf("%x", h.Sum(nil)) == digest
 }
 
-func (h hooks) readBinding() ([]byte, error) {
-	path := filepath.Join(h.dir, "binding.json")
+func (h hooks) readManifest(name string) ([]byte, error) {
+	path := filepath.Join(h.dir, name)
 	root := filepath.Dir(h.dir)
 	for _, parent := range []string{filepath.Dir(root), filepath.Dir(filepath.Dir(root))} {
 		st, err := os.Lstat(parent)
@@ -124,7 +124,7 @@ func (h hooks) readBinding() ([]byte, error) {
 }
 
 func (h hooks) pinned() bool {
-	data, err := h.readBinding()
+	data, err := h.readManifest("binding.json")
 	if err != nil || sha256.Sum256(data) != h.manifest {
 		return false
 	}
@@ -212,7 +212,7 @@ func (c enrollment) pipeline(p engine.Policy) (release.Pipeline, error) {
 		}
 	}
 	h := hooks{dir: filepath.Join(root, p.Project), action: p.SmokeCmd, timeout: time.Duration(p.SmokeTimeoutSeconds) * time.Second, api: c.remoteAPI}
-	data, err := h.readBinding()
+	data, err := h.readManifest("binding.json")
 	if err != nil {
 		return denied, errBinding
 	}
@@ -235,7 +235,7 @@ func (c enrollment) pipeline(p engine.Policy) (release.Pipeline, error) {
 			return denied, errBinding
 		}
 	}
-	pipeline := release.Pipeline{Branch: p.Branch, Native: *c.Native, Project: p.Project, Repo: p.Repo, Fallback: h,
+	pipeline := release.Pipeline{Branch: p.Branch, Native: *c.Native, Project: p.Project, Repo: p.Repo, Runner: h,
 		Binding: release.RemoteBinding{Remote: b.Remote, Visibility: b.Visibility}, ObserveRemote: h.observe}
 	if !pipeline.Valid() || !h.pinned() {
 		return denied, errBinding
@@ -249,52 +249,90 @@ func (c enrollment) pipeline(p engine.Policy) (release.Pipeline, error) {
 	return pipeline, nil
 }
 
-// Bound stdout even for a malfunctioning helper. Neither stream is logged.
-type releaseOutput struct{ data bytes.Buffer }
-
-func (out *releaseOutput) Write(p []byte) (int, error) {
-	if out.data.Len()+len(p) > 65536 {
-		return 0, book.ErrDenied
-	}
-	return out.data.Write(p)
-}
-
-func (h hooks) run(ctx context.Context, name string, args ...string) (string, error) {
-	var out releaseOutput
+func (h hooks) probe(ctx context.Context, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, filepath.Join(h.dir, name), args...)
 	cmd.Dir, cmd.Env = h.dir, []string{"PATH=/usr/bin:/bin"}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
-			return cmd.Process.Kill()
-		}
-		return nil
-	}
-	cmd.Stdout, cmd.WaitDelay = &out, time.Second
-	if cmd.Run() != nil || ctx.Err() != nil {
-		return "", book.ErrDenied
-	}
-	return strings.TrimSuffix(out.data.String(), "\n"), nil
+	out, err := release.BoundedOutput(ctx, cmd)
+	return strings.TrimSuffix(string(out), "\n"), err
 }
 
-func (h hooks) Step(ctx context.Context, stage, sha string) (string, error) {
-	if !slices.Contains(releaseStages, stage) || !release.SHA.MatchString(sha) || !h.pinned() {
-		return "", book.ErrDenied
+// The baseline pins in binding.json are not a prediction of what a new
+// build will install. A service-owned target-<S>.json, approved before the
+// first intent, binds the exact same paths to S and the current enrollment.
+func (h hooks) target(sha string) (release.Target, map[string]string, error) {
+	if !release.SHA.MatchString(sha) || !h.pinned() {
+		return release.Target{}, nil, errBinding
 	}
-	action, timeout := stage, 15*time.Minute
-	if stage == "smoke" {
-		action, timeout = h.action, h.timeout
+	b := h.binding
+	t := release.Target{Project: b.Project, Repo: b.Repo, Branch: b.Branch, Base: b.LastVerified, SHA: sha,
+		Remote: b.Remote, AskPass: filepath.Join(h.dir, "askpass"), ManifestSHA256: fmt.Sprintf("%x", h.manifest),
+		SmokeAction: h.action, SmokeTimeout: h.timeout}
+	if sha == b.LastVerified {
+		return t, b.Artifacts, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	got, err := h.run(ctx, stage, action, sha)
-	if err != nil || got != sha {
-		return "", book.ErrDenied
+	data, err := h.readManifest("target-" + sha + ".json")
+	if err != nil {
+		return release.Target{}, nil, errBinding
 	}
-	return sha, nil
+	artifacts, err := release.ParseTarget(data, sha, t.ManifestSHA256, b.Artifacts)
+	if err != nil {
+		return release.Target{}, nil, errBinding
+	}
+	t.ManifestSHA256 = fmt.Sprintf("%x", sha256.Sum256(data))
+	return t, artifacts, nil
+}
+
+func (h hooks) Plan(sha string) (release.Target, error) {
+	t, _, err := h.target(sha)
+	return t, err
+}
+
+func (h hooks) Installed(ctx context.Context, stage string, t release.Target) (string, error) {
+	current, artifacts, err := h.target(t.SHA)
+	if err != nil || current != t {
+		return "", errBinding
+	}
+	// The read-only enrollment smoke checks the already verified baseline.
+	// It never activates a revision, creates evidence or authorizes a send.
+	if t.SHA == t.Base && (stage == book.ReleaseSmoke || stage == "health") {
+		probe, cancel := context.WithTimeout(ctx, t.SmokeTimeout)
+		defer cancel()
+		got, err := h.probe(probe, book.ReleaseSmoke, t.SmokeAction, t.Base)
+		if err != nil || got != t.Base || probe.Err() != nil || !h.pinned() {
+			return "", errBinding
+		}
+	}
+	return release.ObserveInstallation(ctx, t, h.binding.Artifacts, artifacts)
+}
+
+// Only the activation supervisor owns this live receipt. Do not derive it
+// from the requested version, staged artifacts or the deploy tool's output.
+func (h hooks) Activation(ctx context.Context) ([]byte, error) {
+	if ctx.Err() != nil || !h.pinned() {
+		return nil, errBinding
+	}
+	return h.readManifest("active.json")
+}
+
+func (h hooks) Hygiene(ctx context.Context, repo, base, sha string) error {
+	if repo != h.binding.Repo || base != h.binding.LastVerified || !release.SHA.MatchString(sha) || !h.pinned() {
+		return errBinding
+	}
+	// The controller's own dfc hygiene-check implementation, not a command
+	// resolved through PATH, a checkout executable or a candidate-supplied flag.
+	return runHygieneCheck(ctx, []string{"--repo", repo, "--range", base + ".." + sha}, io.Discard)
+}
+
+func (h hooks) Run(ctx context.Context, a release.Invocation) ([]byte, error) {
+	t, err := h.Plan(a.SHA)
+	if err != nil {
+		return nil, errBinding
+	}
+	out, err := a.Execute(ctx, t)
+	if err != nil || !h.pinned() || ctx.Err() != nil {
+		return nil, book.ErrDenied
+	}
+	return out, nil
 }
 
 // Observe GitHub directly, never an origin alias, cached assertion or redirect.
@@ -313,7 +351,7 @@ func (h hooks) observe(parent context.Context, remote string) (release.RemoteBin
 	}
 	if h.binding.Visibility == "private" {
 		askCtx, cancelAsk := context.WithTimeout(ctx, observeTimeout)
-		password, err := h.run(askCtx, "askpass", "Password for 'https://github.com': ")
+		password, err := h.probe(askCtx, "askpass", "Password for 'https://github.com': ")
 		cancelAsk()
 		if err != nil || password == "" || strings.ContainsAny(password, " \t\r\n") {
 			return denied, errBinding
@@ -590,6 +628,7 @@ func openSite(mode string, b *book.Book, c enrollment, docs string) (*site, erro
 		if err != nil {
 			return nil, err
 		}
+		pipeline.Journal = b
 		transport = pipeline
 		observe = pipeline.BindPublication(p.Project, p.Repo, p.Branch)
 	}

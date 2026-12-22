@@ -10,10 +10,14 @@ import (
 	"df3/internal/verify"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
+	"testing"
+	"time"
 )
 
 type digestFormat struct{}
@@ -198,16 +202,26 @@ func (v *proofValidator) approval(w, critic book.Run, arbiter string) (int64, bo
 
 // Publication authority is independent of both fleet flags and Git spelling.
 // An empty rule is never a grant, even for an empty branch.
-type publicationRule struct{ branch, visibility string }
+type publicationRule struct{ branch, visibility, smoke string }
 
 func publicationPolicy(project string) publicationRule {
 	switch project {
-	case "darkfactory", "agent-catalog", "bsu-cabinet-skill", "lh-interview-coach", "hilbert-agent", "autoresearcher":
-		return publicationRule{"main", "public"}
+	case "darkfactory":
+		return publicationRule{"main", "public", "factory-live"}
+	case "agent-catalog":
+		return publicationRule{"main", "public", "catalog-read"}
+	case "bsu-cabinet-skill":
+		return publicationRule{"main", "public", "cabinet-read"}
+	case "lh-interview-coach":
+		return publicationRule{"main", "public", "coach-read"}
+	case "hilbert-agent":
+		return publicationRule{"main", "public", "hilbert-read"}
+	case "autoresearcher":
+		return publicationRule{"main", "public", "research-read"}
 	case "music-restoration":
-		return publicationRule{"master", "public"}
+		return publicationRule{"master", "public", "audio-read"}
 	case "armwrestling-world-model":
-		return publicationRule{"main", "private"}
+		return publicationRule{"main", "private", "model-read"}
 	default:
 		return publicationRule{}
 	}
@@ -226,6 +240,19 @@ func authorized(s book.State, t book.Task, branch string) bool {
 }
 
 func Verified(s book.State, p book.Proof) bool {
+	if p.RollbackCommit != "" || p.FailureDigest != "" {
+		return false
+	}
+	// Historical proofs have no journal. A journaled proof cannot bypass
+	// missing or conflicting observations by filling in five SHA strings.
+	key := book.ReleaseBinding{Project: s.Tasks[p.Task].Project, Task: p.Task, AttemptID: p.AttemptID, SHA: p.SHA}
+	if root, ok := s.ReleaseSteps[key.StageKey(book.ReleaseAccepted)]; ok {
+		observed, err := s.ReleaseProof(root.ReleaseBinding)
+		observed.ID, observed.At = p.ID, p.At
+		if err != nil || observed != p || s.Proofs[p.ID] != p {
+			return false
+		}
+	}
 	// Historical main-branch receipts predate the explicit branch field.
 	return authorized(s, s.Tasks[p.Task], cmp.Or(p.Branch, "main")) &&
 		!p.L2Skipped && p.L2 != "" && p.At > 0 && p.Rollback == "" && SHA.MatchString(p.Main) && SHA.MatchString(p.Base) &&
@@ -248,7 +275,8 @@ type publisher interface {
 	BindPublication(project, repo, branch string) func(context.Context) bool
 }
 
-// The enrolled transport is responsible for CI completion and probe observations.
+// Execute only publishes through a native, journal-backed pipeline. The
+// integration lock and lease are owned by the caller throughout the sequence.
 func Execute(ctx context.Context, s book.State, repo string, p book.Proof, tr Transport, fence func() error) (book.Proof, error) {
 	t := s.Tasks[p.Task]
 	if !Allowed(t.Project) {
@@ -262,14 +290,222 @@ func Execute(ctx context.Context, s book.State, repo string, p book.Proof, tr Tr
 		}
 		tr = *ptr
 	}
+	if !authorized(s, t, p.Branch) || !SHA.MatchString(p.SHA) || !SHA.MatchString(p.Base) || !SHA.MatchString(p.Main) {
+		return p, errReleaseTarget
+	}
+	if native, ok := tr.(Pipeline); ok {
+		if native.BindPublication(t.Project, repo, p.Branch) == nil || native.Journal == nil || native.Runner == nil || native.Fallback != nil || native.effect != nil ||
+			native.Native != (Native{Remote: native.Binding.Remote, AskPass: native.AskPass}) || !filepath.IsAbs(native.AskPass) ||
+			!Green(s, p) || p.L2Skipped || fence == nil || ctx.Err() != nil || fence() != nil {
+			return p, errReleaseTarget
+		}
+		dir, err := os.MkdirTemp("", "df3-publish-*")
+		if err != nil {
+			return p, errReleaseTarget
+		}
+		defer os.RemoveAll(dir)
+		git, err := native.publication(ctx, dir)
+		if err != nil {
+			return p, errReleaseTarget
+		}
+		return native.execute(ctx, s, p, fence, git)
+	}
+	// The engine's embedded lifecycle fixtures own disposable file-only
+	// repositories. A live controller can never dispatch a duck-typed hook.
 	pub, ok := tr.(publisher)
-	if !ok || !authorized(s, t, p.Branch) || !SHA.MatchString(p.SHA) || !SHA.MatchString(p.Base) || !SHA.MatchString(p.Main) {
+	if !testing.Testing() || !ok || s.Leases[p.Task].Token == "" {
 		return p, errReleaseTarget
 	}
 	checkRemote := pub.BindPublication(t.Project, repo, p.Branch)
 	if checkRemote == nil {
 		return p, errReleaseTarget
 	}
+	return executeEmbedded(ctx, s, repo, p, pub, checkRemote, fence)
+}
+
+// Porcelain v2 reports the branch, exact object and dirty entries in one
+// snapshot. Only optional headers (upstream, ahead/behind) may follow.
+func cleanBranch(repo, branch, sha string) bool {
+	ref, err := runtime.Git(repo, "rev-parse", "--show-toplevel", "--symbolic-full-name", "HEAD")
+	if err != nil || ref != repo+"\nrefs/heads/"+branch {
+		return false
+	}
+	status, err := runtime.Git(repo, "status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--untracked-files=all", "--ignore-submodules=none")
+	lines := strings.Split(status, "\n")
+	return err == nil && len(lines) >= 2 && lines[0] == "# branch.oid "+sha && lines[1] == "# branch.head "+branch &&
+		!slices.ContainsFunc(lines[2:], func(line string) bool { return !strings.HasPrefix(line, "# ") })
+}
+
+// Git can otherwise replace an ignored file or a directory containing one.
+// Check aliases in either direction, including the old side of a rename.
+func noIgnoredCollision(repo, from, to string) bool {
+	ignored, err := runtime.Git(repo, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z")
+	if err != nil || ignored == "" {
+		return err == nil
+	}
+	delta, err := runtime.Git(repo, "diff", "--no-renames", "--name-only", "-z", from, to)
+	if err != nil {
+		return false
+	}
+	for file := range strings.SplitSeq(ignored, "\x00") {
+		file = strings.TrimSuffix(file, "/")
+		for path := range strings.SplitSeq(delta, "\x00") {
+			if file != "" && (file == path || strings.HasPrefix(path, file+"/") || strings.HasPrefix(file, path+"/")) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (pl Pipeline) inspect(ctx context.Context, t book.Task, p book.Proof) bool {
+	if !cleanBranch(pl.Repo, p.Branch, p.Main) || p.SHA == p.Main || p.SHA == p.Base || t.PinnedMain != p.Main ||
+		t.Role == "release" && p.Main != p.Base || t.Role == "recovery" && p.Main == p.Base ||
+		t.Branch == "" || !cleanBranch(t.Worktree, t.Branch, p.SHA) || !noIgnoredCollision(pl.Repo, p.Main, p.SHA) {
+		return false
+	}
+	if _, err := runtime.Git(pl.Repo, "merge-base", "--is-ancestor", p.Main, p.SHA); err != nil {
+		return false
+	}
+	if p.Main != p.Base {
+		baseTree, err := runtime.Git(pl.Repo, "rev-parse", p.Base+"^{tree}")
+		mainTree, mainErr := runtime.Git(pl.Repo, "rev-parse", p.Main+"^{tree}")
+		if err != nil || mainErr != nil || !SHA.MatchString(baseTree) || baseTree != mainTree {
+			return false
+		}
+	}
+	base := cmp.Or(t.BaseAfterDeps, p.Main)
+	if !SHA.MatchString(base) || base != p.Main && len(t.Deps) == 0 || !runtime.WithinScope(t.Worktree, base, p.SHA, t.AllowedPaths) ||
+		runtime.Inspect(t.Worktree, p.Base, p.SHA) != nil {
+		return false
+	}
+	if _, err := runtime.Git(pl.Repo, "merge-base", "--is-ancestor", base, p.SHA); err != nil {
+		return false
+	}
+	return ctx.Err() == nil && pl.Runner.Hygiene(ctx, pl.Repo, p.Base, p.SHA) == nil && ctx.Err() == nil
+}
+
+// The caller's snapshot predates the transition to releasing. Re-read all
+// authority from the same Book used to commit the intents, pinning the actor
+// across heartbeat renewals. A fence may itself read the Book: never call it
+// from inside Change, and never perform Git or runner I/O under the writer.
+func (pl Pipeline) execute(ctx context.Context, s book.State, p book.Proof, fence func() error, git remoteGit) (book.Proof, error) {
+	t := s.Tasks[p.Task]
+	t.Status = "releasing"
+	lease, project := s.Leases[p.Task], s.Projects[pl.Project]
+	actor := func(x *book.Tx) bool {
+		l, current := x.Leases[p.Task], x.Projects[pl.Project]
+		return ctx.Err() == nil && current.Space == project.Space && current.DefaultProfile == project.DefaultProfile &&
+			(current.Base == "" || current.Base == p.Branch) && l.ID == t.ID && l.Project == pl.Project && l.Branch == t.Branch && l.Token != "" &&
+			l.ID == lease.ID && l.Project == lease.Project && l.Branch == lease.Branch && l.Token == lease.Token &&
+			l.Run == lease.Run && slices.Equal(l.Runs, lease.Runs) && l.Until > x.At &&
+			reflect.DeepEqual(t, x.Tasks[p.Task]) && candidateAllowed(x, p)
+	}
+	live, err := pl.Journal.View(0)
+	if err != nil {
+		return p, errReleaseTarget
+	}
+	last := live.LastReleaseStep(pl.Project)
+	if last.Outcome == book.ReleaseIntent || last.Outcome == book.ReleaseUncertain {
+		return p, ErrUncertain
+	}
+	if p.Merge != "" || p.Push != "" || p.CI != "" || p.Deploy != "" || p.Smoke != "" || p.Failed != "" ||
+		p.FailureDigest != "" || p.Rollback != "" || p.RollbackCommit != "" ||
+		!actor(&book.Tx{State: live, At: max(live.Last, time.Now().UnixMilli())}) || fence() != nil {
+		return p, errReleaseTarget
+	}
+	plan, err := pl.Runner.Plan(p.SHA)
+	if err != nil || !plan.matches(pl, p.SHA) || plan.Base != p.Base || !pl.inspect(ctx, t, p) {
+		return p, fault.New("RELEASE_GATE", "Verify the enrolled target, base, scope, hygiene and clean checkout")
+	}
+	guard := func(call context.Context, local string) bool {
+		if call.Err() != nil || fence() != nil || !cleanBranch(pl.Repo, p.Branch, local) {
+			return false
+		}
+		current, err := pl.Runner.Plan(p.SHA)
+		if err != nil || current != plan || call.Err() != nil {
+			return false
+		}
+		state, err := pl.Journal.View(0)
+		return err == nil && state.LastReleaseStep(pl.Project) == last && actor(&book.Tx{State: state, At: max(state.Last, time.Now().UnixMilli())}) && call.Err() == nil
+	}
+	// Reject initial drift without consuming the project action slot.
+	pl.effect = &operation{target: plan, git: git, guard: guard}
+	heads, err := pl.heads(ctx, p.Main)
+	if err != nil || heads != (book.ReleaseHeads{Local: p.Main, Remote: p.Main, Deployed: p.Base}) {
+		return p, errReleaseTarget
+	}
+	var binding book.ReleaseBinding
+	err = pl.Journal.Change(0, "release_step", func(x *book.Tx) error {
+		if !actor(x) || x.LastReleaseStep(pl.Project) != last {
+			return errReleaseTarget
+		}
+		var e error
+		binding, e = AcceptCandidate(x, p, plan.ManifestSHA256)
+		last = x.LastReleaseStep(pl.Project)
+		return e
+	})
+	if err != nil {
+		return p, err
+	}
+	for _, stage := range []string{book.ReleaseMerge, book.ReleasePush, book.ReleaseCI, book.ReleaseDeploy, book.ReleaseSmoke} {
+		local := p.SHA
+		if stage == book.ReleaseMerge {
+			local = p.Main
+		}
+		if !guard(ctx, local) {
+			return p, errReleaseTarget
+		}
+		var intent book.ReleaseStep
+		err = pl.Journal.Change(0, "release_step", func(x *book.Tx) error {
+			if !actor(x) || x.LastReleaseStep(pl.Project) != last {
+				return errReleaseTarget
+			}
+			var e error
+			intent, e = BeginIntent(x, binding, stage)
+			return e
+		})
+		if err != nil {
+			return p, err
+		}
+		last = intent
+		pl.effect = &operation{intent: intent, target: plan, git: git, guard: guard}
+		got, stepErr := pl.Step(ctx, stage, p.SHA)
+		result := pl.effect.result
+		// Evidence must survive loss of authority. Never infer no effect from
+		// a timeout, a failed write or a missing acknowledgement.
+		if result.Outcome == "" || pl.Journal.Change(0, "release_step", func(x *book.Tx) error {
+			if err := RecordEvidence(x, intent, result); err != nil {
+				return err
+			}
+			last = x.LastReleaseStep(pl.Project)
+			return nil
+		}) != nil || result.Outcome == book.ReleaseUncertain {
+			return p, ErrUncertain
+		}
+		if stepErr != nil || got != p.SHA {
+			if result.Outcome != book.ReleaseFailed {
+				return p, ErrUncertain
+			}
+			break
+		}
+	}
+	if !guard(ctx, p.SHA) {
+		return p, errReleaseTarget
+	}
+	state, err := pl.Journal.View(0)
+	if err != nil {
+		return p, ErrUncertain
+	}
+	observed, err := state.ReleaseProof(binding)
+	if err != nil { // a failed deployment may still owe compensation
+		return p, errReleaseTarget
+	}
+	return observed, nil
+}
+
+func executeEmbedded(ctx context.Context, s book.State, repo string, p book.Proof, pub publisher, checkRemote func(context.Context) bool, fence func() error) (book.Proof, error) {
+	t := s.Tasks[p.Task]
 	atHead := func(sha string) bool {
 		current, err := runtime.Git(repo, "branch", "--show-current")
 		return err == nil && current == p.Branch && ctx.Err() == nil && fence() == nil && runtime.Clean(repo, sha)
@@ -285,7 +521,7 @@ func Execute(ctx context.Context, s book.State, repo string, p book.Proof, tr Tr
 	if !atHead(p.Main) {
 		return p, fault.New("RELEASE_BRANCH", "Check main or master, lease, stop file and active controller")
 	}
-	if _, e := runtime.Git(repo, "merge", "--ff-only", p.SHA); e != nil || !runtime.Clean(repo, p.SHA) {
+	if _, e := runtime.Git(repo, "merge", "--ff-only", "--no-overwrite-ignore", p.SHA); e != nil || !runtime.Clean(repo, p.SHA) {
 		return p, fault.New("RELEASE_MERGE", "Fast-forward failed or checkout differs from the accepted SHA")
 	}
 	p.Merge = p.SHA
@@ -320,8 +556,16 @@ func Execute(ctx context.Context, s book.State, repo string, p book.Proof, tr Tr
 	}
 	return p, nil
 }
+
 func Record(x *book.Tx, p book.Proof) error {
 	t := x.Tasks[p.Task]
+	key := book.ReleaseBinding{Project: t.Project, Task: p.Task, AttemptID: p.AttemptID, SHA: p.SHA}
+	if root, ok := x.ReleaseSteps[key.StageKey(book.ReleaseAccepted)]; ok {
+		observed, err := x.ReleaseProof(root.ReleaseBinding)
+		if err != nil || observed != p || p.Failed == "" && !candidateAllowed(x, root.Candidate) {
+			return errReleaseTarget
+		}
+	}
 	p.At = x.At
 	p.ID = fmt.Sprintf("P%d", len(x.Proofs)+1)
 	if !Green(x.State, p) {

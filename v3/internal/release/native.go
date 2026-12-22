@@ -5,20 +5,21 @@ import (
 	"df3/internal/book"
 	"df3/internal/runtime"
 	"df3/internal/strict"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
-// Native is never selected by discovery. Pin the exact repository and the
-// local, version-reporting probe; deploy and rollback remain site hooks.
+// Native is never selected by discovery. Legacy cloud and HTTP settings are
+// not release runners and cannot be combined with a native publication.
 type Native struct {
 	Remote, AskPass, CloudProject, Trigger, Probe string
 	HealthURL                                     string `yaml:"health_url"`
@@ -35,15 +36,20 @@ type Pipeline struct {
 	Branch string
 	Native
 	Project, Repo string
-	Fallback      Transport
+	Fallback      Transport                                            `yaml:"-" json:"-"` // legacy configuration only, never dispatched
 	Binding       RemoteBinding                                        `yaml:"-" json:"-"`
 	ObserveRemote func(context.Context, string) (RemoteBinding, error) `yaml:"-" json:"-"`
+	Runner        Runner                                               `yaml:"-" json:"-"`
+	Journal       *book.Book                                           `yaml:"-" json:"-"`
+	effect        *operation
 }
+
+type remoteGit func(...string) ([]byte, error)
 
 // Publication needs the selected immutable objects, never the checkout's
 // remotes, URL rewrites, credential helpers or repo-specific Git settings.
 // A disposable bare repository shares objects without copying a source tree.
-func (p Pipeline) publication(ctx context.Context, dir string) (func(...string) ([]byte, error), error) {
+func (p Pipeline) publication(ctx context.Context, dir string) (remoteGit, error) {
 	if !p.Valid() || ctx.Err() != nil {
 		return nil, errReleaseTarget
 	}
@@ -58,10 +64,12 @@ func (p Pipeline) publication(ctx context.Context, dir string) (func(...string) 
 		return nil, err
 	}
 	return func(args ...string) ([]byte, error) {
-		cmd := exec.CommandContext(ctx, "/usr/bin/git", append([]string{"--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-c", "http.followRedirects=false", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "credential.helper="}, args...)...)
+		call, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(call, "/usr/bin/git", append([]string{"--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-c", "http.followRedirects=false", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "credential.helper="}, args...)...)
 		cmd.Env = []string{"GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_ASKPASS=" + p.AskPass, "PATH=/usr/bin:/bin", "GIT_OBJECT_DIRECTORY=" + objects}
 		cmd.Dir = dir
-		return cmd.Output()
+		return BoundedOutput(call, cmd)
 	}, nil
 }
 
@@ -103,7 +111,6 @@ func (p Pipeline) Valid() bool {
 	if !p.validDestination() {
 		return false
 	}
-	// Cloud Build identifiers select an existing observation, not a repo.
 	if (p.CloudProject != "" || p.Trigger != "") && (!cloudID.MatchString(p.CloudProject) || !cloudID.MatchString(p.Trigger)) {
 		return false
 	}
@@ -115,7 +122,7 @@ func (p Pipeline) Valid() bool {
 		target = p.HealthURL
 	}
 	if target == "" {
-		return p.Fallback != nil
+		return p.Runner != nil || p.Fallback != nil
 	}
 	v, e := url.Parse(target)
 	if e != nil || v.Scheme != "http" || v.Hostname() != "127.0.0.1" || v.User != nil || v.RawQuery != "" || v.Fragment != "" || v.RawPath != "" || v.ForceQuery || strings.Contains(v.Path, "..") || strings.ContainsAny(v.Path, "\\\t\r\n") || p.HealthURL == "" && v.Path != "/version" {
@@ -125,110 +132,179 @@ func (p Pipeline) Valid() bool {
 	return e == nil && port > 0 && port <= 65535
 }
 
-// The transport never takes a user-supplied refspec, remote alias or options.
-func (p Pipeline) push(ctx context.Context, sha string, git func(...string) ([]byte, error)) (string, error) {
-	if !SHA.MatchString(sha) || !p.remoteMatches(ctx) {
+// The disposable repository has no origin. Refuse ambiguous, abbreviated,
+// missing and multi-ref answers, including a matching SHA on a different ref.
+func (p Pipeline) remoteHead(git remoteGit) (string, error) {
+	ref := "refs/heads/" + p.Branch
+	out, err := git("ls-remote", "--exit-code", p.Binding.Remote, ref)
+	sha, ok := strings.CutSuffix(string(out), "\t"+ref+"\n")
+	if err != nil || !ok || !SHA.MatchString(sha) {
 		return "", errReleaseTarget
 	}
-	ref := "refs/heads/" + p.Branch
-	if _, err := git("push", "--no-follow-tags", "--recurse-submodules=no", p.Binding.Remote, sha+":"+ref); err != nil {
-		return "", book.ErrDenied
-	}
-	b, err := git("ls-remote", "--exit-code", p.Binding.Remote, ref)
-	if err != nil || string(b) != sha+"\t"+ref+"\n" {
-		return "", book.ErrDenied
-	}
 	return sha, nil
+}
+
+// Only Execute creates an operation, on a private copy of the pipeline, after
+// the intent transaction commits. Re-reading a journal entry grants no send.
+type operation struct {
+	intent  book.ReleaseStep
+	target  Target
+	git     remoteGit
+	guard   func(context.Context, string) bool
+	claimed atomic.Bool
+	result  book.ReleaseEvidence
+}
+
+// Observe the installation and the actual branch separately. The final guard
+// is essential: a read can outlive the lease, consent or local checkout.
+func (p Pipeline) heads(ctx context.Context, local string) (book.ReleaseHeads, error) {
+	op := p.effect
+	var heads book.ReleaseHeads
+	if !op.guard(ctx, local) {
+		return heads, errReleaseTarget
+	}
+	heads.Local = local
+	deployed, err := p.Runner.Installed(ctx, op.intent.Stage, op.target)
+	if err != nil || !SHA.MatchString(deployed) || !op.guard(ctx, local) {
+		return heads, errReleaseTarget
+	}
+	if deployed == op.target.SHA {
+		active, err := p.Runner.Activation(ctx)
+		if err != nil || !activeRevision(active, op.intent) || !op.guard(ctx, local) {
+			return heads, errReleaseTarget
+		}
+	}
+	heads.Deployed = deployed
+	if !p.remoteMatches(ctx) || !op.guard(ctx, local) {
+		return heads, errReleaseTarget
+	}
+	heads.Remote, err = p.remoteHead(op.git)
+	if err != nil || !op.guard(ctx, local) {
+		return heads, errReleaseTarget
+	}
+	return heads, nil
+}
+
+// Outside Execute the only available check is read-only attestation of the
+// enrolled, already installed baseline. It cannot push, activate or restore.
+func (p Pipeline) baseline(ctx context.Context, stage, sha string) (string, error) {
+	if p.Runner == nil {
+		return "", errReleaseTarget
+	}
+	t, err := p.Runner.Plan(sha)
+	if err != nil || !t.matches(p, sha) || t.Base != sha || !p.remoteMatches(ctx) {
+		return "", errReleaseTarget
+	}
+	got, err := p.Runner.Installed(ctx, stage, t)
+	if err != nil || got != sha || ctx.Err() != nil {
+		return "", errReleaseTarget
+	}
+	return got, nil
 }
 
 func (p Pipeline) Step(parent context.Context, stage, sha string) (string, error) {
 	if !Allowed(p.Project) {
 		return "", errPrivateRelease
 	}
-	if !p.Valid() || !SHA.MatchString(sha) || parent.Err() != nil {
+	if !p.Valid() || !SHA.MatchString(sha) || p.Runner == nil ||
+		p.Probe != "" || p.HealthURL != "" || p.CloudProject != "" || p.Trigger != "" {
+		return "", errReleaseTarget
+	}
+	op := p.effect
+	if op == nil {
+		if parent.Err() != nil {
+			return "", errReleaseTarget
+		}
+		switch stage {
+		case book.ReleaseCI, book.ReleaseDeploy, book.ReleaseSmoke, "rollback":
+			ctx, cancel := context.WithTimeout(parent, 300*time.Second)
+			defer cancel()
+			return p.baseline(ctx, stage, sha)
+		}
+		return "", errReleaseTarget
+	}
+	v := op.intent
+	if v.Stage != stage || v.SHA != sha || v.Outcome != book.ReleaseIntent || v.ID != v.StageKey(stage) ||
+		v.Project != p.Project || !op.target.matches(p, sha) || v.TargetManifestSHA256 != op.target.ManifestSHA256 || op.result.Outcome != "" {
 		return "", errReleaseTarget
 	}
 	ctx, cancel := context.WithTimeout(parent, 15*time.Minute)
 	defer cancel()
+	op.result = book.ReleaseEvidence{Outcome: book.ReleaseUncertain, FailureCode: "RELEASE_UNCERTAIN"}
+	var outputDigest string
+	defer func() {
+		data, _ := json.Marshal([]any{v.ID, v.CandidateSHA256, v.TargetManifestSHA256, op.result, outputDigest})
+		op.result.EvidenceSHA256 = digest(data)
+	}()
+	before, err := p.heads(ctx, v.Expected.Local)
+	if err != nil || before != v.Expected {
+		op.result.Observed = before
+		return "", ErrUncertain
+	}
+	want := before
+	var passed bool
+	var log string
 	switch stage {
-	case "push":
-		if !filepath.IsAbs(p.Repo) || filepath.Clean(p.Repo) != p.Repo {
-			return "", errReleaseTarget
+	case book.ReleaseMerge:
+		if !noIgnoredCollision(p.Repo, before.Local, sha) || !op.guard(ctx, before.Local) {
+			op.result.Observed = before
+			return "", ErrUncertain
 		}
-		branch, err := runtime.Git(p.Repo, "symbolic-ref", "HEAD")
-		if err != nil || branch != "refs/heads/"+p.Branch || !runtime.Clean(p.Repo, sha) {
-			return "", book.ErrDenied
+		want.Local = sha
+		_, err = runtime.Git(p.Repo, "merge", "--ff-only", "--no-overwrite-ignore", sha)
+		passed = err == nil
+	case book.ReleasePush:
+		want.Remote = sha
+		// Never accept a refspec, remote name, helper or flag from a caller.
+		// A lost acknowledgement is resolved only by observing the exact S.
+		_, sendErr := op.git("push", "--no-follow-tags", "--recurse-submodules=no", p.Binding.Remote, sha+":refs/heads/"+p.Branch)
+		if sendErr != nil {
+			outputDigest = digest([]byte("push acknowledgement missing"))
 		}
-		dir, err := os.MkdirTemp("", "df3-publish-*")
-		if err != nil {
-			return "", err
+		passed = true // only if the independent post-send read below proves S
+	case book.ReleaseCI, book.ReleaseDeploy, book.ReleaseSmoke:
+		a := Action{v.ID, stage, stage, p.Project, p.Branch, sha, v.TargetManifestSHA256}
+		if stage == book.ReleaseSmoke {
+			a.Name = op.target.SmokeAction
 		}
-		defer os.RemoveAll(dir)
-		git, err := p.publication(ctx, dir)
-		if err != nil {
-			return "", err
+		if !a.Valid(op.target) {
+			return "", ErrUncertain
 		}
-		return p.push(ctx, sha, git)
-	case "ci", "deploy", "smoke", "rollback":
-		if !p.remoteMatches(ctx) {
-			return "", errReleaseTarget
+		call, stop := context.WithTimeout(ctx, op.target.SmokeTimeout)
+		raw, runErr := p.Runner.Run(call, Invocation{Action: a, op: op})
+		if runErr == nil && op.claimed.Load() && call.Err() == nil {
+			passed, log, err = checkReceipt(raw, a)
+		} else {
+			err = book.ErrDenied
+		}
+		stop()
+		outputDigest = digest(raw)
+		if stage == book.ReleaseDeploy && passed {
+			want.Deployed = sha
 		}
 	default:
-		return "", errReleaseTarget
+		return "", ErrUncertain
 	}
-	switch stage {
-	case "ci":
-		if p.CloudProject == "" {
-			if p.Fallback == nil {
-				return "", book.ErrDenied
-			}
-			return p.Fallback.Step(ctx, stage, sha)
-		}
-		for {
-			cmd := exec.CommandContext(ctx, "gcloud", "builds", "list", "--project="+p.CloudProject, "--filter=substitutions.COMMIT_SHA="+sha, "--sort-by=~createTime", "--limit=30", "--format=json(status,buildTriggerId,substitutions)")
-			out, e := cmd.Output()
-			var rows []struct {
-				Status, BuildTriggerID string
-				Substitutions          map[string]string
-			}
-			if e != nil || strict.Decode(out, &rows) != nil {
-				return "", book.ErrDenied
-			}
-			for _, v := range rows {
-				if v.BuildTriggerID != p.Trigger || v.Substitutions["COMMIT_SHA"] != sha || v.Substitutions["BRANCH_NAME"] != p.Branch {
-					continue
-				}
-				switch v.Status {
-				case "SUCCESS":
-					return sha, nil
-				case "PENDING", "QUEUED", "WORKING":
-				default:
-					return "", book.ErrDenied
-				}
-				break
-			}
-			select {
-			case <-ctx.Done():
-				return "", ctx.Err()
-			case <-time.After(10 * time.Second):
-			}
-		}
-	case "smoke":
-		if p.Probe == "" && p.HealthURL == "" {
-			return p.Fallback.Step(ctx, stage, sha)
-		}
-		return p.probe(ctx, sha, &http.Transport{DisableKeepAlives: true})
-	case "deploy", "rollback":
-		if p.Fallback == nil {
-			return "", book.ErrDenied
-		}
-		return p.Fallback.Step(ctx, stage, sha)
-	default:
-		return "", errReleaseTarget
+	after, observedErr := p.heads(ctx, want.Local)
+	op.result.Observed = after
+	if err != nil || observedErr != nil || after != want {
+		return "", ErrUncertain
 	}
+	if !passed {
+		op.result.Outcome, op.result.FailureCode = book.ReleaseFailed, "RELEASE_"+strings.ToUpper(stage)
+		op.result.FailureDigest, op.result.LogSHA256 = outputDigest, log
+		return "", book.ErrDenied
+	}
+	op.result.Outcome, op.result.FailureCode = book.ReleaseOK, ""
+	return sha, nil
 }
 
+// HTTP probes are diagnostics, not a release stage. Even a healthy endpoint
+// without a version must be corroborated by the installed baseline manifest.
 func (p Pipeline) probe(ctx context.Context, sha string, transport http.RoundTripper) (string, error) {
+	if !p.Valid() || !SHA.MatchString(sha) {
+		return "", errReleaseTarget
+	}
 	target := p.Probe
 	if p.HealthURL != "" {
 		target = p.HealthURL
@@ -246,15 +322,18 @@ func (p Pipeline) probe(ctx context.Context, sha string, transport http.RoundTri
 	if res.StatusCode != http.StatusOK {
 		return "", book.ErrDenied
 	}
-	if p.HealthURL != "" {
-		return sha, nil
-	}
 	data, err := io.ReadAll(io.LimitReader(res.Body, 4097))
+	if err != nil || len(data) > 4096 {
+		return "", book.ErrDenied
+	}
+	if p.HealthURL != "" && len(data) == 0 {
+		return p.baseline(ctx, "health", sha)
+	}
 	var probe struct {
 		SHA     string
 		Healthy bool
 	}
-	if err != nil || len(data) > 4096 || strict.Decode(data, &probe) != nil || !probe.Healthy || probe.SHA != sha {
+	if strict.Decode(data, &probe) != nil || !probe.Healthy || probe.SHA != sha {
 		return "", book.ErrDenied
 	}
 	return sha, nil
