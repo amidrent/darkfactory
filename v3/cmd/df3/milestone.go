@@ -165,17 +165,14 @@ func (t milestoneTrust) baseline(s book.State, migration book.MigrationReceipt) 
 	seen, retained := map[string]bool{}, map[string]bool{}
 	var rows [][]string
 	for i, id := range t.ProofIDs {
-		p := s.Proofs[id]
-		task := s.Tasks[p.Task]
-		if id == "" || seen[id] || p.ID != id || p.At <= 0 || p.At > t.FrozenAtMS || task.ID != p.Task ||
-			task.Project == "" || s.Projects[task.Project].ID != task.Project {
+		p, ok := s.Proofs[id]
+		if !ok || seen[id] || p.At > t.FrozenAtMS || i < 64 && p.At >= migration.AtMs {
 			return ""
 		}
 		seen[id] = true
-		if i < 64 {
-			if p.At >= migration.AtMs || !slices.Contains(retainedProjects, task.Project) {
-				return ""
-			}
+		task := s.Tasks[p.Task]
+		// Retained coverage is a minimum, not a whitelist for the inventory.
+		if i < 64 && slices.Contains(retainedProjects, task.Project) {
 			retained[task.Project] = true
 		}
 		rows = append(rows, []string{id, task.Project, task.ID, p.SHA})
@@ -183,10 +180,11 @@ func (t milestoneTrust) baseline(s book.State, migration book.MigrationReceipt) 
 	if len(retained) != len(retainedProjects) {
 		return ""
 	}
+	// checkBookProofs verifies Green across the entire Book, including other projects.
 	for id, p := range s.Proofs {
-		project := s.Tasks[p.Task].Project
-		if !slices.Contains(retainedProjects, project) && !slices.Contains(usefulProjects, project) ||
-			p.ID != id || p.At <= 0 || p.At > s.Last || p.At <= t.FrozenAtMS && !seen[id] {
+		task := s.Tasks[p.Task]
+		if task.ID != p.Task || task.Project == "" || s.Projects[task.Project].ID != task.Project ||
+			id == "" || p.ID != id || p.At <= 0 || p.At > s.Last || p.At <= t.FrozenAtMS && !seen[id] {
 			return ""
 		}
 	}
@@ -276,11 +274,12 @@ func milestonePortfolio(s book.State, m book.Milestone, frozen int64) bool {
 }
 
 func milestoneTracking(s book.State, frozen int64) string {
+	cohort := slices.Concat(retainedProjects, usefulProjects)
 	projects := map[string]bool{}
 	var rows [][]string
 	for _, id := range slices.Sorted(maps.Keys(s.TrackRuns)) {
 		r := s.TrackRuns[id]
-		if r.Start <= frozen {
+		if r.Start <= frozen || !slices.Contains(cohort, r.Project) {
 			continue
 		}
 		if !r.Terminal() || r.End > s.Last || r.PhaseDigests["start"] == "" || r.PhaseDigests["finish"] == "" {
@@ -289,7 +288,7 @@ func milestoneTracking(s book.State, frozen int64) string {
 		projects[r.Project] = true
 		rows = append(rows, []string{id, r.Project, r.PhaseDigests["start"], r.PhaseDigests["finish"]})
 	}
-	for _, project := range slices.Concat(retainedProjects, usefulProjects) {
+	for _, project := range cohort {
 		if !projects[project] {
 			return ""
 		}

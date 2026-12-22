@@ -51,7 +51,7 @@ func milestoneSnapshot(t *testing.T, path string) book.VerifyResult {
 
 // Exercise the real reducer, publication journal, Green and arbitration
 // validators, without invoking a transport or using a production identity.
-func seedMilestone(t *testing.T) milestoneFixture {
+func seedMilestone(t *testing.T, newOptimization bool) milestoneFixture {
 	t.Helper()
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
@@ -68,7 +68,7 @@ func seedMilestone(t *testing.T) milestoneFixture {
 		t.Fatal(err)
 	}
 	defer b.Close()
-	at := int64(900)
+	at := int64(600)
 	change := func(kind string, fn func(*book.Tx) error) {
 		t.Helper()
 		at++
@@ -77,6 +77,10 @@ func seedMilestone(t *testing.T) milestoneFixture {
 		}
 	}
 	projects := slices.Concat(retainedProjects, usefulProjects)
+	spec := func(x *book.Tx, tag, project string) {
+		x.Put(book.SpecReview{ID: "SR" + tag, CaseID: "case" + tag, Project: project, SpecPath: "spec.md", PlanPath: "plan.json",
+			ManifestSHA256: milestoneDigest("spec" + tag), Status: "pass", At: x.At, Round: 1})
+	}
 	candidate := func(x *book.Tx, n int, project string, legacy bool) book.Proof {
 		tag := fmt.Sprint(n)
 		sha, base := milestoneDigest("commit" + tag)[:40], milestoneDigest("base" + tag)[:40]
@@ -88,8 +92,8 @@ func seedMilestone(t *testing.T) milestoneFixture {
 		task := book.Task{ID: p.Task, Project: project, Profile: book.ProfileFeature, Role: "worker", Status: "done", SHA: sha}
 		start := int64(20)
 		if !legacy {
-			start = 1200
-			task.Created, task.Stage3Required, task.RequireSpecReview = 1150, true, true
+			start = x.SpecReviews["SR"+tag].At + 100
+			task.Created, task.Stage3Required, task.RequireSpecReview = start-50, true, true
 			task.SpecPath, task.PlanPath, task.SpecReviewID = "spec.md", "plan.json", "SR"+tag
 			task.DoD, task.AllowedPaths, task.Request = "real workflow", []string{"tool.go"}, "R"+tag
 			if project == "darkfactory" || project == "hilbert-agent" || !release.Allowed(project) {
@@ -125,13 +129,26 @@ func seedMilestone(t *testing.T) milestoneFixture {
 		run(p.L2, "critic", "codex", "openai", "gpt-6.3-astra", verdict, "", 20)
 		return p
 	}
-	change("baseline", func(x *book.Tx) error {
+	change("spec", func(x *book.Tx) error {
 		for _, project := range projects {
 			x.Put(book.Project{ID: project, Push: release.Allowed(project)})
 		}
-		for i := range 64 {
-			p := candidate(x, i+1, retainedProjects[i%4], true)
-			p.ID, p.At = fmt.Sprintf("P%d", i+1), x.At
+		x.Put(book.Project{ID: "moml-course"})
+		spec(x, "64", "optimization")
+		return nil
+	})
+	at = 900
+	change("baseline", func(x *book.Tx) error {
+		for n := 1; n <= 64; n++ {
+			project := retainedProjects[(n-1)%len(retainedProjects)]
+			switch n {
+			case 63:
+				project = "moml-course"
+			case 64:
+				project = "optimization" // fully reviewed, but frozen
+			}
+			p := candidate(x, n, project, n != 64)
+			p.ID, p.At = fmt.Sprintf("P%d", n), x.At
 			x.Put(p)
 			f.trust.ProofIDs = append(f.trust.ProofIDs, p.ID)
 		}
@@ -147,10 +164,10 @@ func seedMilestone(t *testing.T) milestoneFixture {
 	})
 	at = 1100
 	change("spec", func(x *book.Tx) error {
+		spec(x, "75", "moml-course")
 		for i, project := range projects {
 			tag := fmt.Sprint(65 + i)
-			x.Put(book.SpecReview{ID: "SR" + tag, CaseID: "case" + tag, Project: project, SpecPath: "spec.md", PlanPath: "plan.json",
-				ManifestSHA256: milestoneDigest("spec" + tag), Status: "pass", At: x.At, Round: 1})
+			spec(x, tag, project)
 			if _, _, err := x.StartTrack(book.TrackRun{ID: fmt.Sprintf("%032x", i+1), Project: project, Kind: "research",
 				Provider: "none", Family: "none", Model: "none", Start: x.At}, milestoneDigest("start"+tag)); err != nil {
 				return err
@@ -162,7 +179,11 @@ func seedMilestone(t *testing.T) milestoneFixture {
 	at = 1400
 	change("reviews", func(x *book.Tx) error {
 		for i, project := range projects {
-			candidates = append(candidates, candidate(x, 65+i, project, false))
+			if project == "optimization" && !newOptimization {
+				candidates = append(candidates, x.Proofs["P64"])
+			} else {
+				candidates = append(candidates, candidate(x, 65+i, project, false))
+			}
 			if _, _, err := x.FinishTrack(book.TrackRun{ID: fmt.Sprintf("%032x", i+1), Project: project, Status: book.TrackStatusOK,
 				SummaryCode: book.TrackSummaryCompleted, Exit: new(0), End: x.At, DurationMS: 300}, milestoneDigest("end"+project)); err != nil {
 				return err
@@ -172,6 +193,10 @@ func seedMilestone(t *testing.T) milestoneFixture {
 	})
 	for i, p := range candidates {
 		project := projects[i]
+		if p.ID != "" { // already recorded before the freeze
+			f.proofs = append(f.proofs, p.ID)
+			continue
+		}
 		f.proofs = append(f.proofs, fmt.Sprintf("P%d", 65+i))
 		if !release.Allowed(project) {
 			change("accepted", func(x *book.Tx) error {
@@ -213,6 +238,14 @@ func seedMilestone(t *testing.T) milestoneFixture {
 			return release.Record(x, observed)
 		})
 	}
+	change("unrelated", func(x *book.Tx) error {
+		p := candidate(x, 75, "moml-course", false)
+		p.ID, p.At = fmt.Sprintf("P%d", len(x.Proofs)+1), x.At
+		x.Put(p)
+		_, _, err := x.StartTrack(book.TrackRun{ID: fmt.Sprintf("%032x", 11), Project: "moml-course", Kind: "research",
+			Provider: "none", Family: "none", Model: "none", Start: x.At}, milestoneDigest("unrelated start"))
+		return err
+	})
 	s, err := b.View(0)
 	if err != nil {
 		t.Fatal(err)
@@ -645,10 +678,43 @@ func TestMilestoneCLI(t *testing.T) {
 	}
 }
 
+func TestMilestoneMixedCohort(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fresh bool
+	}{
+		{"new-useful-proof-with-unrelated-proof-and-running-track", true},
+		{"frozen-useful-proof-only", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := seedMilestone(t, tc.fresh)
+			v := milestoneSnapshot(t, f.db)
+			e := f.sign(f.manifest(t, v, "M1"))
+			seal, err := book.NewMilestone(e.Manifest, f.trust.SignerKey, e.Signature)
+			// Even the old optimization proof passes review and delivery. Only
+			// the freeze distinguishes it from the new useful change.
+			if err != nil || !milestonePortfolio(v.State, seal, 0) || milestonePortfolio(v.State, seal, f.trust.FrozenAtMS) != tc.fresh {
+				t.Fatalf("unexpected portfolio eligibility: %v", err)
+			}
+			milestonePutJSON(t, f.evidence, e)
+			f.run(t, "M1", tc.fresh, "--write")
+			got := milestoneSnapshot(t, f.db)
+			saved, ok := got.State.MilestoneFor("M1")
+			if tc.fresh {
+				if !ok || !seal.SameSeal(saved) || got.Seq != v.Seq+1 {
+					t.Fatal("mixed Book did not seal the new useful proof")
+				}
+			} else if ok || got.HeadSHA256 != v.HeadSHA256 {
+				t.Fatal("denied frozen proof advanced Book")
+			}
+		})
+	}
+}
+
 func TestMilestoneAdmission(t *testing.T) {
-	f := seedMilestone(t)
+	f := seedMilestone(t, true)
 	v := milestoneSnapshot(t, f.db)
-	if v.Proofs != 74 || len(v.State.ReleaseSteps) != 88 {
+	if v.Proofs != 75 || len(v.State.ReleaseSteps) != 88 {
 		t.Fatal("incomplete fixture")
 	}
 	m := f.manifest(t, v, "M1")
