@@ -1,0 +1,11 @@
+[Unit]
+Description=Schedule nightly full Darkfactory Book verification
+
+[Timer]
+OnCalendar=*-*-* 03:15:00 UTC
+RandomizedDelaySec=10min
+Persistent=true
+Unit=df-book-verify.service
+
+[Install]
+WantedBy=timers.target

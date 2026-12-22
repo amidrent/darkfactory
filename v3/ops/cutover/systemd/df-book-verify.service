@@ -1,0 +1,23 @@
+[Unit]
+Description=Darkfactory nightly full Book, projection and green-proof verification
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=%h/.local/bin/dfc book verify --book %h/.local/state/df-live/book.db --receipt %h/.local/state/df-book-gate/head.json --json
+# The supervisor must honor this off-Book latch on every startup, not only at boot.
+ExecStopPost=/usr/bin/bash -ec 'if [[ "$${SERVICE_RESULT}" != success ]]; then /usr/bin/mkdir -m 0700 "%h/.local/state/df-book-gate/guard/quarantine" || :; /usr/bin/systemctl --user --no-block stop df-meter.service df-hilbert-bridge.service df-serve.service df-daemon.service; fi'
+TimeoutStartSec=15min
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/state/df-book-gate/guard
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
