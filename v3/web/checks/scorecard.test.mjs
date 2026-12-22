@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { apiURL, measurement, readScorecard } from "../src/api.ts";
 import {
   SCORECARD_WINDOWS,
   aggregateModelTelemetry,
@@ -23,6 +24,110 @@ test("scorecard window parsing and labels", () => {
   assert.equal(parseScorecardWindow(""), "7d");
   assert.equal(parseScorecardWindow("99d"), "7d");
   assert.equal(label("spec_critic"), "Приёмка спеки");
+});
+
+test("scorecard alone gets one encoded project; mode, cut, abort and all window choices survive", async (t) => {
+  const connection = { mode: "live", mini: true, headers: {} };
+  const at = Date.UTC(2026, 9, 20, 23, 59, 59, 999);
+  const project = "a & b";
+  const signal = new AbortController().signal;
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (path, init) => {
+    const url = new URL(path, "https://example.test");
+    calls.push(url);
+    assert.equal(init.credentials, "same-origin");
+    assert.equal(init.redirect, "error");
+    assert.equal(init.signal, signal);
+    assert.equal(init.method ?? "GET", "GET");
+    const params = url.searchParams;
+    return Response.json({
+      window: params.get("window"),
+      project: params.get("project"),
+      at_ms: at,
+    });
+  });
+  for (const window of SCORECARD_WINDOWS) {
+    await readScorecard(connection, at, window, signal, project);
+    const url = calls.at(-1);
+    assert.equal(url.pathname, "/miniapp/api/scorecard");
+    assert.deepEqual(url.searchParams.getAll("project"), [project]);
+    assert.deepEqual(Object.fromEntries(url.searchParams), {
+      mode: "live",
+      at: new Date(at).toISOString(),
+      window,
+      project,
+    });
+  }
+  assert.equal(
+    apiURL(connection, "scorecard", 0, "7d", ""),
+    "/miniapp/api/scorecard?mode=live&window=7d",
+  );
+  for (const name of ["state", "events", "snapshot"]) {
+    assert.equal(apiURL(connection, name, 0, undefined, project), `/miniapp/api/${name}?mode=live`);
+  }
+});
+
+test("a different window, cut, project or portfolio cannot supply the selected denominator", async (t) => {
+  const connection = { mode: "live", mini: false, headers: {} };
+  let body;
+  t.mock.method(globalThis, "fetch", async () => Response.json(body));
+  for (const mismatch of [
+    { window: "30d" },
+    { project: "b" },
+    { project: undefined },
+    { at_ms: 99 },
+  ]) {
+    body = { project: "a", window: "7d", at_ms: 100, ...mismatch };
+    await assert.rejects(readScorecard(connection, 100, "7d", undefined, "a"), /фильтру/);
+  }
+});
+
+test("scoped series: independent coverage, measured zero, partial allocation and no inferred charge", () => {
+  const first = {
+    total_runs: 3,
+    known_token_runs: 2,
+    tokens_in: 90,
+    tokens_out: 0,
+    known_cache_runs: 1,
+    cached_tokens: 32,
+    known_cost_runs: 2,
+    cost_micro: 1,
+    known_charge_runs: 0,
+    charge_micro: null,
+  };
+  const second = {
+    total_runs: 1,
+    known_token_runs: 0,
+    tokens_in: null,
+    tokens_out: null,
+    known_cache_runs: 0,
+    cached_tokens: null,
+    known_cost_runs: 0,
+    cost_micro: null,
+    known_charge_runs: 1,
+    charge_micro: 0,
+  };
+  const expected = {
+    tokens_in: [90, null],
+    tokens_out: [0, null],
+    cached_tokens: [32, null],
+    cost_micro: [1, null],
+    charge_micro: [null, 0],
+  };
+  for (const [field, values] of Object.entries(expected)) {
+    assert.deepEqual(
+      [first, second].map((row) => measurement(row, field).value),
+      values,
+    );
+  }
+  assert.deepEqual(measurement(first, "cached_tokens"), { value: 32, known: 1, total: 3 });
+  assert.deepEqual(measurement(first, "cost_micro"), { value: 1, known: 2, total: 3 });
+  assert.equal(measurement({ ...first, charge_micro: 0 }, "charge_micro").value, null);
+  assert.equal(measurement({ ...first, known_cache_runs: undefined }, "cached_tokens").value, null);
+  assert.equal(measurement({ ...first, cached_tokens: 0 }, "cached_tokens").value, 0);
+  for (const invalid of [null, undefined, -1, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(measurement({ ...first, cost_micro: invalid }, "cost_micro").value, null);
+  }
 });
 
 test("formatScorecardCost distinguishes unmetered subscription, measured $0.00, and partial coverage", () => {

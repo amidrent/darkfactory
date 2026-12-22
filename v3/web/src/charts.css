@@ -1,0 +1,265 @@
+.summary .segments {
+  flex: 0 1 288px;
+}
+.summary .context {
+  margin-top: 6px;
+}
+.score-charts :is(p, figcaption, dt) {
+  font-size: var(--small);
+}
+.score-charts button[aria-pressed="true"] {
+  border-color: currentColor;
+  background: var(--tint);
+  color: var(--accent);
+}
+.score-charts .actions button,
+.usage-fields button {
+  border: 1px solid transparent;
+}
+.score-charts .actions button {
+  flex-wrap: wrap;
+}
+.quotas .red {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.usage-fields {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+}
+.usage-fields > * {
+  grid-column: span 2;
+  border-radius: 12px;
+  font-size: var(--small);
+  display: grid;
+  text-align: left;
+  justify-items: start;
+  justify-content: stretch;
+  align-content: start;
+  gap: 4px;
+  padding: 12px;
+  background: var(--well);
+}
+.usage-fields > :nth-last-child(-n + 2) {
+  grid-column: span 3;
+}
+.usage-fields .num {
+  font-size: 1.0625rem;
+}
+.usage-fields span:last-child {
+  font-size: var(--meta);
+  color: var(--muted);
+}
+.usage-split {
+  border-bottom: 1px solid var(--line);
+}
+.usage-split[open] {
+  padding-bottom: 12px;
+}
+.usage-split th code {
+  display: block;
+}
+.usage-split th code:last-child {
+  color: var(--muted);
+}
+.shipments {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.shipments dt {
+  color: var(--muted);
+}
+.shipments dd {
+  font-size: 1.5rem;
+}
+.chart-table,
+.chart-table.metrics {
+  display: table;
+  width: 100%;
+  table-layout: fixed;
+  font-size: var(--meta);
+}
+.chart-table caption {
+  text-align: left;
+  font-weight: 600;
+  font-size: var(--small);
+  padding-bottom: 8px;
+}
+.chart-table :is(td, th) {
+  padding: 8px 4px;
+  text-align: right;
+}
+.chart-table th {
+  font-weight: 500;
+}
+.chart-table th:first-child {
+  text-align: left;
+  width: 38%;
+}
+.chart-table thead {
+  color: var(--muted);
+}
+.chart-table tr {
+  border-bottom: 1px solid var(--line);
+}
+.chart-table tr[aria-current="true"] {
+  background: var(--tint);
+  color: var(--accent);
+}
+.chart-table th button {
+  text-align: left;
+  justify-content: start;
+  width: 100%;
+  padding: 4px;
+  font-size: inherit;
+}
+.chart-bar {
+  background: var(--line);
+  border-radius: 4px;
+  margin-top: 6px;
+  fill: var(--accent);
+}
+
+/* SVG coordinates stretch horizontally only. Labels and hit areas stay at
+   reading size, even when the entire window is packed into a phone column. */
+.trend {
+  display: grid;
+  gap: 8px;
+}
+.trend-graph {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+.trend-plot {
+  flex: 1;
+  height: 128px;
+  color: var(--accent);
+  border-radius: 4px;
+  cursor: crosshair;
+  touch-action: pan-y pinch-zoom;
+}
+.trend-grid {
+  stroke: var(--line);
+}
+.trend-line {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.trend-plot circle {
+  fill: currentColor;
+}
+.trend-plot .inspected {
+  fill: var(--panel);
+  stroke: currentColor;
+  stroke-width: 3;
+}
+.trend-cursor {
+  stroke: var(--muted);
+  stroke-dasharray: 4 3;
+}
+.trend-plot:focus-visible .trend-cursor {
+  stroke-width: 2;
+  stroke: currentColor;
+}
+.trend-scale,
+.trend-ends {
+  display: flex;
+  justify-content: space-between;
+  font-size: var(--meta);
+  color: var(--muted);
+  gap: 8px;
+}
+.trend-scale {
+  flex-direction: column;
+  text-align: right;
+  max-width: 30%;
+}
+.trend-ends :last-child:not(:first-child) {
+  text-align: right;
+}
+.trend-inspect {
+  border-radius: 12px;
+  background: var(--well);
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  padding: 6px;
+  gap: 6px;
+}
+.trend-inspect output {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: baseline;
+  text-align: center;
+  gap: 0 12px;
+  font-size: var(--small);
+}
+.trend-inspect time {
+  white-space: normal;
+}
+.trend-inspect strong {
+  color: var(--accent);
+  font-size: 1rem;
+}
+.trend details summary {
+  width: fit-content;
+}
+
+@media (min-width: 1101px) {
+  .ledger .proof {
+    grid-template-columns: 1fr 1fr 2.2fr auto;
+  }
+}
+@media (max-width: 600px) {
+  .summary .segments {
+    flex: 1 0 100%;
+  }
+  .usage-fields {
+    gap: 4px;
+  }
+  .usage-fields > * {
+    padding: 8px 4px;
+    text-align: center;
+    justify-items: center;
+    font-size: var(--meta);
+  }
+  .usage-fields .num {
+    font-size: var(--small);
+  }
+  .chart-table :is(td, th) {
+    padding-inline: 2px;
+  }
+  .shipments > div {
+    display: grid;
+    align-content: space-between;
+  }
+  .trend-plot {
+    overflow: visible;
+  }
+  .trend-inspect output {
+    flex-direction: column;
+    align-items: center;
+  }
+}
+@media (forced-colors: active) {
+  .trend-plot,
+  .chart-bar {
+    forced-color-adjust: none;
+    color: CanvasText;
+    fill: CanvasText;
+  }
+  .trend-cursor {
+    stroke: CanvasText;
+  }
+  .trend-plot .inspected {
+    fill: Highlight;
+  }
+}
