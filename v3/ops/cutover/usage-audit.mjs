@@ -8,7 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual as equal, parseArgs } from 'node:util';
 
-const MiB = 1024 * 1024, day = 86_400_000;
+const MiB = 1024 * 1024, day = 86_400_000, maxTrackDuration = 366 * day, durationSkew = 1000;
 const windows = new Map([['24h', day], ['7d', 7 * day], ['30d', 30 * day], ['all', 0]]);
 const versions = new Map([['pi', ['3']], ['codex', ['0.177.3', '0.178.0']], ['agy', ['1.6.1']], ['opencode', ['2.6.3']]]);
 const object = x => x !== null && typeof x === 'object' && !Array.isArray(x);
@@ -159,7 +159,10 @@ function bookRows(d, fleet) {
         const keys = 'ID Project Kind Provider Family Model Start End DurationMS Status Exit SummaryCode TokensKnown CacheKnown CostKnown ChargeKnown TokensIn TokensOut CachedTokens CostMicro ChargeMicro';
         check(/^[a-f0-9]{32}$/.test(id) && !Object.hasOwn(after.Runs, id) && !Object.hasOwn(after.Tasks, id) &&
           !proofs.has(id) && (fields(r, keys) || fields(r, keys + ' ParentID')) &&
-          ['research', 'colab', 'experiment', 'benchmark'].includes(r.Kind) && statuses.includes(r.Status), 'TRACK_INVALID');
+          ['research', 'colab', 'experiment', 'benchmark'].includes(r.Kind) && statuses.includes(r.Status) &&
+          // Monotonic elapsed may differ from wall clock by rounding; bound both.
+          natural(r.DurationMS) && r.DurationMS <= maxTrackDuration && r.End - r.Start <= maxTrackDuration &&
+          Math.abs(r.DurationMS - (r.End - r.Start)) <= durationSkew, 'TRACK_INVALID');
         counts.total++;
         counts[r.Status]++;
       }
@@ -415,10 +418,18 @@ function price(a, rec, t, tariffs) {
   return [{ source: 'tariff', rate_version: rate.version, tariff_digest: rate.digest }, sum];
 }
 
-function measure(a, native, receipt, tariffs) {
+function measure(a, native, receipt, tariffs, recordIDs) {
   const s = a.scope;
   check(fields(native, 'scope version provider records') && native.version === a.version && native.provider === a.native_provider &&
-    equal(native.scope, s) && equal(receipt.scope, s) && Array.isArray(native.records) && native.records.length, 'NATIVE_MISSING');
+    equal(native.scope, s) && equal(receipt.scope, s) && Array.isArray(native.records), 'NATIVE_MISSING');
+  const acct = receipt.accounting;
+  if (!native.records.length) {
+    // A failed/cancelled/killed model run with zero completed native requests
+    // keeps wholly unknown accounting. No counter is synthesized as zero.
+    check(fields(acct, 'tokens cost charge') &&
+      equal(acct, { tokens: {}, cost: { source: 'unknown' }, charge: {} }), 'RECEIPT_MISMATCH');
+    return { input: null, output: null, read: null, micro: null, billed: 0, measured: false };
+  }
   const seen = new Map(), previous = {};
   let input = 0, output = 0, read = 0, write = 0, provenance, sum = [0n, 1n], billed = [0n, 1n];
   for (const rec of native.records) {
@@ -431,6 +442,11 @@ function measure(a, native, receipt, tariffs) {
       continue;
     }
     seen.set(rec.id_sha256, rec);
+    const globalKey = s.backend === 'agy'
+      ? `agy:${a.native_provider}:${rec.id_sha256}`
+      : `${s.backend}:${s.session_sha256}:${rec.id_sha256}`;
+    check(!recordIDs.has(globalKey), 'RECORD_CONFLICT');
+    recordIDs.set(globalKey, rec.id_sha256);
     const t = tokensFor(a, rec.usage, previous);
     input = add(input, t.input); output = add(output, t.output);
     if (t.read === undefined) read = null;
@@ -465,11 +481,10 @@ function measure(a, native, receipt, tariffs) {
       cost.exact_micro_den = String(den);
     }
   }
-  const acct = receipt.accounting;
   check(fields(acct, 'tokens cost charge') && equal(acct.tokens, tokens) && equal(acct.cost, cost), 'RECEIPT_MISMATCH');
   // Even when a mixed-source run has no single attributable cost, known
   // provider bills still impose a floor on its incremental liability.
-  return { input, output, read, micro, billed: halfUp(billed) };
+  return { input, output, read, micro, billed: halfUp(billed), measured: true };
 }
 
 function measurements(d, rows, fleet) {
@@ -485,7 +500,7 @@ function measurements(d, rows, fleet) {
   const usage = index(d.usage, u => u.scope.run_id, 'USAGE_INVALID');
   const native = index(d.native, n => n.scope.run_id, 'NATIVE_INVALID');
   const adapters = new Set(), nonces = new Set(), receipts = new Set(), receiptIDs = new Set();
-  const sessions = new Map(), events = new Map();
+  const sessions = new Map(), events = new Map(), recordIDs = new Map();
   let costs = 0, subscriptions = 0, tracks = 0;
   for (const { r, track, fresh, project, request } of rows) {
     if (!fresh) continue;
@@ -520,7 +535,8 @@ function measurements(d, rows, fleet) {
     const session = s.backend + ':' + s.session_sha256;
     if (!sessions.has(session)) sessions.set(session, []);
     sessions.get(session).push(s);
-    const m = measure(a, n, u, tariffs);
+    if (!n.records.length) check(r.Status !== 'ok', 'NATIVE_MISSING');
+    const m = measure(a, n, u, tariffs, recordIDs);
     check(m.input === r.TokensIn && m.output === r.TokensOut && m.read === r.CachedTokens && m.micro === r.CostMicro, 'BOOK_USAGE');
     const cap = projects.get(project).cap_micro, bound = a.reserved_micro, charge = a.charge_micro;
     const paid = a.billing_mode === 'metered', prepaid = a.billing_mode === 'subscription';
@@ -529,16 +545,17 @@ function measurements(d, rows, fleet) {
       (!paid || m.micro === null || m.micro <= bound) && m.billed <= charge &&
       !/COST_CAP|USAGE_UNTRUSTED/.test(r.Error ?? ''), 'COST_CAP');
     const claim = u.accounting.charge;
-    const explicit = equal(claim, charge ? { known: true, micro: charge } : { known: true });
-    check(explicit && r.ChargeMicro === charge || prepaid && equal(claim, {}) &&
-      (a.transport === 'interactive' ? r.ChargeMicro === 0 : (track || panel) && r.ChargeMicro === null), 'CHARGE_UNKNOWN');
-    if (!track && !panel) {
-      check(text(request), 'REQUEST_MISSING');
-      if (!events.has(request)) events.set(request, []);
-      // Debit the full reservation at start. A failed run never releases the
-      // difference; simultaneous starts precede refunds at the same timestamp.
-      events.get(request).push([r.Start, bound, cap], [r.End, r.Status === 'ok' ? charge - bound : 0, cap]);
-    }
+    const explicit = equal(claim, charge ? { known: true, micro: charge } : { known: true }) && r.ChargeMicro === charge;
+    const prepaidZero = prepaid && equal(claim, {}) &&
+      (a.transport === 'interactive' ? r.ChargeMicro === 0 : r.ChargeMicro === null);
+    const unknownUsage = !m.measured && equal(claim, {}) && r.ChargeMicro === null && (paid ? charge === bound : charge === 0);
+    check(explicit || prepaidZero || unknownUsage, 'CHARGE_UNKNOWN');
+    if (!track && !panel) check(text(request), 'REQUEST_MISSING');
+    if (!events.has(project)) events.set(project, []);
+    // Debit every paid project at start, regardless of transport or request.
+    // A failed/cancelled run never releases its reservation; simultaneous
+    // starts precede refunds at the same timestamp.
+    events.get(project).push([r.Start, bound, cap], [r.End, r.Status === 'ok' ? charge - bound : 0, cap]);
     if (m.input || m.output) {
       adapters.add(s.backend);
       if (track) tracks++;

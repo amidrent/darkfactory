@@ -131,7 +131,7 @@ remain unchanged and stay in the scorecard even with wholly unknown usage.
 | `policy.json` | `{projects,tariffs}`. From trusted **pre-launch** enrollment: ten `{project,scope_mode,cap_micro,seats}`; `scope_mode` must be `strict`. Each exercised seat is `{provider,family,model,billing_mode,bound_micro}` from the enrolled mode and per-call bound, never the reported cost. `tariffs` is the actual effective `usage.Tariff[]` (empty only if none). |
 | `admissions.json` | Array of `{scope,project,provider,family,model,native_provider,version,transport,billing_mode,bound_micro,reserved_micro,charge_micro}` from the launch journal, sealed close and independent billing confirmation. Seat fields are the Book identity; native fields follow the resolved executable. Transport: `interactive`, `batch`, `panel` or `track`. `metered` needs a positive bounded reservation and confirmed charge. `subscription` requires verified prepaid zero incremental spend. No unknown liability. |
 | `usage.json` | Array of `{scope,receipt_sha256,id_sha256,accounting}`. Hash the original verified receipt bytes and separately its record ID; retain `usage.Record.accounting` in Go JSON form (`tokens,cost,charge` with `omitempty`, including exact fractions when present). Do not export the MAC or key. An omitted amount is a measured zero only with its known flag **and** independent confirming evidence. |
-| `native.json` | Array of `{scope,version,provider,records}` from the independent version-pinned native observations. `provider` is the native billing provider. Keep completed entries only, each `{id_sha256,at_ms,usage,billed_usd?}` at its native accounting timestamp. Hash the bound entry ID, preserve exact duplicates; never include request/response content. |
+| `native.json` | Array of `{scope,version,provider,records}` from the independent version-pinned native observations. `provider` is the native billing provider. Keep completed entries only, each `{id_sha256,at_ms,usage,billed_usd?}` at its native accounting timestamp. Hash the bound entry ID, preserve exact duplicates; never include request/response content. A failed, cancelled or killed model run with zero completed native requests keeps `records: []` with `TokensKnown: false`, `CostKnown: false`, null Book counters and unknown accounting (`{tokens:{},cost:{source:"unknown"},charge:{}}`), never synthesized zeroes; its full reservation stays held. |
 
 `scope` is `{run_id,attempt,launch_nonce_sha256,backend,model,session_sha256,
 start_offset,start_ms,end_ms}`. Use SHA-256 of each original handle's UTF-8
@@ -155,10 +155,16 @@ and effective interval `[from,to)`; `rates` uses rational `{num,den}` USD per
 million for `uncached_input,cache_read,cache_write,output`. Check cache subsets,
 sum exact amounts before one half-up rounding per run, and retain unknown for
 unattributable costs. A prepaid allocation is not a new charge. Failed calls
-retain their full request reservation. Require nonempty measured usage for all
-four backends, a measured cost and an unpriced measured subscription. For the
-M1-03 handoff preserve independent provider **and** tariff examples; absence
-is not permission to initiate paid work.
+retain their full request reservation; a failed/cancelled/killed metered model
+run with zero completed native requests retains the full bound as its liability.
+Native completion IDs are globally deduplicated across the exercise (per AGY
+native provider, or per backend and session for Pi, Codex and OpenCode) so a
+replayed completion is a conflict, never extra usage. Require nonempty measured
+usage for all four backends across the exercise, a measured cost and an unpriced
+measured subscription; a model run with zero completed requests must stay
+unknown rather than contributing a measured zero. For the M1-03 handoff preserve
+independent provider **and** tariff examples; absence is not permission to
+initiate paid work.
 
 ## Seal, compare and recover
 

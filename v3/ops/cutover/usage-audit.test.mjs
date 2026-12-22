@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { runAudit } from './usage-audit.mjs';
 
 // No captured logs or reusable credentials. A transient test-only witness lets
@@ -56,8 +56,13 @@ function score(d, window, scope) {
   const combined = code.concat(track);
   const keys = Object.groupBy(combined, r => new Date(r.End).toISOString().slice(0, { '24h': 13, '7d': 10, '30d': 10, all: 7 }[window]));
   const series = Object.keys(keys).sort().map(k => ({ at_ms: Date.parse(k + (window === '24h' ? ':00Z' : '')), ...totals(keys[k]) }));
-  const models = code.some(r => roles.includes(r.Role)) ? [{ provider: seat.Provider, family: seat.Family, model: seat.Model,
-    ...Object.fromEntries(roles.map(role => [role, totals(code.filter(r => r.Role === role))])) }] : [];
+  const modelRows = code.filter(r => roles.includes(r.Role) && (r.Provider || r.Model));
+  const groupedModels = Object.groupBy(modelRows, r => JSON.stringify([r.Provider, r.Family, r.Model]));
+  const models = Object.keys(groupedModels).sort().map(key => {
+    const [provider, family, model] = JSON.parse(key), rows = groupedModels[key];
+    return { provider, family, model,
+      ...Object.fromEntries(roles.map(role => [role, totals(rows.filter(r => r.Role === role))])) };
+  });
   return { window, at_ms: at, from_ms: from, ...(scope && { project: scope }), summary: summary(code), models,
     summary_24h: summary(history.filter(r => r.End >= at - day)), summary_7d: summary(history.filter(r => r.End >= at - 7 * day)),
     finops: { code: group(code), track: group(track, true), combined: group(combined), series } };
@@ -142,7 +147,7 @@ function fixture() {
     'track-audit': { ok: true, projects: 10, producers: { registry: 2, wrapper: 9, continuations: 1, recovered: 1 },
       starts: 11, terminals: 11, active: 0, book_starts: 11, book_terminals: 11, code_runs: 5, issues: {}, samples: {},
       queue: { pending: 0, gaps: 0, oldest_age_ms: 0, reserved: 0, circuits: 0 } },
-    policy: { projects: ids.map(project => ({ project, scope_mode: 'strict', cap_micro: 4, seats: [
+    policy: { projects: ids.map(project => ({ project, scope_mode: 'strict', cap_micro: 12, seats: [
       { provider: 'agy', family: 'google', model: panel.Model, billing_mode: 'subscription', bound_micro: 0 },
       { provider: 'codex', family: 'openai', model: seat.Model, billing_mode: 'subscription', bound_micro: 0 },
       { provider: 'opencode', family: 'openai', model: seat.Model, billing_mode: 'metered', bound_micro: 4 },
@@ -267,11 +272,55 @@ function batch(d) {
 }
 
 test('a successful measured zero releases its reservation before a later call', t => bundle(t, batch).run());
+function payPanel(d) {
+  for (const cut of [d.before, d.after]) Object.assign(cut.Runs.panel, { ChargeKnown: true, ChargeMicro: 4 });
+  Object.assign(d.policy.projects[0].seats[0], { billing_mode: 'metered', bound_micro: 4 });
+  Object.assign(d.admissions[0], { billing_mode: 'metered', bound_micro: 4, reserved_micro: 4, charge_micro: 4 });
+  d.usage[0].accounting.charge = { known: true, micro: 4 };
+  projections(d);
+}
+function secondRequestPanel(d) {
+  payPanel(d);
+  for (const cut of [d.before, d.after]) {
+    cut.Runs.panel.Task = 'T2';
+    cut.Tasks.T2 = { ID: 'T2', Project: project, Request: 'R2' };
+    cut.Requests.R2 = { ID: 'R2', Project: project };
+  }
+  projections(d);
+}
+function killedTrackRun(d) {
+  const id = opaque(2), run = d.after.TrackRuns[id];
+  const admission = d.admissions.find(a => a.scope.run_id === id);
+  const usage = d.usage.find(u => u.scope.run_id === id);
+  const native = d.native.find(n => n.scope.run_id === id);
+  Object.assign(run, unknown, { Status: 'cancelled', Exit: null, SummaryCode: 'abandoned' });
+  Object.assign(admission, { charge_micro: admission.reserved_micro });
+  Object.assign(usage, { accounting: { tokens: {}, cost: { source: 'unknown' }, charge: {} } });
+  native.records = [];
+  const entry = [...d.registry.registry, ...d.registry.wrapper].find(e => e.start.id === id);
+  Object.assign(entry.finish, { status: 'cancelled', exit: null, summary_code: 'abandoned', duration_ms: run.DurationMS });
+  entry.finish_ack = 'cancelled';
+  Object.assign(d.status.track_counts, { unknown: d.status.track_counts.unknown - 1, cancelled: d.status.track_counts.cancelled + 1 });
+  projections(d);
+}
+function priorRequest(d, status, projectId = project) {
+  d.baseline.Requests = { R1: { ID: 'R1', Project: projectId, Status: status } };
+  const digest = sha(JSON.stringify({ fast_track_reason: '', manifest_sha256: d.before.SpecReviews.SR1.ManifestSHA256,
+    request_id: 'R1', spec_review_id: 'SR1', urgent_decision_id: '' }));
+  d.validate.digest = d.enqueue.digest = d.replay.digest = digest;
+}
 
 const cases = [
-  ['concurrent launches exceed the request cap', 'COST_CAP', d => {
+  ['concurrent launches exceed the project cap', 'COST_CAP', d => {
     batch(d);
+    d.policy.projects[0].cap_micro = 15;
+    Object.assign(d.policy.projects[0].seats[1], { bound_micro: 8 });
+    for (const i of [1, 2]) {
+      Object.assign(d.admissions[i], { bound_micro: 8, reserved_micro: 8 });
+      for (const cut of [d.before, d.after]) cut.Runs[d.admissions[i].scope.run_id].Reserved = 8;
+    }
     for (const cut of [d.before, d.after]) cut.Runs.work.End = at - 12000;
+    projections(d);
   }],
   ['failed call holds full bound on the next admission', 'COST_CAP', d => {
     batch(d);
@@ -393,8 +442,86 @@ const cases = [
   ['track counted in code roles', 'ROLE_MISMATCH', d => { d['cli-24h'].models[0].worker.total_runs++; }],
   ['different API cut', 'SCORECARD_CUT', d => { d['api-all'].as_of_ms++; }],
   ['CLI and API disagree', 'CLI_API_MISMATCH', d => { d['api-7d'].finops.combined.charge_micro++; }],
+  ['track duration mismatches elapsed time', 'TRACK_INVALID', d => { d.after.TrackRuns[opaque(7)].DurationMS = 5000; }],
+  ['track duration above upper bound', 'TRACK_INVALID', d => { d.after.TrackRuns[opaque(7)].DurationMS = 366 * day + 1; }],
+  ['track runs share the project cap', 'COST_CAP', d => { d.policy.projects[0].cap_micro = 6; }],
+  ['panel paid run shares the project cap', 'COST_CAP', d => { payPanel(d); d.policy.projects[0].cap_micro = 8; }],
+  ['multiple requests in one project share the cap', 'COST_CAP', d => { batch(d); secondRequestPanel(d); }],
+  ['killed model run with zero native requests cannot synthesize zero usage', 'BOOK_USAGE', d => {
+    killedTrackRun(d);
+    Object.assign(d.after.TrackRuns[opaque(2)], { TokensKnown: true, TokensIn: 0, TokensOut: 0,
+      CacheKnown: true, CachedTokens: 0, CostKnown: true, CostMicro: 0, ChargeKnown: true, ChargeMicro: 0 });
+  }],
+  ['active baseline request cannot be reused', 'ENQUEUE_REPLAY', d => priorRequest(d, 'active')],
+  ['done baseline request cannot be reused', 'ENQUEUE_REPLAY', d => priorRequest(d, 'done')],
+  ['baseline request from another project cannot be reused', 'ENQUEUE_REPLAY', d => priorRequest(d, 'intake', 'other-project')],
 ];
 for (const [name, code, change] of cases) test(`red: ${name}`, t => bundle(t, change).run(code));
+test('killed model run with zero completed native requests keeps unknown accounting and full-bound liability', t => {
+  bundle(t, killedTrackRun).run();
+});
+test('existing baseline intake request reuses its prior ID in the enqueue digest', t => {
+  bundle(t, d => priorRequest(d, 'intake')).run();
+});
+test('existing baseline waiting_spec_review request reuses its prior ID in the enqueue digest', t => {
+  bundle(t, d => priorRequest(d, 'waiting_spec_review')).run();
+});
+test('cross-run AGY native completion ID replay across sessions is rejected', t => {
+  bundle(t, d => {
+    const recordID = d.native[0].records[0].id_sha256;
+    for (const cut of [d.before, d.after]) Object.assign(cut.Runs.review, {
+      Provider: 'agy', Family: 'google', Model: 'gemini-4-neon',
+      TokensKnown: true, TokensIn: 12, TokensOut: 7, CacheKnown: false, CachedTokens: null,
+      CostKnown: false, CostMicro: null, ChargeKnown: true, ChargeMicro: 0,
+    });
+    const admission = d.admissions[2];
+    Object.assign(admission, { provider: 'agy', family: 'google', model: 'gemini-4-neon', native_provider: 'google',
+      version: '1.6.1', transport: 'interactive', billing_mode: 'subscription',
+      bound_micro: 0, reserved_micro: 0, charge_micro: 0 });
+    Object.assign(admission.scope, { backend: 'agy', model: 'gemini-4-neon', session_sha256: sha('s-agy-review'),
+      start_offset: 0, start_ms: at - 13000, end_ms: at - 10000 });
+    const nativeDoc = d.native[2];
+    nativeDoc.scope = structuredClone(admission.scope);
+    nativeDoc.version = '1.6.1';
+    nativeDoc.provider = 'google';
+    nativeDoc.records = [{ id_sha256: recordID, at_ms: at - 12999, usage: structuredClone(d.native[0].records[0].usage) }];
+    const usageDoc = d.usage[2];
+    usageDoc.scope = structuredClone(admission.scope);
+    usageDoc.accounting = { tokens: { tokens_known: true, tokens_in: 12, tokens_out: 7 }, cost: { source: 'unknown' }, charge: {} };
+    projections(d);
+  }).run('RECORD_CONFLICT');
+});
+test('cross-run native completion ID replay inside one session is rejected', t => {
+  bundle(t, d => {
+    const recordID = d.native[1].records[0].id_sha256;
+    for (const cut of [d.before, d.after]) Object.assign(cut.Runs.review, {
+      TokensKnown: true, TokensIn: 5, TokensOut: 1, CacheKnown: true, CachedTokens: 2,
+      CostKnown: true, CostMicro: 4, ChargeKnown: true, ChargeMicro: 0,
+    });
+    const admission = d.admissions[2];
+    Object.assign(admission, { provider: 'codex', family: 'openai', model: seat.Model, native_provider: 'openai',
+      version: '3', transport: 'interactive', billing_mode: 'subscription',
+      bound_micro: 0, reserved_micro: 0, charge_micro: 0 });
+    Object.assign(admission.scope, { backend: 'pi', model: seat.Model + '-persistent', session_sha256: sha('swork'),
+      start_offset: 1, start_ms: at - 13000, end_ms: at - 10000 });
+    const nativeDoc = d.native[2];
+    nativeDoc.scope = structuredClone(admission.scope);
+    nativeDoc.version = '3';
+    nativeDoc.provider = 'openai';
+    nativeDoc.records = [{ id_sha256: recordID, at_ms: at - 12999,
+      usage: { input: 2, output: 1, cacheRead: 2, cacheWrite: 1 } }];
+    const usageDoc = d.usage[2];
+    usageDoc.scope = structuredClone(admission.scope);
+    usageDoc.accounting = {
+      tokens: { tokens_known: true, tokens_in: 5, tokens_out: 1, cache_known: true, cached_tokens: 2, cache_write_tokens: 2 },
+      cost: { known: true, micro: 4, source: 'tariff', rate_version: 't1',
+        tariff_digest: '0d168cf9ea5b3ba1ffc31e418ffef67de3c0f0156fe7fe40c755c873ce473f70',
+        exact_micro_num: '7', exact_micro_den: '2' },
+      charge: {},
+    };
+    projections(d);
+  }).run('RECORD_CONFLICT');
+});
 
 test('escaped duplicate keys fail even in a signed document', t => {
   bundle(t, undefined, (k, raw) => k === 'verify' ? raw.replace('"ok":true', '"o\\u006b":false,"ok":true') : raw).run('DUPLICATE_KEY');
@@ -414,6 +541,21 @@ test('signature, exact inventory, no fixture mode, no key from the bundle itself
   f.manifest.mode = 'live'; delete f.manifest.files['native.json']; f.seal(); f.run('MANIFEST_INVALID');
   f.run('WITNESS_INVALID', ['--evidence', f.dir, '--witness-key', join(f.dir, 'public.pem')]);
 });
+test('reject non-private or symlinked witness key and symlinked evidence root', t => {
+  const f = bundle(t), keyDir = dirname(f.key);
+  chmodSync(f.key, 0o644); f.run('UNSAFE_INPUT'); chmodSync(f.key, 0o600);
+  chmodSync(keyDir, 0o755); f.run('UNSAFE_INPUT'); chmodSync(keyDir, 0o700);
+  const keyLink = join(keyDir, 'public.key.link');
+  symlinkSync(f.key, keyLink); f.run('UNSAFE_INPUT', ['--evidence', f.dir, '--witness-key', keyLink]); rmSync(keyLink);
+  const dirLink = join(keyDir, 'keydir-link');
+  symlinkSync(keyDir, dirLink);
+  f.run('UNSAFE_INPUT', ['--evidence', f.dir, '--witness-key', join(dirLink, basename(f.key))]);
+  rmSync(dirLink);
+  const evLink = join(dirname(f.dir), 'evidence-link');
+  symlinkSync(f.dir, evLink);
+  f.run('UNSAFE_INPUT', ['--evidence', evLink, '--witness-key', f.key]);
+  rmSync(evLink);
+});
 test('tampering after signing and missing files cannot fall back to Book values', t => {
   const f = bundle(t), file = join(f.dir, 'usage.json');
   f.write(file, '{}'); f.cli('EVIDENCE_CHANGED');
@@ -425,5 +567,7 @@ test('reject non-private directory, readable files, links and oversized files', 
   chmodSync(file, 0o644); f.run('UNSAFE_INPUT'); chmodSync(file, 0o600);
   linkSync(file, file + '.link'); f.run('UNSAFE_INPUT');
   renameSync(file, file + '.moved'); symlinkSync(file + '.moved', file); f.run('UNSAFE_INPUT');
+  rmSync(file); renameSync(file + '.moved', file); rmSync(file + '.link');
+  chmodSync(file, 0o600);
   f.write(join(f.dir, 'manifest.json'), Buffer.alloc(65537)); f.run('UNSAFE_INPUT');
 });
