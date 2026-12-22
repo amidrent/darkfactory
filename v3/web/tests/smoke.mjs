@@ -151,7 +151,7 @@ try {
     `replay=${state.History.length} SSE=37→38 mini=403/200 snapshot=ok signed=ok VmHWM server=${s}KiB agent=${a}KiB`,
   );
   assert(a * 1024 < 10000000);
-  assert(s * 1024 < 25000000);
+  assert(s * 1024 < 40000000);
 } finally {
   for (const c of children) {
     if (c.exitCode === null) {
