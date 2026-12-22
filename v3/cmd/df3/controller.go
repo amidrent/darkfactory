@@ -14,9 +14,11 @@ import (
 	"fmt"
 	"gopkg.in/yaml.v3"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -93,6 +95,9 @@ func (c enrollment) policy() engine.Policy {
 		if c.Flat.RoleProviders != nil {
 			p.RoleProviders = c.Flat.RoleProviders
 		}
+		if p.BillingModes == nil {
+			p.BillingModes = c.Flat.BillingModes
+		}
 		if c.Flat.L1Cmd != "" {
 			p.L1Cmd = c.Flat.L1Cmd
 		}
@@ -140,6 +145,21 @@ func openSite(mode string, b *book.Book, c enrollment, docs string) (*site, erro
 	}
 	if len(p.Seats) == 0 {
 		return nil, fault.New("PROJECT_SEATS", "Configure at least one worker and an independent reviewer")
+	}
+	if c.Flat.BillingModes != nil && !maps.Equal(c.Flat.BillingModes, p.BillingModes) ||
+		c.Policy.BillingModes != nil && !maps.Equal(c.Policy.BillingModes, p.BillingModes) {
+		return nil, fault.New("BILLING_MODE", "Use one unambiguous billing_modes map per project")
+	}
+	if p.CapMicro < 0 || c.Flat.CapMicro != 0 && c.Flat.CapMicro != p.CapMicro ||
+		c.Policy.CapMicro != 0 && c.Policy.CapMicro != p.CapMicro ||
+		c.Flat.CallCosts != nil && !maps.Equal(c.Flat.CallCosts, p.CallCosts) ||
+		c.Policy.CallCosts != nil && !maps.Equal(c.Policy.CallCosts, p.CallCosts) {
+		return nil, fault.New("COST_CAP", "Keep one consistent callcosts and capmicro policy per project")
+	}
+	for id, bound := range p.CallCosts {
+		if bound < 0 || bound > p.CapMicro || !slices.ContainsFunc(p.Seats, func(s runtime.Seat) bool { return s.Provider+"/"+s.Model == id }) {
+			return nil, fault.New("COST_CAP", "Use exact enrolled seat IDs and nonnegative callcosts within capmicro")
+		}
 	}
 	if p.Publish && !release.Allowed(p.Project) {
 		return nil, fault.New("PRIVATE_RELEASE", "Publication is permanently disabled for this project")
@@ -284,8 +304,12 @@ func openSite(mode string, b *book.Book, c enrollment, docs string) (*site, erro
 			}
 		}
 		for _, seat := range p.Seats {
-			if !seat.Interactive() || p.CallCosts[seat.Provider+"/"+seat.Model] != 0 {
-				return nil, fault.New("CLI_SEAT", "Interactive seats require a native client and a subscription without per-call spend")
+			id := seat.Provider + "/" + seat.Model
+			if !seat.Interactive() {
+				return nil, fault.New("CLI_SEAT", "Interactive seats require a native client")
+			}
+			if p.CallCosts[id] != 0 || p.BillingModes[id] == "metered" {
+				return nil, fault.New("COST_CAP", "Interactive seats cannot authorize metered or per-call spend")
 			}
 		}
 	}

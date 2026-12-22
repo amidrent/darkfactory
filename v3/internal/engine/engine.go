@@ -21,11 +21,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 type Policy struct {
 	RoleProviders   map[string][]string `yaml:"role_providers"`
+	BillingModes    map[string]string   `yaml:"billing_modes"`
 	ScopeMode       string              `yaml:"scope_mode"`
 	L1Cmd           string              `yaml:"l1_cmd"`
 	L3Cmd           string              `yaml:"l3_cmd"`
@@ -207,6 +209,14 @@ func (e *Engine) Validate() error {
 			return fault.New("PROJECT_MODEL", "Use an eligible provider, family and active model from the enrolled pool")
 		}
 	}
+	for id, mode := range e.BillingModes {
+		if !slices.ContainsFunc(e.Seats, func(s runtime.Seat) bool { return key(s) == id }) || !validBillingMode(id, mode) {
+			return fault.New("BILLING_MODE", "Use exact enrolled seat IDs and subscription, metered or eligible free billing modes")
+		}
+		if !validBound(mode, e.CallCosts[id]) {
+			return errCostCap
+		}
+	}
 	for i, dir := range []string{e.Home, e.Repo, e.Root} {
 		real, err := filepath.EvalSymlinks(dir)
 		st, statErr := os.Stat(dir)
@@ -369,6 +379,7 @@ type attempt struct {
 	reviewDiff       string
 	excluded         []string
 	headlessRotated  bool
+	costStop         atomic.Bool // a sibling finding or optional Simplify skip cannot override a budget stop
 	holdBook         string
 	held             bool
 }
@@ -848,8 +859,9 @@ func (a *attempt) callWithOpts(ctx context.Context, opts callOpts) (book.Run, ru
 			r.Tab = tabs.TerminalName(job)
 		}
 		err = a.change("start", false, func(x *book.Tx) error {
-			if err := a.reserve(x, a.t, job); err != nil {
-				return fault.New("COST_CAP", "No remaining request budget for this seat. Check the cap and reservations")
+			if a.costStop.Load() || a.reserve(x, a.t, job) != nil {
+				a.costStop.Store(true)
+				return errCostCap
 			}
 			r.Reserved = job.MaxCostMicro
 			if isReview {
@@ -902,9 +914,20 @@ func (a *attempt) callWithOpts(ctx context.Context, opts callOpts) (book.Run, ru
 		if role == "simplify_apply" {
 			a.t.SimplifyApplyStarted, a.t.SimplifyApplyRunID = true, id
 		}
+		opened := r
 		result, err = a.invoke(ctx, job)
+		// Receipt can return a decoded but unbound reply alongside an error.
+		// Only a successful gateway read authenticates the nonce and host join.
+		if err != nil && a.gatewaySpool() != "" {
+			result = runtime.Result{}
+		}
+		if err == nil {
+			err = ctx.Err()
+		}
+		// Work validation below can discard a bad candidate, not its host receipt.
+		accountErr := a.account(&r, result)
 		complete := slices.Contains([]string{"DONE", "APPROVE", "REQUEST_CHANGES", "DEADLOCK"}, result.Verdict)
-		ok := err == nil && result.ID == id && result.TokensIn >= 0 && result.TokensOut >= 0 && result.CPU >= 0 && result.MiB >= 0 && result.CostMicro >= 0 && result.CostMicro <= job.MaxCostMicro && release.SHA.MatchString(result.SHA)
+		ok := err == nil && accountErr == nil && result.CPU >= 0 && result.MiB >= 0 && release.SHA.MatchString(result.SHA)
 		if !complete || job.ReadOnly {
 			ok = ok && result.SHA == job.SHA
 		}
@@ -933,16 +956,11 @@ func (a *attempt) callWithOpts(ctx context.Context, opts callOpts) (book.Run, ru
 			ok = err == nil
 		}
 		if !ok {
-			result = runtime.Result{SHA: job.SHA, Verdict: "ERROR", Reason: fault.Text(err, "RUN_BINDING · Candidate SHA, clean checkout, scope or authorized cost did not match")}
+			result = runtime.Result{SHA: job.SHA, Verdict: "ERROR", Reason: fault.Text(err, "RUN_BINDING · Candidate SHA, clean checkout, scope or receipt did not match")}
 		}
 		r.Status = "ok"
 		r.Verdict = result.Verdict
 		r.SHA = result.SHA
-		r.TokensIn = result.TokensIn
-		r.TokensOut = result.TokensOut
-		r.CostMicro = result.CostMicro
-		r.TokensKnown = result.TokensKnown
-		r.CostKnown = result.CostKnown
 		switch r.Verdict {
 		case "LIMIT":
 			r.Limit = true
@@ -993,6 +1011,16 @@ func (a *attempt) callWithOpts(ctx context.Context, opts callOpts) (book.Run, ru
 		}
 		canRotateHeadless := role == "worker" && seat.Provider == "agy" && job.AgyMode == runtime.AgyModeInteractivePersist && !a.headlessRotated && a.headlessFallbackEnabled(job) && (r.Status == "timeout" || r.Limit) && ctx.Err() == nil && runtime.Clean(job.Tree, job.SHA)
 		err = a.change(r.Status, false, func(x *book.Tx) error {
+			if x.Runs[id] != opened {
+				return book.ErrDenied // finalized or no longer the reserved launch
+			}
+			if accountErr == errCostCap || !a.withinCap(x, a.t, 0) {
+				a.costStop.Store(true)
+				accountErr = errCostCap
+				r.Status, r.Verdict, r.Exit, r.Limit = "fail", "ERROR", 1, false
+				r.SHA, r.Error = job.SHA, errCostCap.Error()
+				result, f = runtime.Result{SHA: job.SHA, Verdict: "ERROR", Reason: r.Error}, book.Check{}
+			}
 			r.End = x.At
 			if (r.Limit && !canRotateHeadless) || result.QuotaKnown {
 				pct := result.Remaining
@@ -1022,6 +1050,9 @@ func (a *attempt) callWithOpts(ctx context.Context, opts callOpts) (book.Run, ru
 		})
 		if err != nil {
 			return r, result, f, err
+		}
+		if accountErr == errCostCap {
+			return r, result, f, errCostCap
 		}
 		if noEditDrift {
 			return r, result, f, errSimplifyDrift
@@ -1469,6 +1500,9 @@ func (a *attempt) execute(s book.State) error {
 		wg.Go(func() { res5B = runBranch("critic", preferExcept5B) })
 		wg.Wait()
 
+		if a.costStop.Load() {
+			return errCostCap
+		}
 		if a.ctx.Err() != nil {
 			return a.ctx.Err()
 		}
@@ -1517,6 +1551,9 @@ func (a *attempt) finishGreen(s book.State, p book.Proof, effectiveScope []strin
 		return err
 	}
 	s, p, err := a.simplify(s, p, effectiveScope)
+	if a.costStop.Load() {
+		return errCostCap
+	}
 	if err != nil {
 		return err
 	}

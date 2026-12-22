@@ -128,6 +128,106 @@ func TestManifestForms(t *testing.T) {
 	}
 }
 
+func TestOpenSiteBillingModes(t *testing.T) {
+	// Interactive enrollment validates the test executable itself. As in
+	// cutoverFixture, do not rely on the build host's umask being 0022.
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(exe, 0755); err != nil {
+		t.Fatal(err)
+	}
+	d := t.TempDir()
+	repo := filepath.Join(d, "repo")
+	if err := os.Mkdir(repo, 0700); err != nil {
+		t.Fatal(err)
+	}
+	registry := filepath.Join(d, "registry")
+	if err := os.WriteFile(registry, fmt.Appendf(nil, `{"herdr-app":{"value":{"spaces":[{"id":"space","name":"demo","folder":%q}]}}}`, repo), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const paid = "pi/deepseek-v4.1-flash"
+	const free = "pi/deepseek-v4.1-flash-free"
+	file := filepath.Join(d, "fleet")
+	config := fmt.Sprintf(`project: demo
+repo: %s
+home: %s
+root: %s
+machine: lab
+spool: %s
+rank: 1
+l1_cmd: go test ./...
+limits: {slots: 1, slotmib: 16}
+seats:
+  - {provider: pi, family: deepseek, model: deepseek-v4.1-flash}
+  - {provider: pi, family: deepseek, model: deepseek-v4.1-flash-free}
+billing_modes:
+  %s: subscription
+  %s: free
+`, repo, d, t.TempDir(), filepath.Join(d, "spool"), paid, free)
+	if err := os.WriteFile(file, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var base enrollment
+	if err := readPolicy(file, &base); err != nil {
+		t.Fatal(err)
+	}
+	conflict := base
+	conflict.Policy = base.Flat
+	conflict.Policy.BillingModes = map[string]string{paid: "metered"}
+	if _, err := openSite("portfolio", nil, conflict, registry); !strings.HasPrefix(fault.Text(err, "DENIED"), "BILLING_MODE · ") {
+		t.Fatalf("ambiguous flat and nested billing policies: %v", err)
+	}
+	for _, tc := range []struct {
+		name, seat, mode, code string
+		bound, capMicro        int
+		interactive            bool
+	}{
+		{"prepaid", paid, "subscription", "", 0, 0, true},
+		{"legacy", paid, "", "", 3, 3, false},
+		{"metered", paid, "metered", "", 3, 3, false},
+		{"invalid", paid, "other", "BILLING_MODE", 0, 0, true},
+		{"unenrolled", "pi/other", "subscription", "BILLING_MODE", 0, 0, true},
+		{"paid_as_free", paid, "free", "BILLING_MODE", 0, 0, true},
+		{"missing_bound", paid, "metered", "COST_CAP", 0, 3, false},
+		{"interactive_metered", paid, "metered", "COST_CAP", 0, 0, true},
+		{"interactive_per_call", paid, "subscription", "COST_CAP", 1, 1, true},
+		{"over_cap", paid, "metered", "COST_CAP", 4, 3, false},
+		{"negative_bound", paid, "metered", "COST_CAP", -1, 3, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := base
+			if !tc.interactive {
+				c.Runner = "/usr/bin/true"
+			}
+			if tc.name != "prepaid" {
+				c.Flat.BillingModes = map[string]string{tc.seat: tc.mode, free: "free"}
+			}
+			c.Flat.CapMicro, c.Flat.CallCosts = tc.capMicro, map[string]int{paid: tc.bound}
+			if tc.name == "metered" {
+				// Fleet limits can be nested while billing_modes is flat.
+				c.Policy, c.Flat = c.Flat, engine.Policy{BillingModes: c.Flat.BillingModes}
+				c.Policy.BillingModes = nil
+			}
+			s, err := openSite("portfolio", nil, c, registry)
+			if s != nil {
+				defer s.lock.Close()
+			}
+			if tc.code != "" {
+				if s != nil || !strings.HasPrefix(fault.Text(err, "DENIED"), tc.code+" · ") {
+					t.Fatalf("want %s before transport, got %v", tc.code, err)
+				}
+				return
+			}
+			if err != nil || s.engine.BillingModes[paid] != tc.mode || s.engine.BillingModes[free] != "free" ||
+				s.engine.CallCosts[paid] != tc.bound || s.engine.CapMicro != tc.capMicro {
+				t.Fatal("trusted billing policy lost or changed", err)
+			}
+		})
+	}
+}
+
 func TestOperatorDiagnostics(t *testing.T) {
 	for _, tc := range []struct{ cmd, code string }{
 		{"run --portfolio", "FLEET_FLAGS"},

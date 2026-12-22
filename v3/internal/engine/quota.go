@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"df3/internal/book"
+	"df3/internal/fault"
 	"df3/internal/runtime"
 	"df3/internal/specreview"
 	"df3/internal/telemetry"
@@ -372,26 +373,163 @@ func (e *Engine) quota() map[string]int {
 	return q
 }
 
-func (e *Engine) reserve(x *book.Tx, t book.Task, j runtime.Job) error {
+var errCostCap = fault.New("COST_CAP", "Missing or exceeded incremental spend authorization. Check billing, cap and reservations")
+
+// Only enrollment supplies a commercial mode. An empty mode retains the
+// legacy per-call contract; a zero ceiling alone never proves a seat is free.
+func validBillingMode(id, mode string) bool {
+	switch mode {
+	case "", "metered", "subscription":
+		return true
+	case "free":
+		return id == devinFreeSeatID || id == piDeepSeekFreeSeatID
+	}
+	return false
+}
+
+func validBound(mode string, bound int) bool {
+	switch mode {
+	case "":
+		return bound >= 0
+	case "metered":
+		return bound > 0
+	case "subscription", "free":
+		return bound == 0
+	}
+	return false
+}
+
+// Check under the Book writer lock, both at admission and while the original
+// reservation is still held at close. Subtract to avoid overflowing a sum.
+func (e *Engine) withinCap(x *book.Tx, t book.Task, extra int) bool {
 	remaining := e.CapMicro
 	for _, r := range x.Runs {
 		if x.Tasks[r.Task].Request != t.Request {
 			continue
 		}
-		n := r.CostMicro
-		if r.Status != "ok" {
+		n := r.CostMicro // legacy receipts predate ChargeKnown
+		switch {
+		case r.ChargeKnown:
+			n = r.ChargeMicro
+			if r.UsageSource == "provider" {
+				n = max(n, r.CostMicro) // never discount a conflicting billed amount
+			}
+		case r.UsageSource == "tariff" || !r.CostKnown && n == 0:
+			n = r.Reserved // no evidence of a smaller incremental charge
+		}
+		if r.Status != "ok" || r.End == 0 {
 			n = max(n, r.Reserved)
 		}
-		if n < 0 || n > remaining {
-			return book.ErrDenied
+		if r.Reserved < 0 || n < 0 || n > remaining {
+			return false
 		}
 		remaining -= n
 	}
-	if j.MaxCostMicro < 0 || j.MaxCostMicro > remaining {
-		return book.ErrDenied
+	return extra >= 0 && extra <= remaining
+}
+
+func (e *Engine) reserve(x *book.Tx, t book.Task, j runtime.Job) error {
+	if j.Role == "check" {
+		if j.MaxCostMicro != 0 {
+			return errCostCap
+		}
+	} else {
+		id := key(j.Seat)
+		mode := e.BillingModes[id]
+		if !validBillingMode(id, mode) || !validBound(mode, j.MaxCostMicro) || j.MaxCostMicro != e.CallCosts[id] {
+			return errCostCap
+		}
+		// Native CLIs cannot enforce a positive bound. No enrolled transport
+		// may assume a prepaid/free contract just because callcosts is absent.
+		if j.MaxCostMicro != 0 && interactive(e.Adapter, j) {
+			return errCostCap
+		}
+		if mode == "" && j.MaxCostMicro == 0 && !e.legacyAdapter() {
+			return errCostCap
+		}
+	}
+	if !e.withinCap(x, t, j.MaxCostMicro) {
+		return errCostCap
 	}
 	return nil
 }
+
+// Pre-accounting synchronous adapters have no host ticket or billing map.
+// The enrolled Gateway (including batch mode) always implements TerminalName.
+func (e *Engine) legacyAdapter() bool {
+	_, supervised := e.Adapter.(interface{ TerminalName(runtime.Job) string })
+	return e.Adapter != nil && !supervised && e.BillingModes == nil
+}
+
+// Validate independent groups before closing: a malformed charge must not
+// erase valid counters, nor may a bad tariff erase an actual charge. Book
+// also admits unflagged historical counters on replay; new results may not.
+func retainUsage(r *book.Run, out runtime.Result) bool {
+	m := *r
+	m.TokensKnown, m.TokensIn, m.TokensOut = out.TokensKnown, out.TokensIn, out.TokensOut
+	m.CacheKnown, m.CachedTokens = out.CacheKnown, out.CachedTokens
+	valid := m.ValidUsage() && (m.TokensKnown || m.TokensIn == 0 && m.TokensOut == 0)
+	if !valid {
+		m = *r
+	}
+	m.ChargeKnown, m.ChargeMicro = out.ChargeKnown, out.ChargeMicro
+	if !m.ValidUsage() {
+		m.ChargeKnown, m.ChargeMicro = false, 0
+		valid = false
+	}
+	m.CostKnown, m.CostMicro = out.CostKnown, out.CostMicro
+	m.UsageSource, m.RateVersion, m.TariffDigest = out.UsageSource, out.RateVersion, out.TariffDigest
+	if !m.ValidUsage() || !m.CostKnown && m.CostMicro != 0 {
+		m.CostKnown, m.CostMicro = false, 0
+		m.UsageSource, m.RateVersion, m.TariffDigest = "", "", ""
+		valid = false
+	}
+	*r = m
+	return valid
+}
+
+// Account independently of work validation. The durable launch reservation,
+// not a possibly changed CallCosts entry at restart, is the per-run ceiling.
+func (e *Engine) account(r *book.Run, out runtime.Result) error {
+	if r.End != 0 {
+		return book.ErrDenied
+	}
+	id := r.Provider + "/" + r.Model
+	mode := e.BillingModes[id]
+	if r.ID == "" || out.ID != r.ID {
+		if r.Reserved != 0 || mode == "metered" || mode == "subscription" ||
+			r.Role != "check" && r.Provider != "" && mode != "free" && !e.legacyAdapter() {
+			return errCostCap
+		}
+		return book.ErrDenied
+	}
+	if !retainUsage(r, out) || !validBillingMode(id, mode) || !validBound(mode, r.Reserved) ||
+		r.Reserved > e.CapMicro || r.ChargeMicro > r.Reserved {
+		return errCostCap
+	}
+	// A tariff is an allocation, not a bill. Provider USD is billed spend
+	// and cannot be contradicted by an explicit lower charge.
+	if r.UsageSource == "provider" && r.CostMicro > r.ChargeMicro {
+		return errCostCap
+	}
+	if mode != "subscription" && r.CostMicro > r.Reserved {
+		return errCostCap
+	}
+	if r.ChargeKnown || mode == "free" || r.Role == "check" {
+		return nil
+	}
+	// Only a pre-extension receipt may use the original CostMicro contract.
+	// A bare synchronous legacy reply holds the full reservation. Historical
+	// local receipts without a provider have no commercial seat to charge.
+	if mode != "" || r.CacheKnown || r.UsageSource != "" {
+		return errCostCap
+	}
+	if r.CostKnown || r.Provider == "" && r.Reserved == 0 || e.legacyAdapter() && out.Nonce == "" && !r.TokensKnown {
+		return nil
+	}
+	return errCostCap
+}
+
 func preferred(seats []runtime.Seat, id string) []runtime.Seat {
 	if id == "" {
 		return seats

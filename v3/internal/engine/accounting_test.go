@@ -1,0 +1,366 @@
+package engine
+
+import (
+	"context"
+	"df3/internal/book"
+	"df3/internal/runtime"
+	"encoding/json"
+	"errors"
+	"math"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func accountingAttempt(t *testing.T, mode string, bound, capMicro int) *attempt {
+	t.Helper()
+	root, base, b := setupProfileEnv(t, false)
+	a := leaseAttempt(t, b, filepath.Join(root, "repo"), base)
+	a.main = base
+	a.BillingModes = map[string]string{key(agentB): mode}
+	a.CallCosts = map[string]int{key(agentB): bound}
+	a.CapMicro = capMicro
+	return a
+}
+
+func measuredResult(j runtime.Job) runtime.Result {
+	return runtime.Result{ID: j.ID, SHA: j.SHA, Verdict: "DONE",
+		TokensKnown: true, TokensIn: 125, TokensOut: 37, CacheKnown: true, CachedTokens: 70,
+		CostKnown: true, CostMicro: 9, UsageSource: "tariff", RateVersion: "v1", TariffDigest: strings.Repeat("a", 64),
+		ChargeKnown: true}
+}
+
+func checkMeasurement(t *testing.T, r book.Run, want runtime.Result) {
+	t.Helper()
+	if r.End == 0 || !r.ValidUsage() || r.TokensIn != want.TokensIn || r.TokensOut != want.TokensOut ||
+		r.TokensKnown != want.TokensKnown || r.CacheKnown != want.CacheKnown || r.CachedTokens != want.CachedTokens ||
+		r.CostKnown != want.CostKnown || r.CostMicro != want.CostMicro || r.UsageSource != want.UsageSource ||
+		r.RateVersion != want.RateVersion || r.TariffDigest != want.TariffDigest ||
+		r.ChargeKnown != want.ChargeKnown || r.ChargeMicro != want.ChargeMicro {
+		t.Fatalf("closed measurement mismatch: run=%+v want=%+v", r, want)
+	}
+}
+
+func TestAccountingPrepaidAllocationDoesNotConsumeCap(t *testing.T) {
+	a := accountingAttempt(t, "subscription", 0, 0)
+	a.Adapter = leaseCall(func(_ context.Context, j runtime.Job) (runtime.Result, error) {
+		if j.MaxCostMicro != 0 || j.Seat != agentB {
+			t.Fatal("unexpected launch", j.MaxCostMicro, j.Seat)
+		}
+		return measuredResult(j), nil
+	})
+	for range 2 {
+		r, out, _, err := a.call("worker", nil)
+		if err != nil || r.Status != "ok" || r.Reserved != 0 || a.CapMicro != 0 {
+			t.Fatal("prepaid allocation treated as spend", r, err)
+		}
+		checkMeasurement(t, dispatchState(t, a.B).Runs[r.ID], out)
+	}
+}
+
+func TestAccountingMeteredReservations(t *testing.T) {
+	for _, mode := range []string{"metered", ""} {
+		t.Run("mode="+mode, func(t *testing.T) {
+			a := accountingAttempt(t, mode, 10, 17)
+			calls := 0
+			a.Adapter = leaseCall(func(_ context.Context, j runtime.Job) (runtime.Result, error) {
+				calls++
+				s := dispatchState(t, a.B)
+				if r := s.Runs[j.ID]; j.MaxCostMicro != 10 || r.Reserved != 10 || r.End != 0 || a.reserve(&book.Tx{State: s}, a.t, j) == nil {
+					t.Fatal("full bound not held at launch", r)
+				}
+				if mode == "" {
+					return runtime.Result{ID: j.ID, SHA: j.SHA, Verdict: "DONE", CostKnown: true, CostMicro: 7}, nil
+				}
+				out := measuredResult(j)
+				out.ChargeMicro = 7 // measured allocation is 9; spend is 7
+				return out, nil
+			})
+			for range 2 {
+				r, out, _, err := a.call("worker", nil)
+				if err != nil || r.Status != "ok" || r.Reserved != 10 {
+					t.Fatal("within cap", r, err)
+				}
+				checkMeasurement(t, dispatchState(t, a.B).Runs[r.ID], out)
+			}
+			_, _, _, err := a.call("worker", nil)
+			if err != errCostCap || calls != 2 || len(dispatchState(t, a.B).Runs) != 2 || a.CapMicro != 17 {
+				t.Fatal("over-cap attempt reached transport", calls, err)
+			}
+		})
+	}
+}
+
+func TestAccountingReserveLegacyAndUnknown(t *testing.T) {
+	task := book.Task{ID: "T", Request: "R"}
+	j := runtime.Job{Role: "worker", Seat: agentB, MaxCostMicro: 4}
+	e := Engine{Policy: Policy{BillingModes: map[string]string{key(agentB): "metered"}, CallCosts: map[string]int{key(agentB): 4}, CapMicro: 10}}
+	x := &book.Tx{State: book.State{Tasks: map[string]book.Task{"T": task, "other": {Request: "other"}}, Runs: map[string]book.Run{
+		"legacy": {Task: "T", Status: "ok", End: 1, CostMicro: 2, Reserved: 8},
+		"failed": {Task: "T", Status: "fail", End: 1, ChargeKnown: true, ChargeMicro: 1, Reserved: 4},
+		"other":  {Task: "other", Reserved: math.MaxInt},
+	}}}
+	if err := e.reserve(x, task, j); err != nil {
+		t.Fatal("legacy cost + full failed bound + new bound should fit exactly", err)
+	}
+	for _, r := range []book.Run{
+		{Reserved: 1, Status: "running"},
+		{Reserved: 1, Status: "ok", End: 1},
+		{ChargeKnown: true, ChargeMicro: math.MaxInt, Status: "ok", End: 1},
+	} {
+		r.Task = task.ID
+		x.Runs["more"] = r
+		if e.reserve(x, task, j) != errCostCap {
+			t.Fatal("unaccounted liability", r)
+		}
+	}
+	delete(x.Runs, "more")
+	for _, bound := range []int{-1, 0, 1} {
+		j.MaxCostMicro = bound
+		if e.reserve(x, task, j) != errCostCap {
+			t.Fatal("job overrode enrolled bound", bound)
+		}
+	}
+	e.CallCosts = nil
+	j.MaxCostMicro = 0
+	if e.reserve(x, task, j) != errCostCap {
+		t.Fatal("missing metered ceiling permitted")
+	}
+	e.Adapter = runtime.Gateway{Dir: t.TempDir(), Interactive: &runtime.Interactive{}}
+	j.ID, j.Seat = "job", piFlashSeat
+	if e.reserve(x, task, j) != errCostCap {
+		t.Fatal("paid native seat implicitly became free")
+	}
+	e.BillingModes[key(piFlashSeat)] = "subscription"
+	if err := e.reserve(x, task, j); err != nil {
+		t.Fatal("explicit prepaid interactive seat refused", err)
+	}
+}
+
+func TestAccountingCostCapStopsTaskWithMeasurements(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode string
+		bound      int
+		adjust     func(*runtime.Result)
+	}{
+		{"zero_cap_charge", "subscription", 0, func(r *runtime.Result) { r.ChargeMicro = 1 }},
+		{"zero_cap_bill", "subscription", 0, func(r *runtime.Result) { r.UsageSource, r.RateVersion, r.TariffDigest = "provider", "", "" }},
+		{"unverified_prepaid", "subscription", 0, func(r *runtime.Result) { r.ChargeKnown = false }},
+		{"metered_missing", "metered", 10, func(r *runtime.Result) { r.ChargeKnown = false }},
+		{"metered_overrun", "metered", 10, func(r *runtime.Result) { r.ChargeMicro, r.Verdict = 11, "LIMIT" }},
+		{"legacy_unknown", "", 10, func(r *runtime.Result) { r.ChargeKnown = false }},
+		{"legacy_zero", "", 0, func(r *runtime.Result) { r.ChargeMicro = 2 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, base, b := setupProfileEnv(t, false)
+			e := makeProfileEngine(root, base, b, &profileHarness{}, false)
+			if tc.mode != "" {
+				e.BillingModes = map[string]string{key(agentB): tc.mode}
+			}
+			e.CallCosts = map[string]int{key(agentB): tc.bound}
+			e.CapMicro = tc.bound
+			var want runtime.Result
+			e.Adapter = leaseCall(func(_ context.Context, j runtime.Job) (runtime.Result, error) {
+				want = measuredResult(j)
+				tc.adjust(&want)
+				return want, nil
+			})
+			if err := b.Change(0, "request", func(x *book.Tx) error {
+				_, err := x.IntakeWithProfile(e.Project, "Accounting", "Done", "", book.ProfileQuick, 2)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.Tick(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			s := dispatchState(t, b)
+			r, q := s.Runs[want.ID], s.Questions["Q1"]
+			if len(s.Runs) != 1 || r.Status != "fail" || r.Exit == 0 || !strings.HasPrefix(r.Error, "COST_CAP") ||
+				s.Tasks[r.Task].Status != "waiting_owner" || q.Kind != "red_stop" || !strings.HasPrefix(q.Text, "COST_CAP") ||
+				s.Leases[r.Task].Token != "" || len(s.Proofs) != 0 || e.CapMicro != tc.bound {
+				t.Fatalf("budget failure not stopped: runs=%+v question=%+v", s.Runs, q)
+			}
+			checkMeasurement(t, r, want)
+		})
+	}
+}
+
+func TestAccountingCostStopCannotBeDowngraded(t *testing.T) {
+	t.Run("optional_simplify", func(t *testing.T) {
+		h := newSimplifyRig(t)
+		h.onFinder = func(j runtime.Job, r *runtime.Result) {
+			r.ChargeKnown, r.ChargeMicro = true, j.MaxCostMicro+1
+		}
+		h.run("T01")
+		s := h.state()
+		if h.finder.ID == "" || h.apply.ID != "" || h.mainSHA() != h.base || len(s.Proofs) != 0 ||
+			s.Tasks["T01"].Status != "waiting_owner" || !strings.HasPrefix(s.Questions["Q1"].Text, "COST_CAP") {
+			t.Fatalf("optional skip bypassed budget stop: task=%+v questions=%+v", s.Tasks["T01"], s.Questions)
+		}
+	})
+	t.Run("cancelled_sibling", func(t *testing.T) {
+		root, base, b := setupProfileEnv(t, false)
+		seedPostCutoverDualTask(t, root, base, b, book.Task{Profile: book.ProfileFeature, Role: "worker",
+			Release: "unverified", RequireSpecReview: true, Title: "Budget during review"})
+		h := &dualHarness{block5AUntilCtx: true, specBlocked: make(chan struct{}),
+			criticVerdict: "REQUEST_CHANGES", criticFinding: "P1 missing check"}
+		var want runtime.Result
+		e := makeDualEngine(root, base, b, leaseCall(func(ctx context.Context, j runtime.Job) (runtime.Result, error) {
+			r, err := h.Call(ctx, j)
+			if j.Role == "spec_critic" {
+				want = measuredResult(j)
+				want.ChargeMicro = j.MaxCostMicro + 1
+				return want, err
+			}
+			return r, err
+		}), false)
+		if err := e.Tick(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		s := dispatchState(t, b)
+		if !h.specCanceled || s.Tasks["T01"].Status != "waiting_owner" || !strings.HasPrefix(s.Questions["Q1"].Text, "COST_CAP") {
+			t.Fatalf("rework bypassed sibling budget stop: task=%+v questions=%+v", s.Tasks["T01"], s.Questions)
+		}
+		checkMeasurement(t, s.Runs[want.ID], want)
+	})
+}
+
+func TestAccountingRechecksAggregateAtClose(t *testing.T) {
+	a := accountingAttempt(t, "metered", 10, 10)
+	var want runtime.Result
+	a.Adapter = leaseCall(func(_ context.Context, j runtime.Job) (runtime.Result, error) {
+		// Another receipt incurs an unexpected liability after our reservation.
+		leaseChange(t, a.B, func(x *book.Tx) {
+			x.Put(book.Run{ID: "other", Task: j.Task, Status: "fail", End: x.At, ChargeKnown: true, ChargeMicro: 2})
+		})
+		want = measuredResult(j)
+		want.ChargeMicro = 9
+		return want, nil
+	})
+	r, _, _, err := a.call("worker", nil)
+	if err != errCostCap || r.Status != "fail" || a.CapMicro != 10 {
+		t.Fatal("concurrent overrun ignored", r, err)
+	}
+	checkMeasurement(t, dispatchState(t, a.B).Runs[r.ID], want)
+}
+
+func TestAccountingFailedAndCancelledWork(t *testing.T) {
+	for _, tc := range []struct{ role, verdict, status string }{
+		{"worker", "ERROR", "fail"}, {"worker", "TIMEOUT", "timeout"}, {"worker", "bad_sha", "fail"},
+		{"critic", "ERROR", "fail"}, {"critic", "cancel", "fail"},
+	} {
+		t.Run(tc.role+"/"+tc.verdict, func(t *testing.T) {
+			a := accountingAttempt(t, "subscription", 0, 0)
+			ctx, cancel := context.WithCancel(a.ctx)
+			defer cancel()
+			var want runtime.Result
+			a.Adapter = leaseCall(func(_ context.Context, j runtime.Job) (runtime.Result, error) {
+				want = measuredResult(j)
+				switch tc.verdict {
+				case "cancel":
+					cancel()
+					return want, ctx.Err()
+				case "bad_sha":
+					want.SHA = "invalid"
+				default:
+					want.Verdict = tc.verdict
+				}
+				return want, nil
+			})
+			r, _, _, err := a.callWithOpts(ctx, callOpts{role: tc.role, diff: "change", hardExcept: []string{agentA.Family}})
+			if err == nil || err == errCostCap || r.Status != tc.status || tc.verdict == "cancel" && !errors.Is(err, context.Canceled) {
+				t.Fatal("wrong work outcome", r, err)
+			}
+			checkMeasurement(t, dispatchState(t, a.B).Runs[r.ID], want)
+		})
+	}
+}
+
+func TestAccountingMalformedOrUnbound(t *testing.T) {
+	e := Engine{Policy: Policy{BillingModes: map[string]string{key(agentB): "subscription"}}}
+	for name, corrupt := range map[string]func(*runtime.Result){
+		"negative":        func(r *runtime.Result) { r.TokensOut = -1 },
+		"cache":           func(r *runtime.Result) { r.CachedTokens = r.TokensIn + 1 },
+		"cache_presence":  func(r *runtime.Result) { r.CacheKnown = false },
+		"token_presence":  func(r *runtime.Result) { r.TokensKnown = false },
+		"cost_presence":   func(r *runtime.Result) { r.CostKnown = false },
+		"digest":          func(r *runtime.Result) { r.TariffDigest = "invalid" },
+		"charge":          func(r *runtime.Result) { r.ChargeMicro = -1 },
+		"charge_presence": func(r *runtime.Result) { r.ChargeKnown, r.ChargeMicro = false, 1 },
+		"wrong_id":        func(r *runtime.Result) { r.ID = "different" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := book.Run{ID: "test", Provider: agentB.Provider, Model: agentB.Model}
+			before := r
+			out := measuredResult(runtime.Job{ID: r.ID})
+			corrupt(&out)
+			if err := e.account(&r, out); err != errCostCap || !r.ValidUsage() || name == "wrong_id" && r != before {
+				t.Fatalf("malformed receipt granted spend or corrupted Book: %+v err=%v", r, err)
+			}
+			if strings.HasPrefix(name, "charge") && (!r.CostKnown || !r.CacheKnown || r.ChargeKnown || r.ChargeMicro != 0) {
+				t.Fatal("malformed charge erased measurements", r)
+			}
+		})
+	}
+}
+
+func TestAccountingReconcileReceiptsOnce(t *testing.T) {
+	for _, tc := range []string{"dirty_candidate", "charge", "unknown", "nonce_mismatch"} {
+		t.Run(tc, func(t *testing.T) {
+			d := t.TempDir()
+			b := leaseBook(t, d)
+			now := time.Now()
+			e := Engine{B: b, Adapter: runtime.Gateway{Dir: d}, leaseClock: func() time.Time { return now },
+				Policy: Policy{Project: "demo", BillingModes: map[string]string{key(agentB): "subscription"}}}
+			old := book.Run{ID: "old", Task: "T", Role: "worker", Start: 1, End: 2, Status: "ok", ChargeKnown: true}
+			leaseChange(t, b, func(x *book.Tx) {
+				x.Put(book.Task{ID: "T", Request: "R", Project: e.Project, Status: "running", SHA: strings.Repeat("a", 40), Worktree: d})
+				x.Put(old)
+				x.Put(book.Run{ID: "job", Task: "T", Role: "worker", Start: x.At, Status: "running", Provider: agentB.Provider, Model: agentB.Model, Family: agentB.Family})
+				x.Put(book.Lease{ID: "T", Project: e.Project, Token: "grant", Run: "job", Runs: []string{"old", "job"}, Until: 1})
+			})
+			writeTestReceipt(t, d, "old", "")
+			writeTestReceipt(t, d, "job", "")
+			out := measuredResult(runtime.Job{ID: "job", SHA: strings.Repeat("b", 40)})
+			out.Nonce = "nonce-job"
+			switch tc {
+			case "charge":
+				out.ChargeMicro = 1
+			case "unknown":
+				out.ChargeKnown = false
+			case "nonce_mismatch":
+				out.Nonce = "different"
+			}
+			data, err := json.Marshal(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := runtime.Atomic(filepath.Join(d, "job.result"), data); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := e.Reconcile(d); err != nil {
+					t.Fatal(err)
+				}
+				now = now.Add(time.Minute)
+			}
+			s := dispatchState(t, b)
+			r := s.Runs["job"]
+			capStop := tc != "dirty_candidate"
+			if r.Status != "stopped" || s.Leases["T"].Token != "" || s.Runs["old"] != old || s.Tasks["T"].Status != "waiting_owner" ||
+				strings.HasPrefix(r.Error, "COST_CAP") != capStop || strings.HasPrefix(s.Questions["Q1"].Text, "COST_CAP") != capStop {
+				t.Fatalf("incorrect reconciliation: runs=%+v questions=%+v", s.Runs, s.Questions)
+			}
+			if tc == "nonce_mismatch" {
+				out = runtime.Result{}
+			}
+			checkMeasurement(t, r, out)
+			writeTestReceipt(t, d, "job", "")
+			if err := e.Reconcile(d); err != nil || dispatchState(t, b).Seq != s.Seq || e.account(&r, runtime.Result{ID: r.ID}) == nil || r != s.Runs["job"] {
+				t.Fatal("closed usage changed on replay", err)
+			}
+		})
+	}
+}

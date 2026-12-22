@@ -163,7 +163,7 @@ type takeover struct {
 
 type runObservation struct {
 	run     book.Run
-	sha     string
+	result  runtime.Result
 	receipt bool
 }
 
@@ -203,7 +203,8 @@ func observeRun(spool string, r book.Run) (runObservation, bool) {
 	if present[""] {
 		raw, err := os.ReadFile(path)
 		if err != nil || strict.Decode(raw, &ticket) != nil || ticket.Nonce == "" || ticket.Job.ID != r.ID ||
-			ticket.Job.Task != "" && ticket.Job.Task != r.Task || ticket.Job.Role != "" && ticket.Job.Role != r.Role {
+			ticket.Job.Task != "" && ticket.Job.Task != r.Task || ticket.Job.Role != "" && ticket.Job.Role != r.Role ||
+			r.Role != "check" && ticket.Job.Seat.Provider != "" && key(ticket.Job.Seat) != r.Provider+"/"+r.Model {
 			return o, false
 		}
 	} else if len(present) != 0 {
@@ -212,8 +213,14 @@ func observeRun(spool string, r book.Run) (runObservation, bool) {
 	if ticket.Terminal == nil && (r.Tab != "" || present[".terminal"] || present[".pending"]) {
 		return o, false
 	}
-	out, err := runtime.Receipt(path)
-	o.sha, o.receipt = out.SHA, err == nil && out.ID == r.ID
+	// Receipt may return a decoded result alongside a nonce/binding error.
+	// Never carry such counters into the closing Book transaction.
+	if out, err := runtime.Receipt(path); err == nil && out.ID == r.ID {
+		o.receipt = true
+		if r.End == 0 {
+			o.result = out
+		}
+	}
 	if runtime.Live(spool, r.ID) {
 		return o, false
 	}
@@ -375,29 +382,40 @@ func (e *Engine) reconcilePass(spool string) (time.Duration, error) {
 
 func (e *Engine) expire(x *book.Tx, t book.Task, l book.Lease, runs []runObservation) error {
 	checksOnly, open := t.Status == "checking" && t.SHA != "", false
+	costStop := false
 	for _, o := range runs {
-		r := o.run
-		if r.End != 0 || r.ID != l.Run && !slices.Contains(l.Runs, r.ID) {
+		r := x.Runs[o.run.ID]
+		if r.ID != l.Run && !slices.Contains(l.Runs, r.ID) {
 			continue // extra Simplify probes are not authority over another run
+		}
+		if r.End != 0 {
+			// A crash can separate the receipt transaction from the owner stop.
+			costStop = costStop || r.Status == "fail" && r.Error == errCostCap.Error()
+			continue
 		}
 		open = true
 		checksOnly = checksOnly && r.Role == "check" && r.SHA == t.SHA
-		r.End, r.Status, r.Exit = x.At, "stopped", 1
-		if o.receipt && runtime.Clean(t.Worktree, o.sha) {
-			r.SHA, r.Error = o.sha, "receipt retained"
+		if e.account(&r, o.result) == errCostCap || !e.withinCap(x, t, 0) {
+			costStop, r.Error = true, errCostCap.Error()
+		} else if o.receipt && runtime.Clean(t.Worktree, o.result.SHA) {
+			r.SHA, r.Error = o.result.SHA, "receipt retained"
 			if r.Role == "worker" {
-				t.SHA = o.sha
+				t.SHA = r.SHA
 				x.Put(t)
 			}
 		}
+		r.End, r.Status, r.Exit = x.At, "stopped", 1
 		x.Put(r)
 	}
-	if t.Status == "merging" && t.PendingMergeBranch != "" {
+	if !costStop && t.Status == "merging" && t.PendingMergeBranch != "" {
 		return e.reconcileLocalMerge(x, t)
 	}
 	if l.Token != "" {
 		l.Token, l.Until = "", 0
 		x.Put(l)
+	}
+	if costStop {
+		return x.Ask(t, "red_stop", errCostCap.Error(), false)
 	}
 	if pendingSimplification(t) {
 		return e.reconcileSimplification(x, t)
