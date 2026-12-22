@@ -553,8 +553,13 @@ func (e *Engine) account(r *book.Run, out runtime.Result) error {
 		return errCostCap
 	}
 	// A tariff is an allocation, not a bill. Provider USD is billed spend
-	// and cannot be contradicted by an explicit lower charge.
+	// and cannot be contradicted by an explicit lower charge. Prepaid and
+	// free seats never carry provider-billed spend, even when it rounds to
+	// zero or a charge is explicitly known.
 	if r.UsageSource == "provider" && r.CostMicro > r.ChargeMicro {
+		return errCostCap
+	}
+	if (mode == "subscription" || mode == "free") && r.UsageSource == "provider" {
 		return errCostCap
 	}
 	if mode != "subscription" && r.CostMicro > r.Reserved {

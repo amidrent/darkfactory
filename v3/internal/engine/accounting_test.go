@@ -417,6 +417,36 @@ func TestAccountingInteractiveSubscriptionReceipts(t *testing.T) {
 		}
 		checkMeasurement(t, closed, want)
 	})
+	t.Run("provider_billed_zero_rounded_stops_cost_cap", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			chargeKnown bool
+		}{
+			{"absent_charge", false},
+			{"known_zero_charge", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				a := accountingAttempt(t, "subscription", 0, 0)
+				var want runtime.Result
+				a.Adapter = interactiveLeaseCall{leaseCall: func(_ context.Context, j runtime.Job) (runtime.Result, error) {
+					want = measuredResult(j)
+					want.ChargeKnown, want.ChargeMicro = tc.chargeKnown, 0
+					want.CostKnown, want.CostMicro, want.UsageSource = true, 0, "provider"
+					want.RateVersion, want.TariffDigest = "", ""
+					return want, nil
+				}}
+				r, _, _, err := a.callWithOpts(t.Context(), callOpts{role: "worker", diff: "change"})
+				if err != errCostCap {
+					t.Fatalf("zero-rounded provider bill not stopped: run=%+v err=%v", r, err)
+				}
+				closed := dispatchState(t, a.B).Runs[r.ID]
+				if closed.Status != "fail" || !strings.HasPrefix(closed.Error, "COST_CAP") || a.CapMicro != 0 {
+					t.Fatalf("zero-rounded provider bill bypassed COST_CAP: run=%+v", closed)
+				}
+				checkMeasurement(t, closed, want)
+			})
+		}
+	})
 	t.Run("untrusted_downgraded_receipt_stops_cost_cap", func(t *testing.T) {
 		a := accountingAttempt(t, "subscription", 0, 0)
 		var want runtime.Result
