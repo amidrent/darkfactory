@@ -125,8 +125,8 @@ func seedPrivateMilestones(t *testing.T, b *book.Book, path string) map[string]b
 				BeforeSHA256: digest(tag + "before"), AfterSHA256: digest(tag + "after"), Delivery: "native",
 				DeliverySHA256: digest(tag + "delivery"), RollbackSHA256: digest(tag + "rollback"), OwnerSHA256: digest(tag + "owner")})
 		}
-		for _, slot := range []string{"hub", "worker", "peer1", "peer2"} {
-			manifest.Hosts = append(manifest.Hosts, book.MilestoneHost{Slot: slot, FirstSHA256: digest(phase + slot + "first"), SecondSHA256: digest(phase + slot + "second")})
+		for _, slot := range []string{"hub", "worker", "peer-1", "peer-2"} {
+			manifest.Hosts = append(manifest.Hosts, book.MilestoneHost{ID: slot, ObservedAt: [2]int64{100, 400}, Units: 3, Timers: 1, SHA256: digest(phase + slot)})
 		}
 		m, err := book.NewMilestone(manifest, fmt.Sprintf("%x", pub), fmt.Sprintf("%x", ed25519.Sign(key, manifest.SigningBytes())))
 		if err != nil {
@@ -369,7 +369,7 @@ func TestRedactionTrackRunOwnerAllowlistAndPrivateReceipts(t *testing.T) {
 		assertRedacted(name, w)
 		for _, m := range seals {
 			for _, forbidden := range []string{`"Milestones"`, `"milestone"`, m.ID, m.ManifestSHA256, m.SignerKey, m.Signature,
-				m.SourceHead, m.BuildSHA, m.Checks[0].SHA256, m.Checks[1].SHA256, m.Artifacts[0].OwnerSHA256, m.Hosts[0].FirstSHA256} {
+				m.SourceHead, m.BuildSHA, m.Checks[0].SHA256, m.Checks[1].SHA256, m.Artifacts[0].OwnerSHA256, m.Hosts[0].SHA256} {
 				if strings.Contains(w.Body.String(), forbidden) {
 					t.Fatalf("%s leaked private %s milestone data", name, m.Phase)
 				}

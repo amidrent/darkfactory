@@ -41,12 +41,14 @@ type MilestoneArtifact struct {
 	OwnerSHA256    string `json:"owner_sha256"`
 }
 
-// Slots are logical inventory positions. Host identities, attestations and
-// MACs stay outside the Book. Each slot needs two independent observations.
+// MilestoneHost is the sanitized df-fleet-acceptance.v1 row. Only logical
+// slots and receipt references belong here, never host identities or MACs.
 type MilestoneHost struct {
-	Slot         string `json:"slot"`
-	FirstSHA256  string `json:"first_sha256"`
-	SecondSHA256 string `json:"second_sha256"`
+	ID         string   `json:"id"`
+	ObservedAt [2]int64 `json:"observedAt"`
+	Units      int      `json:"units"`
+	Timers     int      `json:"timers"`
+	SHA256     string   `json:"sha256"`
 }
 
 type MilestoneManifest struct {
@@ -77,10 +79,10 @@ func cloneMilestone(m Milestone) Milestone {
 	return m
 }
 
-// SigningBytes is the versioned Ed25519 message. All members are bounded
-// ASCII scalars or ordered arrays; there are no maps or floating-point values.
 const milestoneDomain = "dfc/milestone/v1\n"
 
+// SigningBytes is the versioned Ed25519 message. All members are bounded
+// ASCII scalars or ordered arrays; there are no maps or floating-point values.
 func (m MilestoneManifest) SigningBytes() []byte {
 	p, _ := json.Marshal(m)
 	return append([]byte(milestoneDomain), p...)
@@ -144,13 +146,10 @@ func (m Milestone) validSeal() bool {
 			}
 		}
 	}
-	for _, h := range m.Hosts {
-		switch h.Slot {
-		case "hub", "worker", "peer1", "peer2":
-		default:
-			return false
-		}
-		if !unique(h.Slot) || !releaseDigest(h.FirstSHA256) || !releaseDigest(h.SecondSHA256) || !unique(h.FirstSHA256) || !unique(h.SecondSHA256) {
+	for i, slot := range [...]string{"hub", "worker", "peer-1", "peer-2"} {
+		h := m.Hosts[i]
+		if h.ID != slot || h.Timers < 1 || h.Units <= h.Timers || !releaseDigest(h.SHA256) || !unique(h.SHA256) ||
+			h.ObservedAt[0] <= 0 || h.ObservedAt[0] >= h.ObservedAt[1] || h.ObservedAt[1] > m.ObservedAtMS {
 			return false
 		}
 	}
@@ -185,7 +184,16 @@ func (m Milestone) SameSeal(old Milestone) bool {
 }
 
 func (m Milestone) Fresh(last, at int64) bool {
-	return m.ObservedAtMS >= last && m.ObservedAtMS <= at && at-m.ObservedAtMS <= (15*time.Minute).Milliseconds()
+	const maxAge = int64(15 * time.Minute / time.Millisecond)
+	if m.ObservedAtMS < last || m.ObservedAtMS > at || at-m.ObservedAtMS > maxAge {
+		return false
+	}
+	for _, host := range m.Hosts {
+		if at-host.ObservedAt[0] > (8*24*time.Hour).Milliseconds() || at-host.ObservedAt[1] > maxAge {
+			return false
+		}
+	}
+	return true
 }
 
 // Validate against the real prefix on replay as well as on write. Higher

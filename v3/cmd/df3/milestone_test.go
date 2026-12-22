@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -226,6 +227,10 @@ func (f milestoneFixture) manifest(t *testing.T, v book.VerifyResult, phase stri
 	s := v.State
 	m := book.MilestoneManifest{Phase: phase, SourceHead: v.HeadSHA256, BuildSHA: s.Proofs[f.proofs[0]].SHA,
 		ProofIDs: slices.Clone(f.proofs), ObservedAtMS: time.Now().UnixMilli()}
+	for _, slot := range []string{"hub", "worker", "peer-1", "peer-2"} {
+		m.Hosts = append(m.Hosts, book.MilestoneHost{ID: slot, ObservedAt: [2]int64{m.ObservedAtMS - 3600000, m.ObservedAtMS - 1000},
+			Units: 3, Timers: 1, SHA256: milestoneDigest(phase + slot)})
+	}
 	checks := m1Checks
 	if phase == "M2" {
 		checks = m2Checks
@@ -235,6 +240,10 @@ func (f milestoneFixture) manifest(t *testing.T, v book.VerifyResult, phase stri
 		switch name {
 		case "book.verify":
 			c.SHA256 = v.StateSHA256
+		case "fleet.restart_timer_cycle":
+			hosts, _ := json.Marshal(m.Hosts)
+			report := `{"schema":"df-fleet-acceptance.v1","ok":true,"code":"pass","passed":4,"hosts":` + string(hosts) + `}`
+			c.SHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte(report)))
 		case "portfolio.baseline":
 			c.SHA256 = f.trust.baseline(s, f.migration)
 		case "book.cutover":
@@ -278,9 +287,6 @@ func (f milestoneFixture) manifest(t *testing.T, v book.VerifyResult, phase stri
 				m.Checks[i].SHA256 = milestoneDigest(a)
 			}
 		}
-	}
-	for _, slot := range []string{"hub", "worker", "peer1", "peer2"} {
-		m.Hosts = append(m.Hosts, book.MilestoneHost{Slot: slot, FirstSHA256: milestoneDigest(phase + slot + "first"), SecondSHA256: milestoneDigest(phase + slot + "second")})
 	}
 	return m
 }
@@ -330,8 +336,17 @@ func testMilestoneMatrix(t *testing.T, f milestoneFixture, v book.VerifyResult) 
 		"future":            func(m *book.MilestoneManifest) { m.ObservedAtMS += 60000 },
 		"stale":             func(m *book.MilestoneManifest) { m.ObservedAtMS -= 901000 },
 		"missing-host":      func(m *book.MilestoneManifest) { m.Hosts = m.Hosts[:3] },
-		"duplicate-host":    func(m *book.MilestoneManifest) { m.Hosts[1].Slot = "hub" },
-		"host-one-cycle":    func(m *book.MilestoneManifest) { m.Hosts[1].SecondSHA256 = m.Hosts[1].FirstSHA256 },
+		"duplicate-host":    func(m *book.MilestoneManifest) { m.Hosts[1].ID = "hub" },
+		"host-one-cycle":    func(m *book.MilestoneManifest) { m.Hosts[1].ObservedAt[1] = m.Hosts[1].ObservedAt[0] },
+		"host-other-report": func(m *book.MilestoneManifest) { m.Hosts[2].SHA256 = milestoneDigest("not the verified report") },
+		"host-stale": func(m *book.MilestoneManifest) {
+			m.Hosts[0].ObservedAt[1] = m.ObservedAtMS - 901000
+			for i, c := range m.Checks {
+				if c.Name == "fleet.restart_timer_cycle" {
+					m.Checks[i].SHA256 = fleetAcceptanceDigest(m.Hosts)
+				}
+			}
+		},
 		"duplicate-project": func(m *book.MilestoneManifest) { m.Artifacts[3].Project = m.Artifacts[2].Project },
 		"missing-project":   func(m *book.MilestoneManifest) { m.Artifacts = m.Artifacts[1:] },
 		"old-proof":         func(m *book.MilestoneManifest) { m.Artifacts[4].ProofID, m.ProofIDs[4] = "P1", "P1" },
@@ -420,7 +435,7 @@ func testMilestoneAuthority(t *testing.T, f milestoneFixture, m book.MilestoneMa
 		"duplicate": strings.Replace(string(wire), `"phase":`, `"phase":"M1","phase":`, 1),
 		"null":      strings.Replace(string(wire), `"passed":`, `"run_id":null,"passed":`, 1),
 		"trailing":  string(wire) + `{}`, "oversize": strings.Repeat(" ", 128<<10) + string(wire),
-		"tampered": strings.Replace(string(wire), m.Hosts[0].FirstSHA256, milestoneDigest("forged"), 1),
+		"tampered": strings.Replace(string(wire), m.Hosts[0].SHA256, milestoneDigest("forged"), 1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := os.WriteFile(f.evidence, []byte(raw), 0600); err != nil {
@@ -486,6 +501,21 @@ func testMilestoneTransaction(t *testing.T, f milestoneFixture, v book.VerifyRes
 			t.Fatalf("transaction not denied: %v", err)
 		}
 	}
+	if err := b.Change(0, "check", func(x *book.Tx) error {
+		alias := v
+		alias.HeadSHA256 = milestoneDigest("other chain")
+		if !x.MatchesSnapshot(v) || x.MatchesSnapshot(alias) {
+			return book.ErrDenied
+		}
+		alias = v
+		alias.StateSHA256 = milestoneDigest("other projection")
+		if x.MatchesSnapshot(alias) {
+			return book.ErrDenied
+		}
+		return nil
+	}); err != nil {
+		t.Fatal("same-sequence substitution was not fenced", err)
+	}
 	deny("other", func(x *book.Tx) { x.Put(seal) })
 	deny("milestone", func(x *book.Tx) { x.Put(seal); x.Put(book.Signal{ID: "extra"}) })
 	deny("milestone", func(x *book.Tx) { bad := seal; bad.SignerKey = milestoneDigest("wrong"); x.Put(bad) })
@@ -522,7 +552,7 @@ func testMilestoneClone(t *testing.T, f milestoneFixture, v book.VerifyResult, s
 		t.Fatal(err)
 	}
 	m := view.Milestones[seal.ID]
-	m.ProofIDs[0], m.Checks[0].Name, m.Artifacts[0].Project, m.Hosts[0].Slot = "changed", "changed", "changed", "changed"
+	m.ProofIDs[0], m.Checks[0].Name, m.Artifacts[0].Project, m.Hosts[0].ID = "changed", "changed", "changed", "changed"
 	delete(view.Milestones, seal.ID)
 	if err := b.Change(0, "milestone", func(x *book.Tx) error { x.Put(seal); return nil }); err != nil {
 		t.Fatal(err)
@@ -541,6 +571,64 @@ func testMilestoneClone(t *testing.T, f milestoneFixture, v book.VerifyResult, s
 		}
 	}
 	if _, err := b.EventsSince(0, 0, 100); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func testMilestoneM2Predecessor(t *testing.T, f milestoneFixture, v book.VerifyResult) {
+	t.Helper()
+	prior, ok := v.State.MilestoneFor("M1")
+	if !ok {
+		t.Fatal("missing M1")
+	}
+	wrong := f.manifest(t, v, "M2")
+	for i, c := range wrong.Checks {
+		if c.Name == "m1.seal" {
+			wrong.Checks[i].SHA256 = milestoneDigest("another receipt")
+		}
+	}
+	milestonePutJSON(t, f.evidence, f.sign(wrong))
+	f.run(t, "M2", false, "--write")
+
+	// Even a structurally valid, correctly signed row is not by itself a
+	// qualifying M1 exit. Its disputed proof must match the original Book.
+	bad := prior.MilestoneManifest
+	for i, c := range bad.Checks {
+		if c.Name == "arbitration.live" {
+			bad.Checks[i].SHA256 = milestoneDigest("another dispute")
+		}
+	}
+	forged, err := book.NewMilestone(bad, f.trust.SignerKey, f.sign(bad).Signature)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged.AtMS = prior.AtMS
+	copy := v.State
+	copy.Milestones = map[string]book.Milestone{forged.ID: forged}
+	if verifiedM1(t.Context(), f.db, copy, f.trust) {
+		t.Fatal("M2 admitted on a non-qualifying M1")
+	}
+
+	// A real later pair changes the tracking reconciliation digest. It must
+	// not retroactively alter the cut used to revalidate the signed M1.
+	b, err := book.OpenExisting(f.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	const id = "abcdefabcdefabcdefabcdefabcdefab"
+	if err := b.Change(0, "start", func(x *book.Tx) error {
+		_, _, err := x.StartTrack(book.TrackRun{ID: id, Project: "darkfactory", Kind: "research", Start: x.At,
+			Provider: "none", Family: "none", Model: "none"}, milestoneDigest("later start"))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Change(0, "finish", func(x *book.Tx) error {
+		_, _, err := x.FinishTrack(book.TrackRun{ID: id, Project: "darkfactory", Status: book.TrackStatusOK, End: x.At,
+			DurationMS: x.At - x.TrackRuns[id].Start, Exit: new(0), SummaryCode: book.TrackSummaryCompleted}, milestoneDigest("later finish"))
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -596,11 +684,23 @@ func TestMilestoneAdmission(t *testing.T) {
 			!reflect.DeepEqual(got.State.Tasks, v.State.Tasks) || !reflect.DeepEqual(seal.MilestoneManifest, manifest) {
 			t.Fatal("expected exactly one immutable seal, no task, decision or proof changes")
 		}
-		manifest.Hosts[0].FirstSHA256 = milestoneDigest("conflict")
-		milestonePutJSON(t, f.evidence, f.sign(manifest))
+		conflict := f.manifest(t, got, phase)
+		conflict.Checks[3].SHA256 = milestoneDigest("conflict")
+		milestonePutJSON(t, f.evidence, f.sign(conflict))
 		f.run(t, phase, false, "--write")
 		testMilestoneClone(t, f, got, seal)
 		v = got
+		if phase == "M1" {
+			testMilestoneM2Predecessor(t, f, got)
+			v = milestoneSnapshot(t, f.db)
+			if v.Seq != got.Seq+2 || milestoneTracking(v.State, f.trust.FrozenAtMS) == seal.CheckDigest("tracking.launch_finish") {
+				t.Fatal("unexpected change between phases")
+			}
+		}
+	}
+	first, _ := v.State.MilestoneFor("M1")
+	if duplicate, err := verifyMilestone(v, first, f.trust, first.AtMS+86400000); !duplicate || err != nil {
+		t.Fatal("identical retry after later events and expiry was not a no-op", err)
 	}
 	if end := milestoneSnapshot(t, f.db); end.Seq != v.Seq || len(end.State.Milestones) != 2 {
 		t.Fatal("duplicate or conflicting seal moved the head")

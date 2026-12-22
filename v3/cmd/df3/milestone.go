@@ -109,12 +109,24 @@ var m2Checks = []string{
 	"analysis.owner_path", "analysis.measured_no_action", "acceptance.d118_rollback",
 }
 
+// M1-59 hashes the successful sanitized report in this exact field order,
+// without the final sha256 member or LF. A pass count alone is not evidence.
+func fleetAcceptanceDigest(hosts []book.MilestoneHost) string {
+	return milestoneDigest(struct {
+		Schema string               `json:"schema"`
+		OK     bool                 `json:"ok"`
+		Code   string               `json:"code"`
+		Passed int                  `json:"passed"`
+		Hosts  []book.MilestoneHost `json:"hosts"`
+	}{"df-fleet-acceptance.v1", true, "pass", 4, hosts})
+}
+
 func completeChecks(m book.Milestone) bool {
 	required := m1Checks
 	if m.Phase == "M2" {
 		required = m2Checks
 	}
-	if len(m.Checks) != len(required)+len(commonMilestoneChecks) {
+	if len(m.Checks) != len(required)+len(commonMilestoneChecks) || m.CheckDigest("fleet.restart_timer_cycle") != fleetAcceptanceDigest(m.Hosts) {
 		return false
 	}
 	for _, c := range m.Checks { // validSeal already enforces unique names and hashes
