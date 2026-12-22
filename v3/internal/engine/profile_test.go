@@ -927,9 +927,8 @@ func TestPostCutoverRecoveryTaskNotDeadlocked(t *testing.T) {
 // Drive the existing worker and independent reviewers up to hardened consent.
 // The disposable remote then advances B -> S -> R, never backwards. Only the
 // installation observations are simulated; the journal uses the real writer.
-func compensatedRelease(t *testing.T) *mergeRig {
+func compensateRelease(t *testing.T, m *mergeRig) {
 	t.Helper()
-	m := newMergeRig(t, true, book.ProfileHardened)
 	m.changeTask("T01", func(task *book.Task) { task.DoD, task.SecurityAudit = "Keep src/a reviewed", true })
 	m.run("T01")
 	m.approve("T01")
@@ -984,11 +983,41 @@ func compensatedRelease(t *testing.T) *mergeRig {
 	m.must(err)
 	m.must(m.B.Change(0, "release", func(x *book.Tx) error { return release.Record(x, failed) }))
 	m.restart()
-	return m
+}
+
+func TestRecoveryReconstructionRespectsParentCutover(t *testing.T) {
+	m := newMergeRig(t, true, book.ProfileHardened)
+	// Collect valid rollback and repair receipts before enabling the project cutover.
+	m.Stage3CutoverAt = 0
+	m.changeTask("T01", func(task *book.Task) {
+		task.Created, task.Stage3Required, task.FastTrack = 1000, false, false
+		task.SpecReviewID, task.SpecPath = "", ""
+	})
+	compensateRelease(t, m)
+	m.runners["T02"] = &dualHarness{editFile: "src/a"}
+	m.run("T02")
+	m.approve("T02")
+	s := m.state()
+	parent, child := s.Tasks["T01"], s.Tasks["T02"]
+	main, base := m.mainSHA(), m.verifiedBase(s)
+	if _, ok := reconstructGreenProof(s, child, main, base, m.Branch, m.checks()); !ok || !release.RecoveryCheckout(s, child, m.Repo, m.Branch) {
+		t.Fatal("expected valid recovery checkout and worker/L1/L2 receipts without cutover")
+	}
+
+	m.Stage3CutoverAt = 1000
+	if CanExecuteCodeTask(s, parent, m.Stage3CutoverAt) || CanExecuteCodeTask(s, child, m.Stage3CutoverAt) {
+		t.Fatal("unreviewed parent at cutover must not authorize recovery")
+	}
+	a := attempt{Engine: m.Engine, t: child, ctx: t.Context()}
+	assertFaultCode(t, a.prepare(s), "RECOVERY_BASE")
+	if _, ok := reconstructGreenProofAt(s, child, main, base, m.Branch, m.checks(), m.Stage3CutoverAt); ok {
+		t.Fatal("reconstructed recovery proof despite the parent cutover gate")
+	}
 }
 
 func TestRecoveryPrepareReconstructAndStage3(t *testing.T) {
-	m := compensatedRelease(t)
+	m := newMergeRig(t, true, book.ProfileHardened)
+	compensateRelease(t, m)
 	s := m.state()
 	failed, child := s.Proofs["P1"], s.Tasks["T02"]
 	r := failed.RollbackCommit
@@ -1047,7 +1076,7 @@ func TestRecoveryPrepareReconstructAndStage3(t *testing.T) {
 		t.Fatal("worker did not start on R with the original feedback")
 	}
 	m.assertRuns(child.ID, 1, 1)
-	p, ok := reconstructGreenProof(s, c, r, failed.Base, m.Branch, m.checks())
+	p, ok := reconstructGreenProofAt(s, c, r, failed.Base, m.Branch, m.checks(), m.Stage3CutoverAt)
 	if !ok || p.AttemptID == failed.AttemptID || p.L2 == failed.L2 || p.L2Spec == failed.L2Spec || p.L1 == failed.L1 {
 		t.Fatal("repair lacked a fresh independent proof")
 	}

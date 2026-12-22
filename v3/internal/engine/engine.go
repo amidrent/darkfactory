@@ -1260,12 +1260,16 @@ func hasReleaseConfirm(s book.State, taskID, sha string) bool {
 }
 
 func reconstructGreenProof(s book.State, t book.Task, main, base, branch string, files []verify.File) (book.Proof, bool) {
+	return reconstructGreenProofAt(s, t, main, base, branch, files, 0)
+}
+
+func reconstructGreenProofAt(s book.State, t book.Task, main, base, branch string, files []verify.File, cutoverAt int64) (book.Proof, bool) {
 	if !release.SHA.MatchString(t.SHA) || len(files) == 0 {
 		return book.Proof{}, false
 	}
 	if t.Role == "recovery" {
-		failed, ok := release.RecoveryProof(s, t)
-		if !ok || main != t.PinnedMain || base != failed.Base || branch != failed.Branch || !CanExecuteCodeTask(s, s.Tasks[t.Parent], 0) {
+		failed, ok := release.PendingRecovery(s, t)
+		if !ok || main != t.PinnedMain || base != failed.Base || branch != failed.Branch || !CanExecuteCodeTask(s, s.Tasks[t.Parent], cutoverAt) {
 			return book.Proof{}, false
 		}
 	}
@@ -1441,7 +1445,7 @@ func (a *attempt) execute(s book.State) error {
 	if err != nil {
 		return err
 	}
-	if p, ok := reconstructGreenProof(s, a.t, a.main, a.base, a.baseBranch(), a.checks()); ok {
+	if p, ok := reconstructGreenProofAt(s, a.t, a.main, a.base, a.baseBranch(), a.checks(), a.Stage3CutoverAt); ok {
 		a.attemptID = p.AttemptID
 		return a.finishGreen(s, p, effectiveScope)
 	}
