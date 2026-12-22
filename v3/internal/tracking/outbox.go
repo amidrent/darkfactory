@@ -716,18 +716,74 @@ func (s *spool) load(phase, id string) (pending, Record, error) {
 	return pending{}, Record{}, ErrGap
 }
 
+type reserveKind int
+
+const (
+	reserveAbsent reserveKind = iota
+	reserveStart
+	reserveFinish
+)
+
+// reserveSlotSecurity reports whether a reserve entry violates the private
+// regular-file contract (type, symlink, owner, mode or hardlink count).
+func reserveSlotSecurity(st unix.Stat_t) bool {
+	return st.Mode != unix.S_IFREG|0600 || st.Uid != uint32(os.Geteuid()) || st.Nlink != 1
+}
+
+// reserveSlotAllocated is the shared physical-slot predicate for reservations.
+func reserveSlotAllocated(st unix.Stat_t) bool {
+	return st.Size == slotSize && st.Blocks*512 >= slotSize
+}
+
+// inspectReserve validates reserve/<id> before any caller may trust, retire or
+// overwrite it. Missing slots are reported as reserveAbsent. Security
+// violations return ErrSpool without touching the entry; truncated, malformed,
+// wrong-ID and wrong-phase slots are moved to quarantine and return ErrGap.
+func (s *spool) inspectReserve(id string) (reserveKind, pending, Record, error) {
+	var st unix.Stat_t
+	err := unix.Fstatat(s.fd(reserve), id, &st, unix.AT_SYMLINK_NOFOLLOW)
+	if errors.Is(err, unix.ENOENT) {
+		return reserveAbsent, pending{}, Record{}, nil
+	}
+	if err != nil || reserveSlotSecurity(st) {
+		return reserveAbsent, pending{}, Record{}, ErrSpool
+	}
+	if !reserveSlotAllocated(st) {
+		if err := s.move(reserve, id, quarantine, randomID()); err != nil {
+			return reserveAbsent, pending{}, Record{}, err
+		}
+		return reserveAbsent, pending{}, Record{}, ErrGap
+	}
+	raw, err := readPrivate(s.fd(reserve), id, slotSize)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return reserveAbsent, pending{}, Record{}, nil
+		}
+		if err := s.move(reserve, id, quarantine, randomID()); err != nil {
+			return reserveAbsent, pending{}, Record{}, err
+		}
+		return reserveAbsent, pending{}, Record{}, ErrGap
+	}
+	if p, _, ok := s.parsePending(raw, id, finish); ok {
+		return reserveFinish, p, Record{}, nil
+	}
+	if launch, err := s.reporter.Verify(bytes.TrimSpace(raw)); err == nil && launch.phase == start && launch.ID() == id {
+		return reserveStart, pending{}, launch, nil
+	}
+	if err := s.move(reserve, id, quarantine, randomID()); err != nil {
+		return reserveAbsent, pending{}, Record{}, err
+	}
+	return reserveAbsent, pending{}, Record{}, ErrGap
+}
+
 // enqueue(finish) overwrites reserve/<id> in place with the sealed finish
 // wrapper and then moves it to finish/<id>. If the process dies or the move
 // fails in that window, complete the interrupted move instead of treating the
 // authenticated completion as a bad start reservation.
 func (s *spool) recoverReservedFinish(id string) (bool, error) {
-	raw, err := readPrivate(s.fd(reserve), id, slotSize)
-	if err != nil {
-		return false, nil
-	}
-	p, _, ok := s.parsePending(raw, id, finish)
-	if !ok {
-		return false, nil
+	kind, p, _, err := s.inspectReserve(id)
+	if err != nil || kind != reserveFinish {
+		return false, err
 	}
 	done, err := readPrivate(s.fd(finish), id, slotSize)
 	if errors.Is(err, unix.ENOENT) {
@@ -778,16 +834,20 @@ func (s *spool) reserved(id string) (bool, error) {
 	if errors.Is(err, unix.ENOENT) {
 		return false, nil
 	}
-	if err != nil || st.Mode != unix.S_IFREG|0600 || st.Uid != uint32(os.Geteuid()) || st.Nlink != 1 || st.Size != slotSize || st.Blocks*512 < slotSize {
+	if err != nil || reserveSlotSecurity(st) {
 		return false, ErrSpool
 	}
-	return true, nil
+	return reserveSlotAllocated(st), nil
 }
 
 func (s *spool) release(id string) error {
-	ok, err := s.reserved(id)
-	if err != nil || !ok {
+	kind, _, _, err := s.inspectReserve(id)
+	if err != nil || kind == reserveAbsent {
 		return err
+	}
+	if kind != reserveStart {
+		// Never silently retire an authenticated pending finish wrapper.
+		return ErrGap
 	}
 	return s.remove(reserve, id)
 }
@@ -796,45 +856,69 @@ func padded(data []byte) []byte {
 	return append(data, bytes.Repeat([]byte{' '}, slotSize-len(data))...)
 }
 
+func matchReservation(launch, rec Record) error {
+	if rec.phase == start {
+		if !bytes.Equal(launch.raw, rec.raw) {
+			return book.ErrTrackConflict
+		}
+		return nil
+	}
+	a, b := launch.run, rec.run
+	if b.Project != a.Project || b.Model != "" && b.Model != a.Model || b.Start != 0 && b.Start != a.Start {
+		return book.ErrTrackConflict
+	}
+	if b.End < a.Start || b.End-a.Start > book.MaxTrackDurationMS || b.Status == book.TrackStatusOK && b.Exit == nil && a.Provider == book.TrackNonModelProvider {
+		return book.ErrTrackInvalid
+	}
+	return nil
+}
+
 // The allocated slot carries the authenticated launch identity until it is
 // consumed. Even with an offline bridge, reject impossible completions and
 // changed starts without destroying the original reservation.
 func (s *spool) reservation(rec Record) (bool, error) {
 	id := rec.ID()
-	has, err := s.reserved(id)
-	if err != nil || !has {
+	kind, _, launch, err := s.inspectReserve(id)
+	if err != nil || kind == reserveAbsent {
 		return false, err
 	}
-	if recovered, err := s.recoverReservedFinish(id); err != nil {
-		return false, err
-	} else if recovered {
-		return false, nil
-	}
-	body, err := readPrivate(s.fd(reserve), id, slotSize)
-	if err != nil {
-		return false, ErrSpool
-	}
-	launch, err := s.reporter.Verify(bytes.TrimSpace(body))
-	if err != nil || launch.phase != start || launch.ID() != id {
+	if kind == reserveFinish {
+		if recovered, err := s.recoverReservedFinish(id); err != nil {
+			return false, err
+		} else if recovered {
+			return false, nil
+		}
 		if err := s.move(reserve, id, quarantine, randomID()); err != nil {
 			return false, err
 		}
 		return false, ErrGap
 	}
-	if rec.phase == start {
-		if !bytes.Equal(launch.raw, rec.raw) {
-			return false, book.ErrTrackConflict
-		}
-	} else {
-		a, b := launch.run, rec.run
-		if b.Project != a.Project || b.Model != "" && b.Model != a.Model || b.Start != 0 && b.Start != a.Start {
-			return false, book.ErrTrackConflict
-		}
-		if b.End < a.Start || b.End-a.Start > book.MaxTrackDurationMS || b.Status == book.TrackStatusOK && b.Exit == nil && a.Provider == book.TrackNonModelProvider {
-			return false, book.ErrTrackInvalid
-		}
+	if err := matchReservation(launch, rec); err != nil {
+		return false, err
 	}
 	return true, nil
+}
+
+// validateDuplicateFinishReserve validates reserve/<id> before an existing
+// pending finish duplicate is accepted, so sendID cannot later silently unlink
+// a tampered, wrong-ID, wrong-phase or malformed reservation.
+func (s *spool) validateDuplicateFinishReserve(id string, rec Record) error {
+	kind, _, launch, err := s.inspectReserve(id)
+	if err != nil {
+		return err
+	}
+	switch kind {
+	case reserveAbsent:
+		return nil
+	case reserveStart:
+		if matchReservation(launch, rec) == nil {
+			return nil
+		}
+	}
+	if err := s.move(reserve, id, quarantine, randomID()); err != nil {
+		return err
+	}
+	return ErrGap
 }
 
 func (s *spool) allocate(id string, body []byte) error {
@@ -861,6 +945,11 @@ func (s *spool) enqueue(rec Record) (bool, error) {
 		if !bytes.Equal(body, p.Body) {
 			return false, book.ErrTrackConflict
 		}
+		if phase == finish {
+			if err := s.validateDuplicateFinishReserve(id, rec); err != nil {
+				return false, err
+			}
+		}
 		return true, nil
 	}
 	since := s.now().UnixMilli()
@@ -878,6 +967,9 @@ func (s *spool) enqueue(rec Record) (bool, error) {
 		} else if p.Body != nil {
 			if !bytes.Equal(body, p.Body) {
 				return false, book.ErrTrackConflict
+			}
+			if err := s.validateDuplicateFinishReserve(id, rec); err != nil {
+				return false, err
 			}
 			return true, nil
 		}
@@ -1050,10 +1142,13 @@ func (s *spool) scan() ([]string, Stats, error) {
 	}
 	for _, id := range reserved {
 		var st unix.Stat_t
-		if unix.Fstatat(s.fd(reserve), id, &st, unix.AT_SYMLINK_NOFOLLOW) != nil {
+		if err := unix.Fstatat(s.fd(reserve), id, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				continue
+			}
 			return nil, stats, ErrSpool
 		}
-		if !opaqueID.MatchString(id) || st.Mode != unix.S_IFREG|0600 || st.Uid != uint32(os.Geteuid()) || st.Nlink != 1 || st.Size != slotSize || st.Blocks*512 < slotSize {
+		if !opaqueID.MatchString(id) || reserveSlotSecurity(st) || !reserveSlotAllocated(st) {
 			if err := s.move(reserve, id, quarantine, randomID()); err != nil {
 				return nil, stats, err
 			}

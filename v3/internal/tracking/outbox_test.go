@@ -886,3 +886,112 @@ func TestInterruptedFinishReservationRecovery(t *testing.T) {
 		})
 	}
 }
+
+func TestDuplicateFinishRetryQuarantinesTamperedReserve(t *testing.T) {
+	checkRunning := func(t *testing.T, db, id string) {
+		t.Helper()
+		b, err := book.OpenExisting(db)
+		check(t, err)
+		defer b.Close()
+		s, err := b.View(0)
+		check(t, err)
+		if len(s.TrackRuns) != 1 || s.TrackRuns[id].Status != book.TrackStatusRunning {
+			t.Fatalf("book state: %+v", s.TrackRuns)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		bad  func(*testing.T, *Outbox, string, int64) []byte
+	}{
+		{"tampered", func(_ *testing.T, _ *Outbox, _ string, _ int64) []byte {
+			return padded([]byte(`{"malformed":true}`))
+		}},
+		{"wrong-ID", func(t *testing.T, o *Outbox, _ string, since int64) []byte {
+			rec, err := o.reporter.parse(finish, testFinish(randomID()))
+			check(t, err)
+			sp := &spool{Outbox: o}
+			return padded(sp.encode(pending{Body: o.reporter.sign(rec), Since: since}))
+		}},
+		{"wrong-phase", func(t *testing.T, o *Outbox, id string, since int64) []byte {
+			rec, err := o.reporter.parse(start, testStart(id))
+			check(t, err)
+			sp := &spool{Outbox: o}
+			return padded(sp.encode(pending{Body: o.reporter.sign(rec), Since: since}))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, dir, id, db, _, p := crashedFinish(t)
+			// Simulate a pending finish already written to finish/<id>; the
+			// duplicate retry must still inspect reserve/<id> before accepting.
+			check(t, os.Rename(filepath.Join(dir, reserve, id), filepath.Join(dir, finish, id)))
+			writeSlot(t, filepath.Join(dir, reserve, id), tc.bad(t, o, id, p.Since), p.Since)
+			_, stats, err := o.Submit(t.Context(), finish, testProject, testFinish(id))
+			if err != ErrGap || stats.Gaps != 1 || stats.Pending != 1 {
+				t.Fatalf("duplicate finish retry: %+v %v", stats, err)
+			}
+			empty(t, dir, start, reserve)
+			names, err := os.ReadDir(filepath.Join(dir, quarantine))
+			check(t, err)
+			if len(names) != 1 {
+				t.Fatalf("quarantine: %d", len(names))
+			}
+			names, err = os.ReadDir(filepath.Join(dir, finish))
+			check(t, err)
+			if len(names) != 1 {
+				t.Fatalf("pending finish lost: %d", len(names))
+			}
+			checkRunning(t, db, id)
+		})
+	}
+}
+
+func TestTruncatedReserveWrapperQuarantinedConsistently(t *testing.T) {
+	checkRunning := func(t *testing.T, db, id string) {
+		t.Helper()
+		b, err := book.OpenExisting(db)
+		check(t, err)
+		defer b.Close()
+		s, err := b.View(0)
+		check(t, err)
+		if len(s.TrackRuns) != 1 || s.TrackRuns[id].Status != book.TrackStatusRunning {
+			t.Fatalf("book state: %+v", s.TrackRuns)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		body func(*spool, pending) []byte
+	}{
+		{"sealed", func(sp *spool, p pending) []byte { return sp.encode(p) }},
+		{"malformed", func(*spool, pending) []byte { return []byte(`{"malformed":true}`) }},
+	} {
+		for _, action := range []string{"retry", "flush"} {
+			t.Run(tc.name+"/"+action, func(t *testing.T) {
+				o, dir, id, db, _, p := crashedFinish(t)
+				sp := &spool{Outbox: o}
+				data := tc.body(sp, p)
+				if len(data) >= slotSize {
+					t.Fatal("test fixture not truncated")
+				}
+				check(t, os.Remove(filepath.Join(dir, reserve, id)))
+				writeSlot(t, filepath.Join(dir, reserve, id), data, p.Since)
+				var stats Stats
+				var err error
+				if action == "retry" {
+					_, stats, err = o.Submit(t.Context(), finish, testProject, testFinish(id))
+				} else {
+					stats, err = o.Flush(t.Context())
+				}
+				if err != ErrGap || stats.Gaps != 1 || stats.Pending != 0 {
+					t.Fatalf("truncated reserve %s: %+v %v", action, stats, err)
+				}
+				empty(t, dir, start, finish, reserve)
+				names, err := os.ReadDir(filepath.Join(dir, quarantine))
+				check(t, err)
+				if len(names) != 1 {
+					t.Fatalf("quarantine: %d", len(names))
+				}
+				checkRunning(t, db, id)
+			})
+		}
+	}
+}
