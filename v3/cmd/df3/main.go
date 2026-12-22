@@ -123,7 +123,9 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	if err := run(ctx, os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, "dfc", fault.Text(err, "COMMAND_FAILED · Check the selected command, enrollment and private Book permissions"))
+		if err != errTrackReported {
+			fmt.Fprintln(os.Stderr, "dfc", fault.Text(err, "COMMAND_FAILED · Check the selected command, enrollment and private Book permissions"))
+		}
 		os.Exit(1)
 	}
 }
@@ -146,6 +148,8 @@ func runWithOut(ctx context.Context, args []string, out io.Writer) error {
   dfc decide --write --book DB --owner-key-file PATH [--expected-env-file PATH] --revoke D_ID --reason TEXT [--json]
   dfc spec-review --book DB [--fleet PATH] --project ID --spec REL_PATH --plan REL_PATH [--tickets REL_PATH] [--case-id CASE_ID] [--previous-id SR_ID] --session-id ID [--session-log PATH] [--min-step N] [--author-family FAMILY] [--write] [--json]
   dfc enqueue --write --book DB [--fleet PATH] --project ID --plan-file PATH [--spec-review-id SR_ID | --fast-track --fast-track-reason TEXT [--urgent-decision-id D_ID]] [--request-id R_ID] [--json]
+  dfc track start|finish --write --project ID --input - --json (--book DB --fleet PATH | --bridge URL --track-key-file FILE) [--spool-dir DIR]
+  dfc track flush --write --json --spool-dir DIR (--bridge URL --track-key-file FILE | --book DB --fleet PATH)
   dfc serve [--demo] [--book DB] [--head-receipt PATH] [--addr 127.0.0.1:7313] [--write] [--meter-keys-file FILE] [--mini-only] [--mini-origin HTTPS_ORIGIN] [--public-origin HTTPS_ORIGIN]
   dfc meter [--url http://127.0.0.1:7313/api/sample] [--machine HOST] [--role ROLE] [--key-file FILE] [--interval 15s] [--once] [--spools-dir DIR] [--herdr]
   dfc bridge --book DB [--addr 127.0.0.1:18741] --token-file FILE [--write] [--notify-webhook URL [--notify-webhook-token-file FILE]]
@@ -176,6 +180,8 @@ From the assigned Herdr worktree
 		return runBook(ctx, args[1:], out)
 	case "enqueue":
 		return runEnqueue(ctx, args[1:], out)
+	case "track":
+		return runTrack(ctx, args[1:], os.Stdin, out, os.Stderr)
 	case "scorecard":
 		return runScorecard(ctx, args[1:], out)
 	case "file-check", "batch", "status", "run", "request", "import-fleet", "snapshot", "serve", "bridge", "tick", "telegram", "preference":
