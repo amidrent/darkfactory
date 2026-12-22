@@ -294,3 +294,95 @@ func TestReleaseProofFailureFieldsRequireAcceptedRootOnColdOpen(t *testing.T) {
 		opened.Close()
 	})
 }
+
+func TestReleaseFailedProofRemainsReadableAfterRecoveryAcceptedOnColdOpen(t *testing.T) {
+	b, path := openTestBook(t)
+	sha, base, rollback := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("f", 40)
+	manifest := strings.Repeat("c", 64)
+	task := Task{ID: "T1", Project: "agent-catalog", Role: "release", Status: "releasing", SHA: sha}
+	candidate := Proof{Task: task.ID, SHA: sha, Base: base, Main: base, Hygiene: sha, Branch: "main", Files: 1,
+		Worker: "W1", L1: "C1", L2: "L2", AttemptID: "att-1", ManifestSHA256: manifest}
+	if err := b.Change(10, "seed", func(x *Tx) error {
+		x.Put(Project{ID: task.Project, Push: true})
+		x.Put(task)
+		for i, r := range []Run{{ID: candidate.Worker, Role: "worker", Verdict: "DONE", Family: "google"},
+			{ID: candidate.L1, Role: "check", Verdict: "DONE"}, {ID: candidate.L2, Role: "critic", Verdict: "APPROVE", Family: "openai"}} {
+			r.Task, r.SHA, r.AttemptID, r.ManifestSHA256 = candidate.Task, sha, candidate.AttemptID, candidate.ManifestSHA256
+			r.Start, r.End, r.Status = int64(i+1), int64(i+2), "ok"
+			x.Put(r)
+		}
+		x.Put(Check{ID: candidate.L1, Run: candidate.L1, Path: "l1", SHA: sha, Passed: 1})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	root := NewReleaseCandidate(task, candidate, strings.Repeat("d", 64), 11)
+	putStep(t, b, root)
+	last := root
+	advance := func(stage string, e ReleaseEvidence) {
+		t.Helper()
+		intent := last.Intent(stage, last.At+1)
+		putStep(t, b, intent)
+		last = intent.Result(e, intent.At+1)
+		putStep(t, b, last)
+	}
+	heads := ReleaseHeads{sha, sha, base}
+	advance(ReleaseMerge, stepOK(ReleaseHeads{sha, base, base}))
+	advance(ReleasePush, stepOK(heads))
+	advance(ReleaseCI, stepOK(heads))
+	failed := ReleaseEvidence{Outcome: ReleaseFailed, Observed: heads, EvidenceSHA256: strings.Repeat("1", 64),
+		FailureCode: "RELEASE_DEPLOY", FailureDigest: strings.Repeat("2", 64), LogSHA256: strings.Repeat("3", 64)}
+	advance(ReleaseDeploy, failed)
+	comp := last.Intent(ReleaseCompensate, last.At+1)
+	putStep(t, b, comp)
+	rollbackEvidence := stepOK(heads)
+	rollbackEvidence.TreeEqual, rollbackEvidence.RollbackCommit = true, rollback
+	last = comp.Result(rollbackEvidence, comp.At+1)
+	putStep(t, b, last)
+	advance(ReleaseRevertFF, stepOK(ReleaseHeads{rollback, sha, base}))
+	advance(ReleaseRevertPush, stepOK(ReleaseHeads{rollback, rollback, base}))
+	advance(ReleaseRestore, stepOK(ReleaseHeads{rollback, rollback, base}))
+	advance(ReleaseProbe, stepOK(ReleaseHeads{rollback, rollback, base}))
+	proof, err := verifyTestState(t, b).ReleaseProof(root.ReleaseBinding)
+	if err != nil || proof.RollbackCommit != rollback || proof.FailureDigest != failed.FailureDigest {
+		t.Fatalf("failed release proof did not retain compensation: %+v, %v", proof, err)
+	}
+	proof.ID, proof.At = "P1", last.At+1
+	if err := b.Change(proof.At, "proof", func(x *Tx) error { x.Put(proof); return nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	recoverySHA := strings.Repeat("9", 40)
+	recoveryTask := Task{ID: "T02", Project: task.Project, Parent: task.ID, Role: "recovery", Status: "releasing", SHA: recoverySHA}
+	recoveryProof := Proof{Task: recoveryTask.ID, SHA: recoverySHA, Base: base, Main: rollback, Hygiene: recoverySHA,
+		Branch: "main", Files: 1, Worker: "W2", L1: "C2", L2: "L2b", AttemptID: "att-2", ManifestSHA256: strings.Repeat("7", 64)}
+	recoverySeedAt, recoveryAt := proof.At+1, proof.At+10
+	if err := b.Change(recoverySeedAt, "recovery_seed", func(x *Tx) error {
+		x.Put(recoveryTask)
+		for i, r := range []Run{{ID: recoveryProof.Worker, Role: "worker", Verdict: "DONE", Family: "google"},
+			{ID: recoveryProof.L1, Role: "check", Verdict: "DONE"}, {ID: recoveryProof.L2, Role: "critic", Verdict: "APPROVE", Family: "openai"}} {
+			r.Task, r.SHA, r.AttemptID, r.ManifestSHA256 = recoveryTask.ID, recoverySHA, recoveryProof.AttemptID, recoveryProof.ManifestSHA256
+			r.Start, r.End, r.Status = int64(i+1), int64(i+2), "ok"
+			x.Put(r)
+		}
+		x.Put(Check{ID: recoveryProof.L1, Run: recoveryProof.L1, Path: "l1", SHA: recoverySHA, Passed: 1})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recoveryRoot := NewReleaseCandidate(recoveryTask, recoveryProof, strings.Repeat("8", 64), recoveryAt)
+	putStep(t, b, recoveryRoot)
+	b.Close()
+	opened, err := OpenExisting(path)
+	if err != nil {
+		t.Fatalf("cold open rejected valid failed proof after a recovery candidate: %v", err)
+	}
+	defer opened.Close()
+	state := verifyTestState(t, opened)
+	if got := state.Proofs["P1"]; got.FailureDigest != failed.FailureDigest || got.RollbackCommit != rollback {
+		t.Fatalf("failed compensated proof not readable after cold open: %+v", got)
+	}
+	if got := state.ReleaseSteps[recoveryRoot.ID]; got.ReleaseBinding != recoveryRoot.ReleaseBinding || got.Stage != ReleaseAccepted {
+		t.Fatalf("recovery candidate not persisted after cold open: %+v", got)
+	}
+}

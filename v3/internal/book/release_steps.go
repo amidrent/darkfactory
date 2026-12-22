@@ -454,8 +454,15 @@ func validReleaseProofSnapshot(s State) bool {
 				continue
 			}
 			bound = true
-			last := s.LastReleaseStep(v.Project)
-			if last.ReleaseBinding != v.ReleaseBinding || p.At <= last.At || p.ID != id || id == "" {
+			var last ReleaseStep
+			for _, step := range s.ReleaseSteps {
+				if step.ReleaseBinding == v.ReleaseBinding && step.At > last.At {
+					last = step
+				}
+			}
+			if last.ID == "" || p.At <= last.At || p.ID != id || id == "" ||
+				last.Outcome != ReleaseOK && last.Outcome != ReleaseFailed || last.nextStage() != "" ||
+				p.RollbackCommit != "" && (last.Stage != ReleaseProbe || last.Outcome != ReleaseOK) {
 				return false
 			}
 			want, err := s.ReleaseProof(v.ReleaseBinding)
