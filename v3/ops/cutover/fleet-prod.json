@@ -25,7 +25,8 @@
     {
       "provider": "agy",
       "family": "anthropic",
-      "model": "claude-opus-5.5"
+      "model": "claude-opus-5.5",
+      "roles": ["spec_critic", "critic"]
     },
     {
       "provider": "codex",
@@ -73,12 +74,6 @@
     "worker": [
       "codex"
     ],
-    "spec_critic": [
-      "agy/claude-opus-5.5"
-    ],
-    "critic": [
-      "agy/claude-opus-5.5"
-    ],
     "spec_review": [
       "agy/claude-opus-5.5",
       "codex"
@@ -89,6 +84,26 @@
       "agy/gemini-4-neon"
     ]
   },
+  "activation": {
+    "role_providers": {
+      "teamlead": ["agy/gemini-4-neon"],
+      "worker": ["codex/gpt-6.3-astra"],
+      "spec_critic": ["codex/gpt-6.3-astra", "agy/claude-opus-5.5"],
+      "critic": ["agy/claude-opus-5.5", "codex/gpt-6.3-astra"],
+      "spec_review": ["codex/gpt-6.3-astra", "agy/claude-opus-5.5"],
+      "arbiter": ["codex/gpt-6.3-astra", "agy/claude-opus-5.5", "agy/gemini-4-neon", "agy/gemini-helium"]
+    },
+    "projects": {
+      "darkfactory": {"publish": true, "verify_remote": true, "release_binding": "factory-v1", "smoke_cmd": "factory-live", "smoke_timeout_seconds": 60},
+      "agent-catalog": {"publish": true, "verify_remote": true, "release_binding": "catalog-v1", "smoke_cmd": "catalog-read", "smoke_timeout_seconds": 60},
+      "bsu-cabinet-skill": {"publish": true, "verify_remote": true, "release_binding": "cabinet-v1", "smoke_cmd": "cabinet-read", "smoke_timeout_seconds": 60},
+      "lh-interview-coach": {"publish": true, "verify_remote": true, "release_binding": "coach-v1", "smoke_cmd": "coach-read", "smoke_timeout_seconds": 60},
+      "hilbert-agent": {"publish": true, "verify_remote": true, "release_binding": "hilbert-v1", "smoke_cmd": "hilbert-read", "smoke_timeout_seconds": 60},
+      "music-restoration": {"publish": true, "verify_remote": true, "release_binding": "audio-v1", "smoke_cmd": "audio-read", "smoke_timeout_seconds": 60},
+      "autoresearcher": {"publish": true, "verify_remote": true, "release_binding": "research-v1", "smoke_cmd": "research-read", "smoke_timeout_seconds": 60},
+      "armwrestling-world-model": {"publish": true, "verify_remote": true, "release_binding": "model-v1", "smoke_cmd": "model-read", "smoke_timeout_seconds": 60}
+    }
+  },
   "projects": [
     {
       "project": "darkfactory",
@@ -96,11 +111,11 @@
       "space": "sp7ad4b895c2e083864ce25accf8f4184b",
       "rank": 1,
       "slots": 4,
-      "local_merge": true,
+      "local_merge": false,
       "repo_rel": "projects/darkfactory",
       "branch": "main",
       "l1_cmd": "if [ -d v3 ]; then d=v3; elif [ -d dfc ]; then d=dfc; else echo missing_go_module_dir >&2; exit 2; fi; cd \"$d\" && go vet ./... && go test -race -count=1 ./...",
-      "scope_mode": "warn",
+      "scope_mode": "strict",
       "publish": false,
       "default_profile": "feature",
       "codex_backend": "pi-persistent",
@@ -118,8 +133,9 @@
       "repo_rel": "projects/optimization",
       "branch": "main",
       "l1_cmd": "make test",
-      "scope_mode": "warn",
+      "scope_mode": "strict",
       "publish": false,
+      "publish_locked": true,
       "default_profile": "feature",
       "agy_mode": "interactive_persist",
       "agy_fallback": true,
@@ -135,7 +151,7 @@
       "repo_rel": "projects/armwrestling-world-model",
       "branch": "main",
       "l1_cmd": "pytest -q",
-      "scope_mode": "warn",
+      "scope_mode": "strict",
       "publish": false,
       "default_profile": "research",
       "agy_mode": "interactive_persist",
@@ -152,7 +168,7 @@
       "repo_rel": "projects/hilbert-agent",
       "branch": "main",
       "l1_cmd": "npm test",
-      "scope_mode": "warn",
+      "scope_mode": "strict",
       "publish": false,
       "default_profile": "hardened",
       "codex_backend": "codex",
@@ -170,7 +186,7 @@
       "repo_rel": "projects/autoresearcher",
       "branch": "main",
       "l1_cmd": "make verify-ci",
-      "scope_mode": "warn",
+      "scope_mode": "strict",
       "publish": false,
       "default_profile": "research",
       "agy_mode": "interactive_persist",
@@ -187,7 +203,7 @@
       "repo_rel": "projects/lh-interview-coach",
       "branch": "main",
       "l1_cmd": "npm test",
-      "scope_mode": "warn",
+      "scope_mode": "strict",
       "publish": false,
       "default_profile": "feature",
       "agy_mode": "interactive_persist",
@@ -204,7 +220,7 @@
       "repo_rel": "projects/music-restoration",
       "branch": "master",
       "l1_cmd": "pytest -q",
-      "scope_mode": "warn",
+      "scope_mode": "strict",
       "publish": false,
       "default_profile": "feature",
       "agy_mode": "interactive_persist",
@@ -240,7 +256,7 @@
       "repo_rel": "projects/bsu-cabinet-skill",
       "branch": "main",
       "l1_cmd": "cd bsu-cabinet && pytest -q",
-      "scope_mode": "warn",
+      "scope_mode": "strict",
       "publish": false,
       "default_profile": "quick",
       "agy_mode": "interactive_persist",

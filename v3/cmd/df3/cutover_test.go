@@ -458,8 +458,9 @@ func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 		if !runtime.ValidAgyMode(p.AgyMode) {
 			t.Fatalf("project %s has invalid agy_mode %q", p.Project, p.AgyMode)
 		}
-		if p.Project == "personal-intel" && (p.Publish || !p.PublishLocked) {
-			t.Fatal("personal-intel must keep publish=false and publish_locked=true")
+		locked := p.Project == "personal-intel" || p.Project == "optimization"
+		if p.ScopeMode != "strict" || p.Publish || p.PublishLocked != locked {
+			t.Fatalf("unsafe no-push generation: %+v", p)
 		}
 		if p.Project == "agent-catalog" {
 			hasAgentCatalog = true
@@ -500,7 +501,7 @@ func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 	}
 	for _, c := range m.Projects {
 		pol := c.policy()
-		if c.Slots != wantSlots[pol.Project] || pol.LocalMerge != (pol.Project == "darkfactory") || pol.Publish {
+		if c.Slots != wantSlots[pol.Project] || pol.LocalMerge || pol.Publish || pol.ScopeMode != "strict" {
 			t.Fatalf("unexpected project %s slots=%d local_merge=%t publish=%t", pol.Project, c.Slots, pol.LocalMerge, pol.Publish)
 		}
 		if pol.DefaultProfile != wantDefaults[pol.Project] {
@@ -661,23 +662,44 @@ func (f stagedFleet) dir(project string) string {
 	return filepath.Join(f.home, ".config", "df", "release-bindings", project)
 }
 
-// Generate all ten real enrollment shapes, with disposable repositories and
-// independent service pins. No GitHub credentials or external transports.
+func renderPublicationFleet(t *testing.T, mode string) map[string]any {
+	t.Helper()
+	raw, err := exec.CommandContext(t.Context(), cutoverPath(t, "publish-preflight.sh"), "--render", mode).CombinedOutput()
+	if err != nil {
+		t.Fatalf("render %s: %v %s", mode, err, raw)
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+// Exercise the reviewed activation, not a second hand-written publication
+// policy. Only the disposable binding IDs and timeout boundary cases differ.
 func stagePublicationFleet(t *testing.T) stagedFleet {
 	t.Helper()
-	_, source, home, registry := cutoverFixture(t, true)
+	_, _, home, registry := cutoverFixture(t, true)
 	t.Setenv("HOME", home)
 	f := stagedFleet{home, registry, filepath.Join(home, "stage.json"), filepath.Join(home, "stage.yaml")}
-	cfg := readCutoverFleet(t, source)
+	cfg := renderPublicationFleet(t, "native")
 	for i, item := range cfg["projects"].([]any) {
 		p := item.(map[string]any)
 		id := p["project"].(string)
 		action, publish := stagedActions[id]
-		p["publish"], p["publish_locked"], p["local_merge"], p["scope_mode"] = publish, !publish, false, "strict"
+		if p["publish"] != publish || p["local_merge"] != false || p["scope_mode"] != "strict" {
+			t.Fatalf("unsafe activation for %s", id)
+		}
 		if !publish {
+			if p["publish_locked"] != true || id != "personal-intel" && id != "optimization" {
+				t.Fatalf("unknown or unlocked project %s", id)
+			}
 			continue
 		}
-		p["release_binding"], p["smoke_cmd"], p["verify_remote"] = fmt.Sprintf("stage-%d", i), action, true
+		if p["smoke_cmd"] != action || p["verify_remote"] != true || p["release_binding"] == nil {
+			t.Fatalf("missing reviewed publication binding for %s", id)
+		}
+		p["release_binding"] = fmt.Sprintf("stage-%d", i)
 		switch id {
 		case "darkfactory":
 			p["smoke_timeout_seconds"] = 1
@@ -724,6 +746,138 @@ func stagePublicationFleet(t *testing.T) stagedFleet {
 	writeCutoverJSON(t, f.input, cfg)
 	mustGenerateFleet(t, "--input", f.input, "--home", home, "--mkdirs", "--output", f.output)
 	return f
+}
+
+// Construct an offline prior proof from actual eligible seats in the generated
+// pools. Both blind branches and the targeted arbiter must survive re-enrollment.
+func seedPriorFleetProof(t *testing.T, b *book.Book, p engine.Policy) {
+	t.Helper()
+	route := func(role string, except ...string) runtime.Seat {
+		t.Helper()
+		quota := map[string]int{}
+		for _, s := range p.Seats {
+			if s.Eligible(role) && slices.ContainsFunc(p.RoleProviders[role], func(key string) bool { return runtime.MatchesRoleEntry(s, key) }) {
+				quota[s.Provider+"/"+s.Model] = 80
+			}
+		}
+		s, err := runtime.Route(p.Seats, quota, except...)
+		if err != nil {
+			t.Fatalf("no independent %s seat: %v", role, err)
+		}
+		return s
+	}
+	worker := route("worker")
+	critic := route("critic", worker.Family)
+	spec := route("spec_critic", worker.Family, critic.Family)
+	arbiter := route("arbiter", worker.Family, critic.Family)
+	sha := strings.Repeat("a", 40)
+	if err := b.Change(1000, "prior", func(x *book.Tx) error {
+		x.Put(book.Project{ID: p.Project, Slots: 2})
+		x.Put(book.Task{ID: "T01", Project: p.Project, Profile: book.ProfileFeature, RequireSpecReview: true, Role: "worker", Status: "done", SHA: sha})
+		put := func(s runtime.Seat, id, role, verdict, target string, start int64) {
+			x.Put(book.Run{ID: id, Role: role, Task: "T01", SHA: sha, Status: "ok", Provider: s.Provider, Family: s.Family,
+				Model: s.Model, Verdict: verdict, Start: start, End: start + 10, ArbiterTargetRunID: target})
+		}
+		put(worker, "W1", "worker", "DONE", "", 10)
+		put(runtime.Seat{}, "C1", "check", "DONE", "", 20)
+		x.Put(book.Check{ID: "C1", Run: "C1", Path: "l1_cmd", SHA: sha, Passed: 1})
+		put(spec, "A1", "spec_critic", "APPROVE", "", 30)
+		put(critic, "B1", "critic", "DEADLOCK", "", 30)
+		put(arbiter, "D1", "arbiter", "APPROVE", "B1", 40)
+		x.Put(book.Proof{ID: "P1", Task: "T01", SHA: sha, Worker: "W1", L1: "C1", L2Spec: "A1", L2: "B1", Arbiter: "D1",
+			SharedCriticFamily: spec.Family == critic.Family, Hygiene: sha, Files: 1, At: x.At})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFleetActivationProofParity(t *testing.T) {
+	f := stagePublicationFleet(t)
+	api := &stagedAPI{t: t}
+	native := f.load(t, api)
+	for id, c := range native {
+		p := c.policy()
+		for role, want := range map[string]int{"worker": 3, "spec_review": 4, "spec_critic": 4, "critic": 4, "arbiter": 3} {
+			families := map[string]bool{}
+			for _, seat := range p.Seats {
+				for _, entry := range p.RoleProviders[role] {
+					if runtime.MatchesRoleEntry(seat, entry) && seat.Eligible(role) {
+						families[seat.Family] = true
+					}
+				}
+			}
+			if len(families) != want || !families["openai"] || !families["google"] || families["deepseek"] != (role != "arbiter") {
+				t.Fatalf("%s effective %s families: %v", id, role, families)
+			}
+		}
+	}
+	writeCutoverJSON(t, f.input, renderPublicationFleet(t, "rollback"))
+	mustGenerateFleet(t, "--input", f.input, "--home", f.home, "--output", f.output)
+	rollback := f.load(t, api)
+	b, err := book.Open(filepath.Join(f.home, "book", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	seedPriorFleetProof(t, b, native["agent-catalog"].policy())
+	before, err := b.View(0)
+	if err != nil || checkBookProofs(before) != nil || len(before.Proofs) == 0 || before.Proofs["P1"].SharedCriticFamily {
+		t.Fatal("missing prior Green proof with independent critics", err)
+	}
+	apply := func(generation map[string]enrollment, publish bool) {
+		t.Helper()
+		var sites []*site
+		for _, c := range generation {
+			s, err := openSite("portfolio", b, c, f.registry)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.lock.Close()
+			sites = append(sites, s)
+		}
+		if err := enroll(b, sites); err != nil {
+			t.Fatal(err)
+		}
+		state, err := b.View(0)
+		if err != nil || !reflect.DeepEqual(before.Proofs, state.Proofs) || checkBookProofs(state) != nil {
+			t.Fatal("prior proof changed or lost Green after enrollment", err)
+		}
+		for id, p := range state.Projects {
+			if p.Push != (publish && stagedActions[id] != "") {
+				t.Fatalf("unexpected push authority for %s", id)
+			}
+		}
+	}
+	apply(rollback, false)
+	apply(native, true)
+	apply(rollback, false)
+
+	// A legacy quick proof is Green only with Push=false. The actual controller
+	// must refuse before either remote observation or an enrollment write.
+	sha := strings.Repeat("c", 40)
+	if err := b.Change(0, "prior", func(x *book.Tx) error {
+		x.Put(book.Task{ID: "T02", Project: "agent-catalog", Profile: book.ProfileQuick, Role: "worker", Status: "done", SHA: sha})
+		x.Put(book.Run{ID: "W2", Task: "T02", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-helium", Status: "ok", Verdict: "DONE", SHA: sha, Start: 150, End: 160})
+		x.Put(book.Run{ID: "C2", Task: "T02", Role: "check", Status: "ok", Verdict: "DONE", SHA: sha, Start: 160, End: 170})
+		x.Put(book.Check{ID: "C2", Run: "C2", Path: "l1_cmd", SHA: sha, Passed: 1})
+		x.Put(book.Proof{ID: "P2", Task: "T02", SHA: sha, Worker: "W2", L1: "C2", L2Skipped: true, Hygiene: sha, Files: 1, At: 180})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	prior, err := b.View(0)
+	if err != nil || checkBookProofs(prior) != nil {
+		t.Fatal("legacy proof not Green before publication", err)
+	}
+	calls := api.calls
+	_, err = openSite("portfolio", b, native["agent-catalog"], f.registry)
+	if err == nil || !strings.HasPrefix(fault.Text(err, ""), "RELEASE_PROOF_DRIFT · ") || api.calls != calls {
+		t.Fatal("unsafe enrollment not blocked before observation", err)
+	}
+	if after, err := b.View(0); err != nil || after.Seq != prior.Seq || after.Projects["agent-catalog"].Push {
+		t.Fatal("rejected enrollment mutated Book", err)
+	}
 }
 
 func TestFleetPublicationGeneratorRejectsInvalidInput(t *testing.T) {

@@ -2,6 +2,8 @@
 Description=Darkfactory v3 Portfolio Controller (interactive agy -i + agy-persist + strict Project Spaces)
 After=herdr-core.service docker.service network-online.target
 Wants=herdr-core.service docker.service
+StartLimitIntervalSec=10min
+StartLimitBurst=3
 
 [Service]
 Type=simple
@@ -10,10 +12,14 @@ Environment=PATH=%h/.local/bin:%h/.local/go/bin:%h/.local/opt/node24/bin:/usr/lo
 Environment=DOCKER_HOST=unix://%t/docker.sock
 ExecStartPre=/usr/bin/bash %h/projects/darkfactory/v3/ops/cutover/generate-fleet.sh --input %h/projects/darkfactory/v3/ops/cutover/fleet-prod.json --home %h --registry %h/.local/state/herdr-core/default/docs.json --ensure-spaces
 ExecStartPre=/usr/bin/bash %h/projects/darkfactory/v3/ops/cutover/provision-cli-homes.sh %h/projects/darkfactory/v3/ops/cutover/fleet-prod.json %h/.local/state/df3-live/cli
-ExecStart=%h/.local/bin/df3 run --portfolio --fleet %h/.config/df3/fleet-prod.yaml --book %h/.local/state/df3-live/book.db --registry %h/.local/state/herdr-core/default/docs.json
+# Pin the private publish-review.json in an operator-owned Environment= drop-in.
+# No pin, stale YAML, or competing promoter: never start the portfolio.
+ExecStartPre=/usr/bin/bash %h/projects/darkfactory/v3/ops/cutover/publish-preflight.sh --live --unit %n --fleet %h/.config/df3/fleet-prod.yaml --book %h/.local/state/df3-live/book.db --review-sha256 ${DF_PUBLISH_REVIEW_SHA256}
+ExecStart=/usr/bin/flock --nonblock --no-fork %t/df-portfolio.lock %h/.local/bin/dfc run --portfolio --fleet %h/.config/df3/fleet-prod.yaml --book %h/.local/state/df3-live/book.db --registry %h/.local/state/herdr-core/default/docs.json
 Restart=on-failure
 RestartSec=5
 KillMode=mixed
+TimeoutStartSec=5min
 TimeoutStopSec=60
 NoNewPrivileges=true
 StandardOutput=append:%h/.local/state/df3-live/daemon.log
