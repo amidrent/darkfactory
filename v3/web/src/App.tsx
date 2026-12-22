@@ -293,7 +293,9 @@ function Dashboard({
               } else {
                 await client
                   .invalidateQueries({ queryKey: ["state"] }, { throwOnError: true })
-                  .catch(reject);
+                  .catch((err) => {
+                    if (denied(err)) reject();
+                  });
               }
             } else {
               await refresh();

@@ -783,10 +783,7 @@ test("Focus keeps the archive folded and long requests readable above the phone 
   await audit(page);
 });
 
-// Exercise the HTTPS profile with the embedded build and isolated dfc data.
-// This reserved origin is fully intercepted, not a deployment or a login bypass.
-const privateOrigin = "https://owner.invalid";
-async function privateShell(page: Page, request: APIRequestContext) {
+async function liveIncident(request: APIRequestContext) {
   const demo: State = await (await request.get("/api/state?mode=demo")).json();
   const incident = {
     id: "a".repeat(32),
@@ -806,6 +803,14 @@ async function privateShell(page: Page, request: APIRequestContext) {
     as_of_ms: demo.At,
     telemetry_as_of_ms: demo.At,
   };
+  return { state, incident };
+}
+
+// Exercise the HTTPS profile with the embedded build and isolated dfc data.
+// This reserved origin is fully intercepted, not a deployment or a login bypass.
+const privateOrigin = "https://owner.invalid";
+async function privateShell(page: Page, request: APIRequestContext) {
+  const { state, incident } = await liveIncident(request);
   await page.addInitScript(() => sessionStorage.setItem("df_owner_key", "obsolete"));
   const calls: string[] = [];
   page.on("request", (req) => {
@@ -842,6 +847,65 @@ async function privateShell(page: Page, request: APIRequestContext) {
   });
   return { state, incident, calls };
 }
+
+test.describe("owner authority recheck", () => {
+  test.use({ serviceWorkers: "block" });
+
+  for (const profile of ["private", "loopback"]) {
+    test(`${profile}: a 503 after a rejected acknowledgement preserves the session`, async ({
+      page,
+      request,
+    }) => {
+      if (profile === "private") {
+        await privateShell(page, request);
+        await page.goto(privateOrigin);
+      } else {
+        await login(page);
+        const { state } = await liveIncident(request);
+        await page.route("**/api/state?mode=live", (route) =>
+          route.request().headers().authorization === auth
+            ? route.fulfill({ json: state })
+            : failRequest(page, route, 403),
+        );
+        await page.route("**/api/events?mode=live", (route) =>
+          route.fulfill({ contentType: "text/event-stream", body: ": closed\n\n" }),
+        );
+        await page.goto("/?mode=live");
+      }
+      const ack = page.getByRole("button", { name: /^Подтвердить получение:/ });
+      await expect(ack).toBeEnabled();
+      const calls: string[] = [];
+      page.on("request", (req) => {
+        const { pathname, search } = new URL(req.url());
+        if (pathname === "/api/incidents/ack" || pathname === "/api/state")
+          calls.push(`${req.method()} ${pathname}${search}`);
+      });
+      await page.route("**/api/incidents/ack", (route) => failRequest(page, route, 403), {
+        times: 1,
+      });
+      await page.route("**/api/state?mode=live", (route) => failRequest(page, route, 503), {
+        times: 1,
+      });
+      await ack.click();
+      await expect(page.locator(".banner")).toContainText("Не удалось обновить данные");
+      await expect(page.getByLabel("DF_OWNER_KEY")).toHaveCount(0);
+      await expect(page.getByRole("heading", { name: "Нет доступа" })).toHaveCount(0);
+      await expect(ack).toHaveCount(0);
+      if (profile === "loopback") {
+        expect(
+          await page.evaluate((k) => sessionStorage.getItem("df_owner_key") === k, key),
+        ).toBe(true);
+      }
+      await page.getByRole("button", { name: "Повторить" }).click();
+      await expect(ack).toBeEnabled();
+      expect(calls).toEqual([
+        "POST /api/incidents/ack",
+        "GET /api/state?mode=live",
+        "GET /api/state?mode=live",
+      ]);
+    });
+  }
+});
 
 test.describe("private owner", () => {
   test.use({ serviceWorkers: "block" });
