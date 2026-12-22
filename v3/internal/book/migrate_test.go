@@ -2,8 +2,10 @@ package book
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -327,5 +329,380 @@ func TestMigrationAllTelemetryIsOneReceipt(t *testing.T) {
 	r, err := Migrate(t.Context(), o)
 	if err != nil || r.NewSeq != 1 || r.KeptRows != 0 || r.DroppedTelemetryRows != 1 || r.SplitMembers != 0 || r.Eligible["heartbeats"] != 1 {
 		t.Fatalf("%+v: %v", r, err)
+	}
+}
+
+// testTelemetryStore mirrors the strict monotonicity and input validation of
+// internal/telemetry.Store and materializes a minimal closed telemetry image so
+// Migrate's --write path can run its durable verification gate.
+type testTelemetryStore struct {
+	path, generation string
+	closed           bool
+	samplesHigh      map[string]int64
+	samples          []Sample
+	pulseHigh        map[string]int64
+	pulseRows        []testCounterRow
+	leaseHigh        map[string]int64
+	leaseRows        []testCounterRow
+	tickHigh         map[string]int64
+	tickRows         []testTickRow
+	subsHigh         map[string]int64
+	subRows          map[string]testTelemetryRow
+	quotaMax         map[string]int64
+	quotaBuckets     map[testQuotaKey]testTelemetryRow
+	quotaRows        map[string]testTelemetryRow
+}
+
+type testCounterRow struct {
+	key string
+	at  int64
+}
+
+type testTickRow struct {
+	project  string
+	at, live int64
+}
+
+type testTelemetryRow struct {
+	at     int64
+	value  int
+	status string
+}
+
+type testQuotaKey struct {
+	seat   string
+	bucket int64
+}
+
+func newTestTelemetryStore(path, generation string) *testTelemetryStore {
+	return &testTelemetryStore{
+		path: path, generation: generation,
+		samplesHigh: map[string]int64{}, pulseHigh: map[string]int64{}, leaseHigh: map[string]int64{}, tickHigh: map[string]int64{},
+		subsHigh: map[string]int64{}, subRows: map[string]testTelemetryRow{},
+		quotaMax: map[string]int64{}, quotaBuckets: map[testQuotaKey]testTelemetryRow{}, quotaRows: map[string]testTelemetryRow{},
+	}
+}
+
+func (t *testTelemetryStore) PutSamples(_ context.Context, vs []Sample) error {
+	if len(vs) == 0 || len(vs) > 64 {
+		return errors.New("invalid sample batch size")
+	}
+	last := map[string]int64{}
+	for _, v := range vs {
+		if !validMigrationSample(v) {
+			return errors.New("invalid sample")
+		}
+		if prev, ok := last[v.Machine]; ok && v.At <= prev {
+			return errors.New("duplicate or reordered batch sample")
+		}
+		last[v.Machine] = v.At
+	}
+	for _, v := range vs {
+		if prev, ok := t.samplesHigh[v.Machine]; ok && v.At <= prev {
+			return errors.New("duplicate or stale sample")
+		}
+		t.samplesHigh[v.Machine] = v.At
+		t.samples = append(t.samples, cloneSample(v))
+	}
+	return nil
+}
+
+func (t *testTelemetryStore) AddHeartbeat(_ context.Context, project string, atMs int64) error {
+	if !validMigrationProject(project) || atMs < 0 || atMs > migrationMaxTimestamp {
+		return errors.New("invalid heartbeat")
+	}
+	if prev, ok := t.pulseHigh[project]; ok && atMs <= prev {
+		return errors.New("duplicate or stale counter observation")
+	}
+	t.pulseHigh[project] = atMs
+	t.pulseRows = append(t.pulseRows, testCounterRow{project, atMs})
+	return nil
+}
+
+func (t *testTelemetryStore) AddLeaseHeartbeat(_ context.Context, leaseRef string, atMs int64) error {
+	if !validMigrationLeaseRef(leaseRef) || atMs < 0 || atMs > migrationMaxTimestamp {
+		return errors.New("invalid lease heartbeat")
+	}
+	if prev, ok := t.leaseHigh[leaseRef]; ok && atMs <= prev {
+		return errors.New("duplicate or stale counter observation")
+	}
+	t.leaseHigh[leaseRef] = atMs
+	t.leaseRows = append(t.leaseRows, testCounterRow{leaseRef, atMs})
+	return nil
+}
+
+func (t *testTelemetryStore) AddReconcileTick(_ context.Context, project string, atMs, live int64) error {
+	if !validMigrationProject(project) || atMs < 0 || atMs > migrationMaxTimestamp || live < 0 || live > migrationMaxTimestamp {
+		return errors.New("invalid reconcile tick")
+	}
+	if prev, ok := t.tickHigh[project]; ok && atMs <= prev {
+		return errors.New("duplicate or stale reconcile tick")
+	}
+	t.tickHigh[project] = atMs
+	t.tickRows = append(t.tickRows, testTickRow{project, atMs, live})
+	return nil
+}
+
+func (t *testTelemetryStore) PutQuotaSnapshot(_ context.Context, seat string, atMs int64, remaining *int, status string) error {
+	if !validMigrationSeat(seat) || atMs < 0 || atMs > migrationMaxTimestamp || remaining == nil || *remaining < 0 || *remaining > 100 || !validMigrationStatus(status) {
+		return errors.New("invalid quota snapshot")
+	}
+	if prev, ok := t.quotaMax[seat]; ok && atMs <= prev {
+		return errors.New("duplicate or stale quota snapshot")
+	}
+	t.quotaMax[seat] = atMs
+	row := testTelemetryRow{atMs, *remaining, status}
+	t.quotaBuckets[testQuotaKey{seat, atMs / 300000 * 300000}] = row
+	t.quotaRows[seat] = row
+	return nil
+}
+
+func (t *testTelemetryStore) PutSubscription(_ context.Context, seat string, atMs int64, remaining *int, status string, mac []byte) error {
+	if !validMigrationSeat(seat) || atMs < 0 || atMs > migrationMaxTimestamp || remaining == nil || *remaining < 0 || *remaining > 100 || !validMigrationStatus(status) || len(mac) != 32 {
+		return errors.New("invalid subscription")
+	}
+	if prev, ok := t.subsHigh[seat]; ok && atMs <= prev {
+		return errors.New("duplicate or stale subscription")
+	}
+	t.subsHigh[seat] = atMs
+	t.subRows[seat] = testTelemetryRow{atMs, *remaining, status}
+	return nil
+}
+
+func (t *testTelemetryStore) Maintain(context.Context) error { return nil }
+
+func (t *testTelemetryStore) Close() error {
+	if t.closed {
+		return nil
+	}
+	t.closed = true
+	f, err := os.OpenFile(t.path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	db, err := sql.Open("sqlite", "file:"+t.path+"?mode=rw")
+	if err != nil {
+		return err
+	}
+	db.SetMaxOpenConns(1)
+	exec := func(q string, args ...any) error {
+		_, err := db.Exec(q, args...)
+		return err
+	}
+	for _, q := range []string{
+		`PRAGMA journal_mode=WAL`,
+		`PRAGMA user_version=1`,
+		`CREATE TABLE telemetry_meta(singleton INTEGER PRIMARY KEY, generation TEXT NOT NULL, lost INTEGER NOT NULL)`,
+		`CREATE TABLE samples(machine TEXT, bucket_ms INTEGER, step_ms INTEGER, at_ms INTEGER, n INTEGER, role TEXT, online INTEGER, heartbeat_ms INTEGER, total_mib INTEGER, free_mib INTEGER, cpu REAL, load REAL, disk REAL, other REAL, runs_json TEXT)`,
+		`CREATE TABLE heartbeats(project TEXT, bucket_ms INTEGER, at_ms INTEGER, n INTEGER)`,
+		`CREATE TABLE lease_heartbeats(lease_ref TEXT, bucket_ms INTEGER, at_ms INTEGER, n INTEGER)`,
+		`CREATE TABLE reconcile_ticks(project TEXT, bucket_ms INTEGER, at_ms INTEGER, n INTEGER, live INTEGER)`,
+		`CREATE TABLE subscriptions(seat TEXT PRIMARY KEY, at_ms INTEGER, remaining INTEGER, status TEXT, mac BLOB)`,
+		`CREATE TABLE quota_snapshots(seat TEXT, bucket_ms INTEGER, at_ms INTEGER, remaining INTEGER, status TEXT)`,
+	} {
+		if err := exec(q); err != nil {
+			_ = db.Close()
+			return err
+		}
+	}
+	fail := func(err error) error { _ = db.Close(); return err }
+	if err := exec(`INSERT INTO telemetry_meta(singleton,generation,lost) VALUES(1,?,0)`, t.generation); err != nil {
+		return fail(err)
+	}
+	for _, v := range t.samples {
+		if err := exec(`INSERT INTO samples(machine,at_ms,n) VALUES(?,?,1)`, v.Machine, v.At); err != nil {
+			return fail(err)
+		}
+	}
+	for _, r := range t.pulseRows {
+		if err := exec(`INSERT INTO heartbeats(project,at_ms,n) VALUES(?,?,1)`, r.key, r.at); err != nil {
+			return fail(err)
+		}
+	}
+	for _, r := range t.leaseRows {
+		if err := exec(`INSERT INTO lease_heartbeats(lease_ref,at_ms,n) VALUES(?,?,1)`, r.key, r.at); err != nil {
+			return fail(err)
+		}
+	}
+	for _, r := range t.tickRows {
+		if err := exec(`INSERT INTO reconcile_ticks(project,at_ms,n,live) VALUES(?,?,1,?)`, r.project, r.at, r.live); err != nil {
+			return fail(err)
+		}
+	}
+	for seat, r := range t.subRows {
+		if err := exec(`INSERT INTO subscriptions(seat,at_ms,remaining,status,mac) VALUES(?,?,?,?,?)`, seat, r.at, r.value, r.status, make([]byte, 32)); err != nil {
+			return fail(err)
+		}
+	}
+	for k, r := range t.quotaBuckets {
+		if err := exec(`INSERT INTO quota_snapshots(seat,bucket_ms,at_ms,remaining,status) VALUES(?,?,?,?,?)`, k.seat, k.bucket, r.at, r.value, r.status); err != nil {
+			return fail(err)
+		}
+	}
+	if err := exec(`PRAGMA main.wal_checkpoint(TRUNCATE)`); err != nil {
+		return fail(err)
+	}
+	if err := db.Close(); err != nil {
+		return err
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := os.Remove(t.path + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return os.Chmod(t.path, 0600)
+}
+
+func migrationTestOptions(path string, write bool, open func(string, string, time.Time) (MigrationStore, error)) MigrationOptions {
+	o := dryOptions(path)
+	o.DecisionSHA256 = func(State, Queue) (string, error) { return strings.Repeat("a", 64), nil }
+	o.CheckEquality = func(State, State) error { return nil }
+	o.DryRun, o.Write = !write, write
+	if write {
+		o.OpenStore = open
+	}
+	return o
+}
+
+func TestMigrationDeduplicatesCrossTransactionTelemetry(t *testing.T) {
+	b, path := openTestBook(t)
+	now := time.Now().UnixMilli()
+	base := now - 10*60*1000
+	t0 := base + 10_000
+	const project, seat, machine = "agent-catalog", "agy/gemini-4-neon", "lab"
+	sub := Signal{ID: "subscription:" + seat, Kind: "subscription", At: t0, Ref: "80"}
+	pulse := Signal{ID: "pulse:" + project, Kind: "pulse", At: t0}
+	sample := Sample{ID: "s1", Machine: machine, Role: "worker", Total: 2048, Free: 1024, At: t0}
+	if err := b.Change(base+1000, "heartbeat", func(x *Tx) error { x.Put(sub); x.Put(pulse); x.Put(sample); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Change(base+2000, "heartbeat", func(x *Tx) error { x.Put(sub); x.Put(pulse); x.Put(sample); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	staleSub := sub
+	staleSub.At, staleSub.Ref = t0-1000, "90"
+	stalePulse := pulse
+	stalePulse.At = t0 - 1000
+	staleSample := sample
+	staleSample.ID, staleSample.At = "s0", t0-1000
+	if err := b.Change(base+3000, "heartbeat", func(x *Tx) error { x.Put(staleSub); x.Put(stalePulse); x.Put(staleSample); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	queue := func(id string, at int64, pct int) Queue {
+		return Queue{ID: id, At: at, Expected: "T", Chosen: "T", Quota: map[string]int{seat: pct}}
+	}
+	if err := b.Change(base+4000, "dispatch", func(x *Tx) error { x.Put(queue("q1", t0+1000, 70)); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Change(base+5000, "dispatch", func(x *Tx) error { x.Put(queue("q2", t0+1000, 70)); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Change(base+6000, "dispatch", func(x *Tx) error { x.Put(queue("q3", t0+500, 40)); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	newerSub := sub
+	newerSub.At, newerSub.Ref = t0+2000, "42"
+	newerPulse := pulse
+	newerPulse.At = t0 + 2000
+	newerSample := sample
+	newerSample.At = t0 + 2000
+	if err := b.Change(base+7000, "heartbeat", func(x *Tx) error { x.Put(newerSub); x.Put(newerPulse); x.Put(newerSample); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	b.Close()
+
+	plan, err := Migrate(t.Context(), migrationTestOptions(path, false, nil))
+	if err != nil {
+		t.Fatalf("dry-run: %v", err)
+	}
+	want := map[string]int{"subscriptions": 2, "quota_snapshots": 3, "heartbeats": 2, "samples": 2}
+	if !reflect.DeepEqual(plan.Eligible, want) {
+		t.Fatalf("dry-run eligible: %v, want %v", plan.Eligible, want)
+	}
+	var opened *testTelemetryStore
+	result, err := Migrate(t.Context(), migrationTestOptions(path, true, func(p, generation string, _ time.Time) (MigrationStore, error) {
+		opened = newTestTelemetryStore(p, generation)
+		return opened, nil
+	}))
+	if err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if !reflect.DeepEqual(plan.Eligible, result.Eligible) || result.Eligible["subscriptions"] != 2 || result.Eligible["quota_snapshots"] != 3 || result.Eligible["heartbeats"] != 2 || result.Eligible["samples"] != 2 {
+		t.Fatalf("eligible mismatch: dry=%v write=%v", plan.Eligible, result.Eligible)
+	}
+	if opened == nil || len(opened.subRows) != 1 || opened.subRows[seat] != (testTelemetryRow{t0 + 2000, 42, "unverified"}) {
+		t.Fatalf("latest subscription: %+v", opened)
+	}
+	if len(opened.quotaRows) != 1 || opened.quotaRows[seat] != (testTelemetryRow{t0 + 2000, 42, "unverified"}) {
+		t.Fatalf("latest quota snapshot: %+v", opened.quotaRows)
+	}
+	if len(opened.pulseRows) != 2 || opened.pulseRows[len(opened.pulseRows)-1] != (testCounterRow{project, t0 + 2000}) {
+		t.Fatalf("heartbeats: %+v", opened.pulseRows)
+	}
+	if len(opened.samples) != 2 || opened.samples[len(opened.samples)-1].At != t0+2000 {
+		t.Fatalf("samples: %+v", opened.samples)
+	}
+}
+
+func TestMigrationDryRunWriteValidationParity(t *testing.T) {
+	now := time.Now().UnixMilli()
+	base := now - 10*60*1000
+	t0 := base + 10_000
+	for _, tc := range []struct {
+		name string
+		put  func(*Tx) error
+	}{
+		{"conflicting subscription same ms", func(x *Tx) error {
+			x.Put(Signal{ID: "subscription:agy/gemini-4-neon", Kind: "subscription", At: t0, Ref: "75"})
+			return nil
+		}},
+		{"invalid subscription seat", func(x *Tx) error {
+			x.Put(Signal{ID: "subscription:bad/seat/extra", Kind: "subscription", At: t0, Ref: "50"})
+			return nil
+		}},
+		{"invalid heartbeat project", func(x *Tx) error {
+			x.Put(Signal{ID: "pulse:bad project", Kind: "pulse", At: t0})
+			return nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, path := openTestBook(t)
+			if err := b.Change(base+1000, "subscription", func(x *Tx) error {
+				if tc.name == "conflicting subscription same ms" {
+					x.Put(Signal{ID: "subscription:agy/gemini-4-neon", Kind: "subscription", At: t0, Ref: "80"})
+					return nil
+				}
+				return tc.put(x)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "conflicting subscription same ms" {
+				if err := b.Change(base+2000, "subscription", func(x *Tx) error { return tc.put(x) }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			b.Close()
+			dry, dryErr := Migrate(t.Context(), migrationTestOptions(path, false, nil))
+			if !errors.Is(dryErr, ErrBookReduce) || dry.OK {
+				t.Fatalf("dry-run: ok=%v err=%v", dry.OK, dryErr)
+			}
+			var opened *testTelemetryStore
+			write, writeErr := Migrate(t.Context(), migrationTestOptions(path, true, func(p, generation string, _ time.Time) (MigrationStore, error) {
+				opened = newTestTelemetryStore(p, generation)
+				return opened, nil
+			}))
+			if !errors.Is(writeErr, ErrBookReduce) || write.OK {
+				t.Fatalf("write: ok=%v err=%v", write.OK, writeErr)
+			}
+			if dryErr.Error() != writeErr.Error() {
+				t.Fatalf("error mismatch: dry=%q write=%q", dryErr, writeErr)
+			}
+			if _, err := Verify(path); err != nil {
+				t.Fatalf("source damaged: %v", err)
+			}
+		})
 	}
 }

@@ -133,6 +133,15 @@ type migrationStream struct {
 	store            MigrationStore
 	now              int64
 	samples          []Sample
+	// High-water marks replicate the telemetry store's strict monotonicity
+	// across transactions in BOTH --dry-run and --write. A duplicate or stale
+	// observation is skipped; a conflicting same-millisecond value is rejected.
+	samplesHigh map[string]Sample
+	pulseHigh   map[string]int64
+	leaseHigh   map[string]int64
+	tickHigh    map[string]int64
+	subHigh     map[string]quotaSeed
+	quotaHigh   map[string]quotaSeed
 }
 
 func (s *migrationStream) checkSource() error {
@@ -145,16 +154,91 @@ func (s *migrationStream) checkSource() error {
 	return nil
 }
 
-func (s *migrationStream) eligible(series string, at int64) bool {
-	if at <= 0 || at > s.now || at < s.now-(14*24*time.Hour).Milliseconds() {
+func (s *migrationStream) eligible(at int64) bool {
+	return at > 0 && at <= s.now && at >= s.now-(14*24*time.Hour).Milliseconds()
+}
+
+const (
+	migrationMaxTimestamp = int64(1) << 62
+	migrationMaxTotalMiB  = int64(1) << 40
+	migrationMaxRuns      = 64
+	migrationMaxRunsJSON  = 16 << 10
+)
+
+// These validators mirror internal/telemetry.Store exactly so --dry-run never
+// accepts an observation that --write would reject. book cannot import
+// telemetry (telemetry imports book), hence the local definitions.
+var (
+	migrationProjectID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+	migrationSeatID    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,63})?$`)
+	migrationStatusID  = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.:-]{0,63}$`)
+	migrationEntityID  = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+)
+
+func validMigrationProject(project string) bool { return migrationProjectID.MatchString(project) }
+
+func validMigrationSeat(seat string) bool {
+	return migrationSeatID.MatchString(seat) && !strings.Contains(seat, "..") && !strings.HasSuffix(seat, ".")
+}
+
+func validMigrationStatus(status string) bool { return migrationStatusID.MatchString(status) }
+
+func validMigrationLeaseRef(ref string) bool {
+	if len(ref) != 64 {
 		return false
 	}
-	s.result.Eligible[series]++
-	return s.store != nil
+	for i := 0; i < len(ref); i++ {
+		c := ref[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func migrationFinite(v, lo, hi float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= lo && v <= hi
+}
+
+func validMigrationSample(v Sample) bool {
+	if !migrationEntityID.MatchString(v.Machine) || !migrationEntityID.MatchString(v.Role) {
+		return false
+	}
+	if v.At < 0 || v.At > migrationMaxTimestamp || v.Heartbeat < 0 || v.Heartbeat > migrationMaxTimestamp {
+		return false
+	}
+	if v.Total <= 0 || v.Total > migrationMaxTotalMiB || v.Free < 0 || v.Free > v.Total {
+		return false
+	}
+	if !migrationFinite(v.CPU, 0, 100) || !migrationFinite(v.Disk, 0, 100) || !migrationFinite(v.Other, 0, 100) || v.Other > v.CPU {
+		return false
+	}
+	if !migrationFinite(v.Load, 0, 1e9) || len(v.Runs) > migrationMaxRuns {
+		return false
+	}
+	for id, u := range v.Runs {
+		if !migrationEntityID.MatchString(id) || !migrationFinite(u.CPU, 0, 100) || u.MiB < 0 || u.MiB > migrationMaxTotalMiB {
+			return false
+		}
+	}
+	if len(v.Runs) != 0 {
+		raw, err := json.Marshal(v.Runs)
+		if err != nil || len(raw) > migrationMaxRunsJSON {
+			return false
+		}
+	}
+	return true
+}
+
+func sameMigrationSample(a, b Sample) bool {
+	return a.Machine == b.Machine && a.Role == b.Role && a.At == b.At && a.Heartbeat == b.Heartbeat &&
+		a.Total == b.Total && a.Free == b.Free && a.Online == b.Online &&
+		a.CPU == b.CPU && a.Load == b.Load && a.Disk == b.Disk && a.Other == b.Other &&
+		maps.EqualFunc(a.Runs, b.Runs, func(x, y Usage) bool { return x == y })
 }
 
 func (s *migrationStream) flushSamples(ctx context.Context) error {
-	if len(s.samples) == 0 {
+	if len(s.samples) == 0 || s.store == nil {
 		return nil
 	}
 	if err := s.store.PutSamples(ctx, s.samples); err != nil {
@@ -164,6 +248,32 @@ func (s *migrationStream) flushSamples(ctx context.Context) error {
 	// Never accumulate fourteen days of raw rows ahead of downsampling.
 	if s.result.Eligible["samples"]%1024 == 0 {
 		return s.store.Maintain(ctx)
+	}
+	return nil
+}
+
+func (s *migrationStream) sample(ctx context.Context, v Sample) error {
+	if !validMigrationSample(v) {
+		return ErrBookReduce
+	}
+	if prev, ok := s.samplesHigh[v.Machine]; ok {
+		if v.At < prev.At {
+			return nil
+		}
+		if v.At == prev.At {
+			if !sameMigrationSample(prev, v) {
+				return ErrBookReduce
+			}
+			return nil
+		}
+	}
+	s.samplesHigh[v.Machine] = cloneSample(v)
+	s.result.Eligible["samples"]++
+	if s.store != nil {
+		s.samples = append(s.samples, v)
+		if len(s.samples) >= 32 {
+			return s.flushSamples(ctx)
+		}
 	}
 	return nil
 }
@@ -185,8 +295,17 @@ func (s *migrationStream) signal(ctx context.Context, id string, v Signal, quota
 		if v.At <= 0 || v.Ref != "" {
 			return false, ErrBookReduce
 		}
-		if s.eligible("heartbeats", v.At) {
-			err = s.store.AddHeartbeat(ctx, key, v.At)
+		if s.eligible(v.At) {
+			if !validMigrationProject(key) {
+				return false, ErrBookReduce
+			}
+			if prev, ok := s.pulseHigh[key]; !ok || v.At > prev {
+				s.pulseHigh[key] = v.At
+				s.result.Eligible["heartbeats"]++
+				if s.store != nil {
+					err = s.store.AddHeartbeat(ctx, key, v.At)
+				}
+			}
 		}
 		return true, err
 	case "quota", "subscription":
@@ -201,10 +320,29 @@ func (s *migrationStream) signal(ctx context.Context, id string, v Signal, quota
 		}
 		quota[key] = quotaSeed{v.At, pct, "unverified"}
 		if v.Kind == "subscription" {
-			if s.eligible("subscriptions", v.At) {
-				// The Store requires 32 bytes. Neither this sentinel nor the
-				// status can pass VerifiedSubscriptions, even with a host key.
-				err = s.store.PutSubscription(ctx, key, v.At, &pct, "unverified", make([]byte, sha256.Size))
+			if s.eligible(v.At) {
+				if !validMigrationSeat(key) {
+					return false, ErrBookReduce
+				}
+				seed := quotaSeed{v.At, pct, "unverified"}
+				if prev, ok := s.subHigh[key]; ok {
+					if v.At < prev.at {
+						return true, nil
+					}
+					if v.At == prev.at {
+						if prev.value == seed.value && prev.status == seed.status {
+							return true, nil
+						}
+						return false, ErrBookReduce
+					}
+				}
+				s.subHigh[key] = seed
+				s.result.Eligible["subscriptions"]++
+				if s.store != nil {
+					// The Store requires 32 bytes. Neither this sentinel nor the
+					// status can pass VerifiedSubscriptions, even with a host key.
+					err = s.store.PutSubscription(ctx, key, v.At, &pct, "unverified", make([]byte, sha256.Size))
+				}
 			}
 			return true, err
 		}
@@ -244,9 +382,18 @@ func (s *migrationStream) lease(ctx context.Context, m Mark, id string, v Lease,
 			if _, ok := s.renewals[id]; !ok {
 				s.renewals[id] = deadline
 			}
-			if s.eligible("lease_heartbeats", m.At) {
+			if s.eligible(m.At) {
 				ref := fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "%q:%q", id, v.Token)))
-				return true, s.store.AddLeaseHeartbeat(ctx, ref, m.At)
+				if !validMigrationLeaseRef(ref) {
+					return false, ErrBookReduce
+				}
+				if prev, ok := s.leaseHigh[ref]; !ok || m.At > prev {
+					s.leaseHigh[ref] = m.At
+					s.result.Eligible["lease_heartbeats"]++
+					if s.store != nil {
+						return true, s.store.AddLeaseHeartbeat(ctx, ref, m.At)
+					}
+				}
 			}
 			return true, nil
 		}
@@ -351,11 +498,8 @@ func (s *migrationStream) split(ctx context.Context, m Mark, typ string, p []byt
 				if v.Machine == "" || v.At <= 0 {
 					return m, typ, nil, ErrBookReduce
 				}
-				if s.eligible("samples", v.At) {
-					s.samples = append(s.samples, v)
-					if len(s.samples) == 32 {
-						err = s.flushSamples(ctx)
-					}
+				if s.eligible(v.At) {
+					err = s.sample(ctx, v)
 				}
 				drop = true
 			case "Signals":
@@ -400,7 +544,18 @@ func (s *migrationStream) split(ctx context.Context, m Mark, typ string, p []byt
 		return m, typ, nil, ErrBookReduce
 	}
 	for _, project := range slices.Sorted(maps.Keys(ticks)) {
-		if s.eligible("reconcile_ticks", m.At) {
+		if !s.eligible(m.At) {
+			continue
+		}
+		if !validMigrationProject(project) || ticks[project] < 0 || ticks[project] > migrationMaxTimestamp {
+			return m, typ, nil, ErrBookReduce
+		}
+		if prev, ok := s.tickHigh[project]; ok && m.At <= prev {
+			continue
+		}
+		s.tickHigh[project] = m.At
+		s.result.Eligible["reconcile_ticks"]++
+		if s.store != nil {
 			if err := s.store.AddReconcileTick(ctx, project, m.At, ticks[project]); err != nil {
 				return m, typ, nil, err
 			}
@@ -408,7 +563,26 @@ func (s *migrationStream) split(ctx context.Context, m Mark, typ string, p []byt
 	}
 	for _, seat := range slices.Sorted(maps.Keys(quota)) {
 		v := quota[seat]
-		if s.eligible("quota_snapshots", v.at) {
+		if !s.eligible(v.at) {
+			continue
+		}
+		if !validMigrationSeat(seat) || v.value < 0 || v.value > 100 || !validMigrationStatus(v.status) {
+			return m, typ, nil, ErrBookReduce
+		}
+		if prev, ok := s.quotaHigh[seat]; ok {
+			if v.at < prev.at {
+				continue
+			}
+			if v.at == prev.at {
+				if prev.value == v.value && prev.status == v.status {
+					continue
+				}
+				return m, typ, nil, ErrBookReduce
+			}
+		}
+		s.quotaHigh[seat] = v
+		s.result.Eligible["quota_snapshots"]++
+		if s.store != nil {
 			if err := s.store.PutQuotaSnapshot(ctx, seat, v.at, &v.value, v.status); err != nil {
 				return m, typ, nil, err
 			}
@@ -1532,7 +1706,9 @@ func Migrate(ctx context.Context, o MigrationOptions) (MigrationResult, error) {
 	out = MigrationResult{DryRun: o.DryRun, Quiescent: ready, SourceSeq: original.Seq, SourceHeadSHA256: original.HeadSHA256, Proofs: original.Proofs,
 		PolicyVersion: migrationPolicy, Members: map[string]int{}, Eligible: map[string]int{},
 		Equality: []string{"Projects", "Requests", "Tasks", "Words", "Questions", "Decisions", "Runs", "Checks", "Proofs", "SpecReviews", "TrackRuns", "Signals", "Leases", "Changes", "prefixes", "scorecard", "release.Green", "integrity_check", "chain", "book_state"}}
-	s := migrationStream{opt: o, result: &out, dirID: fence.id, pin: pin, now: time.Now().UnixMilli(), renewals: map[string]int64{}, probes: map[string]int64{}}
+	s := migrationStream{opt: o, result: &out, dirID: fence.id, pin: pin, now: time.Now().UnixMilli(), renewals: map[string]int64{}, probes: map[string]int64{},
+		samplesHigh: map[string]Sample{}, pulseHigh: map[string]int64{}, leaseHigh: map[string]int64{}, tickHigh: map[string]int64{},
+		subHigh: map[string]quotaSeed{}, quotaHigh: map[string]quotaSeed{}}
 	if err := s.checkSource(); err != nil {
 		return out, err
 	}
