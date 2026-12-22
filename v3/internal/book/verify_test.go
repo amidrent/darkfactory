@@ -90,6 +90,15 @@ func TestVerifyEmptyBook(t *testing.T) {
 	}
 }
 
+func TestVerifyRejectsMilestoneSourceHeadMismatch(t *testing.T) {
+	b, path := openTestBook(t)
+	seedReplayMilestone(t, b, true)
+	b.Close()
+	if _, err := Verify(path); !errors.Is(err, ErrBookReduce) || !strings.Contains(err.Error(), "milestone source head mismatch at seq 3") {
+		t.Fatalf("expected milestone source head reduction error, got %v", err)
+	}
+}
+
 func TestVerifyDistinguishesPhases(t *testing.T) {
 	t.Run("schema", func(t *testing.T) {
 		b, path := openTestBook(t)

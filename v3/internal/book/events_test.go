@@ -3,7 +3,9 @@ package book
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
 	"df3/internal/notify"
@@ -225,6 +227,109 @@ func requireRejectedByEventReadersAndOpen(t *testing.T, b *Book, path string) {
 	}
 	if _, err := Verify(path); !errors.Is(err, ErrBookReduce) {
 		t.Fatalf("Verify rejected with %v; want ErrBookReduce", err)
+	}
+}
+
+// Sign a complete M1 seal. For the stale case, bind book.verify to the real
+// prefix under an earlier head, so only the chain comparison can reject it.
+func seedReplayMilestone(t *testing.T, b *Book, stale bool) Milestone {
+	t.Helper()
+	hash := func(label string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(label))) }
+	manifest := MilestoneManifest{Phase: "M1", BuildSHA: hash("build")[:40]}
+	if err := b.Change(100, "seed", func(x *Tx) error {
+		for i := range 10 {
+			project, task, id := fmt.Sprintf("project%d", i), fmt.Sprintf("task%d", i), fmt.Sprintf("P%d", i+1)
+			sha := hash(task)[:40]
+			x.Put(Project{ID: project})
+			x.Put(Task{ID: task, Project: project, Status: "done", SHA: sha})
+			x.Put(Proof{ID: id, Task: task, At: x.At, SHA: sha, ManifestSHA256: hash(project)})
+			manifest.ProofIDs = append(manifest.ProofIDs, id)
+			manifest.Artifacts = append(manifest.Artifacts, MilestoneArtifact{
+				Project: project, ProofID: id, SHA: sha, ManifestSHA256: hash(project), Delivery: "native",
+				DiffSHA256: hash(id + "diff"), BeforeSHA256: hash(id + "before"), AfterSHA256: hash(id + "after"),
+				DeliverySHA256: hash(id + "delivery"), RollbackSHA256: hash(id + "rollback"), OwnerSHA256: hash(id + "owner"),
+			})
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	earlier := b.verified.hash
+	if err := appendDoneEvent(b, 1); err != nil {
+		t.Fatal(err)
+	}
+	manifest.ObservedAtMS = b.live.Last + 1
+	manifest.SourceHead = b.verified.hash
+	checksum := b.verified.checksum
+	if stale {
+		manifest.SourceHead = earlier
+		raw, err := marshalProjection(b.live)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checksum = projectionDigest(projectionFormat, b.live.Seq, earlier, b.live.Last, raw)
+	}
+	manifest.Checks = []MilestoneCheck{{Name: "book.verify", Passed: true, SHA256: checksum}}
+	for _, slot := range []string{"hub", "worker", "peer-1", "peer-2"} {
+		manifest.Hosts = append(manifest.Hosts, MilestoneHost{ID: slot, ObservedAt: [2]int64{100, 200}, Units: 2, Timers: 1, SHA256: hash(slot)})
+	}
+	pub, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seal, err := NewMilestone(manifest, fmt.Sprintf("%x", pub), fmt.Sprintf("%x", ed25519.Sign(key, manifest.SigningBytes())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	seal.AtMS = manifest.ObservedAtMS
+	if stale {
+		payload, err := marshalPatch(State{Milestones: map[string]Milestone{seal.ID: seal}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := appendRawEvent(t, b, "book.Milestone", seal.ID, "milestone", payload); !errors.Is(err, ErrDenied) {
+			t.Fatalf("replayFrom accepted stale milestone: %v", err)
+		}
+	} else if err := b.Change(seal.AtMS, "milestone", func(x *Tx) error { x.Put(seal); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	return seal
+}
+
+func TestEventsSinceMilestoneReplayParity(t *testing.T) {
+	t.Run("valid", func(t *testing.T) {
+		b, path := openTestEventsBook(t)
+		seedReplayMilestone(t, b, false)
+		if _, err := b.EventsSince(0, 0, 1); err != nil {
+			t.Fatalf("EventsSince rejected valid milestone: %v", err)
+		}
+		if _, err := Verify(path); err != nil {
+			t.Fatalf("Verify rejected valid milestone: %v", err)
+		}
+	})
+	t.Run("source_head", func(t *testing.T) {
+		b, _ := openTestEventsBook(t)
+		seedReplayMilestone(t, b, true)
+		if _, err := b.EventsSince(0, 0, 1); !errors.Is(err, notify.ErrBookCorrupt) || !strings.Contains(err.Error(), "milestone source head mismatch") {
+			t.Fatalf("expected milestone source head corruption, got %v", err)
+		}
+	})
+	t.Run("milestone_payload_without_mark_or_type", func(t *testing.T) {
+		b, path := openTestEventsBook(t)
+		seal := seedReplayMilestone(t, b, false)
+		tamperLastBookEvent(t, b, Mark{At: seal.AtMS, Kind: "done", ID: "T1"}, "book.Task",
+			State{Milestones: map[string]Milestone{seal.ID: seal}})
+		requireRejectedByEventReadersAndOpen(t, b, path)
+	})
+	for _, tc := range []struct{ typ, kind string }{{"book.Milestone", "done"}, {"book.Task", "milestone"}} {
+		t.Run(tc.typ+"_"+tc.kind, func(t *testing.T) {
+			b, path := openTestEventsBook(t)
+			if err := appendDoneEvent(b, 1); err != nil {
+				t.Fatal(err)
+			}
+			tamperLastBookEvent(t, b, Mark{At: b.live.Last, Kind: tc.kind, ID: "T1"}, tc.typ, State{Tasks: b.live.Tasks})
+			requireRejectedByEventReadersAndOpen(t, b, path)
+		})
 	}
 }
 

@@ -421,6 +421,9 @@ func verifyReplay(ctx context.Context, tx *sql.Tx, receipt *HeadReceipt) (State,
 		if err := reduceEvent(&s, seq, m, typ, p, reduceReplay); err != nil {
 			return State{}, "", verifyError(ErrBookReduce, fmt.Sprintf("event patch cannot be reduced at seq %d", seq))
 		}
+		if typ == "book.Milestone" && s.Milestones[m.ID].SourceHead != prev {
+			return State{}, "", verifyError(ErrBookReduce, fmt.Sprintf("milestone source head mismatch at seq %d", seq))
+		}
 		head = hash
 		if err := verifyPrefix(receipt, s, head); err != nil {
 			return State{}, "", err

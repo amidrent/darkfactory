@@ -1136,6 +1136,7 @@ func (c *eventChain) verify(rows *sql.Rows, expectedSeq int) (sql.RawBytes, erro
 // outside the requested page, but must still verify and apply every patch.
 func (idx *eventsIndex) advance(rows *sql.Rows, project bool) ([]notify.Event, error) {
 	seq := idx.s.Seq + 1
+	prevHead := idx.head
 	p, err := idx.verify(rows, seq)
 	if err != nil {
 		return nil, err
@@ -1161,27 +1162,18 @@ func (idx *eventsIndex) advance(rows *sql.Rows, project bool) ([]notify.Event, e
 			}
 		}
 	}
-	// applyPatch alone cannot verify a receipt's mark, timestamp or exact
-	// predecessor, nor the event/mark binding of release steps and proofs.
-	// Use the canonical reducer for either form of evidence.
-	if len(patch.MigrationReceipts) != 0 || idx.typ == "book.MigrationReceipt" || idx.mark.Kind == "migration_receipt" ||
-		len(patch.ReleaseSteps) != 0 || idx.typ == "book.ReleaseStep" || len(patch.Proofs) != 0 {
-		err = reduceDecoded(&idx.s, seq, idx.mark, idx.typ, raw, patch, reduceReplay)
-	} else {
-		err = applyPatch(&idx.s, patch)
-	}
-	if err != nil {
+	// A later milestone signs the entire prefix, including history, task
+	// transitions and trimming. Even silent rows need canonical reduction.
+	switch err := reduceDecoded(&idx.s, seq, idx.mark, idx.typ, raw, patch, reduceReplay); {
+	case err != nil:
 		return nil, fmt.Errorf("%w: apply seq %d: %v", notify.ErrBookCorrupt, seq, err)
-	}
-	var evts []notify.Event
-	if project && (len(patch.Tasks) > 0 || len(patch.Questions) > 0 || len(patch.SpecReviews) > 0) {
+	case len(patch.Milestones) != 0 || idx.typ == "book.Milestone" || idx.mark.Kind == "milestone":
+		if idx.typ == "book.Milestone" && idx.s.Milestones[idx.mark.ID].SourceHead != prevHead {
+			return nil, fmt.Errorf("%w: apply seq %d: milestone source head mismatch", notify.ErrBookCorrupt, seq)
+		}
+	case project && (len(patch.Tasks) > 0 || len(patch.Questions) > 0 || len(patch.SpecReviews) > 0):
 		txIn := buildTxInput(int64(seq), idx.last, prevExisted, prevStatus, idx.s, patch)
-		evts = notify.ProjectTx(txIn, Sensitive)
+		return notify.ProjectTx(txIn, Sensitive), nil
 	}
-	idx.s.Seq = seq
-	idx.s.Last = idx.last
-	if seq%256 == 0 {
-		trim(idx.s, idx.last)
-	}
-	return evts, nil
+	return nil, nil
 }
