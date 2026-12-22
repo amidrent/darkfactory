@@ -854,6 +854,49 @@ func TestPublicationPrivatePinsAgreeAtBothLayers(t *testing.T) {
 	deny(t)
 }
 
+func TestReleaseTargetPinsRawSiteManifest(t *testing.T) {
+	f := stagePublicationFleet(t)
+	c := f.load(t, &stagedAPI{t: t})["agent-catalog"]
+	p := c.policy()
+	dir := f.dir(p.Project)
+	binding := filepath.Join(dir, "binding.json")
+	revision, primary := filepath.Join(f.home, "revision"), filepath.Join(f.home, "installed-"+p.Project)
+	digest := func(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
+	if err := os.WriteFile(revision, []byte(p.LastVerified+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	b := readCutoverFleet(t, binding)
+	b["artifacts"].(map[string]any)[revision] = digest(p.LastVerified + "\n")
+	writeCutoverJSON(t, binding, b)
+	pipeline, err := c.pipeline(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindingDigest := digest(readCutoverFile(t, binding))
+	base, err := pipeline.Runner.Plan(p.LastVerified)
+	if err != nil || base.ManifestSHA256 != bindingDigest {
+		t.Fatal("baseline must use binding.json without a site manifest", err)
+	}
+	sha := strings.Repeat("a", 40)
+	path := filepath.Join(dir, "site.json")
+	writeCutoverJSON(t, path, map[string]any{
+		"binding_sha256": bindingDigest, "task": "T01", "attempt": "A1", "candidate": sha,
+		"l1_sha256": digest("passed"), "revision": revision, "primary": primary,
+		"artifacts": map[string]string{revision: digest(sha + "\n"), primary: digest("new entry")},
+		"tools":     map[string]string{"observe": digest("observe"), "checks": digest("checks"), p.SmokeCmd: digest(p.SmokeCmd)},
+		"probe":     map[string]string{}, "activation_key": digest("public key"),
+	})
+	// Re-encoding the same JSON would lose the final LF and break activation.
+	raw := readCutoverFile(t, path) + "\n"
+	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	target, err := pipeline.Runner.Plan(sha)
+	if err != nil || target.ManifestSHA256 != digest(raw) {
+		t.Fatal("candidate must pin the exact site.json bytes", err)
+	}
+}
+
 func TestPublicationSmokeHookTimeout(t *testing.T) {
 	f := stagePublicationFleet(t)
 	api := &stagedAPI{t: t}

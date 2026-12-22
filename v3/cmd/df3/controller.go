@@ -256,9 +256,8 @@ func (h hooks) probe(ctx context.Context, name string, args ...string) (string, 
 	return strings.TrimSuffix(string(out), "\n"), err
 }
 
-// The baseline pins in binding.json are not a prediction of what a new
-// build will install. A service-owned target-<S>.json, approved before the
-// first intent, binds the exact same paths to S and the current enrollment.
+// The baseline pins in binding.json describe the current installation.
+// For a candidate, pin the same raw site.json bytes as the native hook.
 func (h hooks) target(sha string) (release.Target, map[string]string, error) {
 	if !release.SHA.MatchString(sha) || !h.pinned() {
 		return release.Target{}, nil, errBinding
@@ -270,7 +269,7 @@ func (h hooks) target(sha string) (release.Target, map[string]string, error) {
 	if sha == b.LastVerified {
 		return t, b.Artifacts, nil
 	}
-	data, err := h.readManifest("target-" + sha + ".json")
+	data, err := h.readManifest("site.json")
 	if err != nil {
 		return release.Target{}, nil, errBinding
 	}

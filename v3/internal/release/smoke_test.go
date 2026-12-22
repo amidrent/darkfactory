@@ -161,36 +161,91 @@ func TestStageReceiptIsNotAnEcho(t *testing.T) {
 	}
 }
 
-func TestInstalledRevisionRequiresEveryApprovedDigest(t *testing.T) {
-	dir := t.TempDir()
-	one, two := filepath.Join(dir, "one"), filepath.Join(dir, "two")
-	plan := Target{Base: strings.Repeat("b", 40), SHA: strings.Repeat("a", 40)}
-	baseline := map[string]string{one: digest([]byte("old")), two: digest([]byte("second"))}
-	target := map[string]string{one: digest([]byte("new")), two: digest([]byte("changed"))}
-	manifest := func(files map[string]string) []byte {
-		b, err := json.Marshal(map[string]any{"sha": plan.SHA, "binding_sha256": targetDigest, "artifacts": files})
+func TestParseTarget(t *testing.T) {
+	const revision, primary = "/installed/revision", "/installed/entry"
+	base, sha := strings.Repeat("b", 40), strings.Repeat("a", 40)
+	baseline := map[string]string{revision: digest([]byte(base + "\n")), primary: digest([]byte("entry"))}
+	target := maps.Clone(baseline)
+	target[revision] = digest([]byte(sha + "\n"))
+	pin := digest([]byte("adapter"))
+	site := map[string]any{
+		"binding_sha256": targetDigest, "task": "T01", "attempt": "A1", "candidate": sha,
+		"l1_sha256": digest([]byte("passed")), "artifacts": target, "revision": revision, "primary": primary,
+		"tools": map[string]string{"observe": pin, "checks": pin, "catalog-read": pin},
+		"probe": map[string]string{}, "activation_key": digest([]byte("public key")),
+	}
+	encode := func(m map[string]any) []byte {
+		t.Helper()
+		b, err := json.Marshal(m)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return b
 	}
-	raw := manifest(target)
-	got, err := ParseTarget(raw, plan.SHA, targetDigest, baseline)
+	raw := encode(site)
+	got, err := ParseTarget(raw, sha, targetDigest, baseline)
 	if err != nil || !maps.Equal(got, target) {
 		t.Fatal("target not pinned", err)
 	}
-	for _, invalid := range [][]byte{
-		manifest(nil), manifest(baseline), manifest(map[string]string{one: target[one]}),
-		manifest(map[string]string{one: target[one], two + ".old": target[two]}),
-		manifest(map[string]string{one: target[one], two: strings.Repeat("0", 64)}),
-		[]byte(strings.Replace(string(raw), plan.SHA, plan.Base, 1)),
-		[]byte(strings.Replace(string(raw), targetDigest, digest(nil), 1)),
-		[]byte(`{"extra":true,` + string(raw[1:])), []byte(`{"sha":"` + plan.SHA + `",` + string(raw[1:])),
-	} {
-		if _, err := ParseTarget(invalid, plan.SHA, targetDigest, baseline); err == nil {
-			t.Fatal("accepted partial, replayed or substituted target")
+	reject := func(name string, data []byte) {
+		t.Helper()
+		if got, err := ParseTarget(data, sha, targetDigest, baseline); !errors.Is(err, book.ErrDenied) || got != nil {
+			t.Errorf("%s: expected target denial, got %v, %v", name, got, err)
 		}
 	}
+	reject("legacy target", encode(map[string]any{"sha": sha, "binding_sha256": targetDigest, "artifacts": target}))
+	reject("extra field", []byte(`{"extra":true,`+string(raw[1:])))
+	reject("case alias", []byte(strings.Replace(string(raw), `"task"`, `"Task"`, 1)))
+	reject("duplicate field", []byte(`{"task":"T01",`+string(raw[1:])))
+	reject("duplicate tool", []byte(strings.Replace(string(raw), `"tools":{`, `"tools":{"checks":null,`, 1)))
+	reject("trailing object", append(raw, '{', '}'))
+	for key := range site {
+		m := maps.Clone(site)
+		delete(m, key)
+		reject("missing "+key, encode(m))
+		m[key] = nil
+		reject("null "+key, encode(m))
+	}
+	for _, tc := range []struct {
+		name, field string
+		value       any
+	}{
+		{"wrong candidate", "candidate", base},
+		{"wrong binding", "binding_sha256", digest(nil)},
+		{"bad L1", "l1_sha256", strings.Repeat("0", 64)},
+		{"empty task", "task", ""},
+		{"empty attempt", "attempt", ""},
+		{"short key", "activation_key", sha},
+		{"non-hex key", "activation_key", strings.Repeat("g", 64)},
+		{"zero key", "activation_key", strings.Repeat("0", 64)},
+		{"same revision and primary", "revision", primary},
+		{"unknown revision", "revision", revision + ".old"},
+		{"unknown primary", "primary", primary + ".old"},
+		{"unchanged", "artifacts", baseline},
+		{"partial", "artifacts", map[string]string{revision: target[revision]}},
+		{"substituted", "artifacts", map[string]string{revision: target[revision], primary + ".old": pin}},
+		{"bad artifact", "artifacts", map[string]string{revision: target[revision], primary: strings.Repeat("0", 64)}},
+		{"missing action", "tools", map[string]string{"observe": pin, "checks": pin}},
+		{"missing observe", "tools", map[string]string{"other": pin, "checks": pin, "catalog-read": pin}},
+		{"missing checks", "tools", map[string]string{"observe": pin, "other": pin, "catalog-read": pin}},
+		{"extra tool", "tools", map[string]string{"observe": pin, "checks": pin, "catalog-read": pin, "extra": pin}},
+		{"bad action", "tools", map[string]string{"observe": pin, "checks": pin, "../probe": pin}},
+		{"bad tool pin", "tools", map[string]string{"observe": pin, "checks": pin, "catalog-read": "bad"}},
+		{"bad probe pin", "probe", map[string]string{"listener": "bad"}},
+		{"not a probe map", "probe", []string{pin}},
+	} {
+		m := maps.Clone(site)
+		m[tc.field] = tc.value
+		reject(tc.name, encode(m))
+	}
+}
+
+func TestObserveInstallationRequiresEveryApprovedDigest(t *testing.T) {
+	dir := t.TempDir()
+	one, two := filepath.Join(dir, "one"), filepath.Join(dir, "two")
+	plan := Target{Base: strings.Repeat("b", 40), SHA: strings.Repeat("a", 40)}
+	baseline := map[string]string{one: digest([]byte("old")), two: digest([]byte("second"))}
+	target := map[string]string{one: digest([]byte("new")), two: digest([]byte("changed"))}
 	write := func(path, data string) {
 		t.Helper()
 		if err := os.WriteFile(path, []byte(data), 0600); err != nil {

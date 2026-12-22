@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -88,24 +89,52 @@ func (t Target) valid() bool {
 		t.SmokeTimeout >= time.Second && t.SmokeTimeout <= 300*time.Second && t.SmokeTimeout%time.Second == 0
 }
 
-// ParseTarget accepts only an independently approved, service-owned manifest
-// for this candidate. Never let a deploy response choose which files to hash.
+var siteID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+
+// ParseTarget accepts only the service-approved D-116 site.json for this
+// candidate. Never let a deploy response choose which files to hash.
 func ParseTarget(raw []byte, sha, bindingDigest string, baseline map[string]string) (map[string]string, error) {
-	var manifest struct {
-		SHA       string            `json:"sha"`
-		Binding   string            `json:"binding_sha256"`
-		Artifacts map[string]string `json:"artifacts"`
+	var binding, task, attempt, candidate, l1, revision, primary, activationKey string
+	var artifacts, tools, probe map[string]string
+	required := map[string]any{
+		"binding_sha256": &binding, "task": &task, "attempt": &attempt, "candidate": &candidate,
+		"l1_sha256": &l1, "artifacts": &artifacts, "revision": &revision, "primary": &primary,
+		"tools": &tools, "probe": &probe, "activation_key": &activationKey,
 	}
 	fields, ok := strict.Object(raw)
-	if !ok || len(fields) != 3 || fields["sha"] == nil || fields["binding_sha256"] == nil || fields["artifacts"] == nil ||
-		json.Unmarshal(raw, &manifest) != nil || !SHA.MatchString(sha) || manifest.SHA != sha ||
-		!validDigest(bindingDigest) || manifest.Binding != bindingDigest || len(manifest.Artifacts) != len(baseline) {
+	if !ok || len(fields) != len(required) {
 		return nil, book.ErrDenied
+	}
+	for name, dst := range required {
+		value := fields[name]
+		if value == nil || string(value) == "null" || json.Unmarshal(value, dst) != nil {
+			return nil, book.ErrDenied
+		}
+	}
+	if !SHA.MatchString(sha) || candidate != sha || !validDigest(bindingDigest) || binding != bindingDigest ||
+		!siteID.MatchString(task) || !siteID.MatchString(attempt) || !validDigest(l1) || !validDigest(activationKey) ||
+		len(artifacts) != len(baseline) || revision == primary || artifacts[revision] == "" || artifacts[primary] == "" {
+		return nil, book.ErrDenied
+	}
+	// The native hook additionally checks the action and probe names against
+	// the enrolled project's registry and verifies the pinned executables.
+	if len(tools) != 3 || tools["observe"] == "" || tools["checks"] == "" {
+		return nil, book.ErrDenied
+	}
+	for name, pin := range tools {
+		if !siteID.MatchString(name) || !validDigest(pin) {
+			return nil, book.ErrDenied
+		}
+	}
+	for _, pin := range probe {
+		if !validDigest(pin) {
+			return nil, book.ErrDenied
+		}
 	}
 	changed := false
 	for path, old := range baseline {
-		next := manifest.Artifacts[path]
-		if !validDigest(old) || !validDigest(next) || !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		next := artifacts[path]
+		if !validDigest(old) || !validDigest(next) || !filepath.IsAbs(path) || filepath.Clean(path) != path || strings.ContainsAny(path, "\x00\r\n\t") {
 			return nil, book.ErrDenied
 		}
 		changed = changed || old != next
@@ -113,7 +142,7 @@ func ParseTarget(raw []byte, sha, bindingDigest string, baseline map[string]stri
 	if !changed { // indistinguishable installations cannot attest a new SHA
 		return nil, book.ErrDenied
 	}
-	return manifest.Artifacts, nil
+	return artifacts, nil
 }
 
 // ObserveInstallation reads all enrolled paths and requires one complete
