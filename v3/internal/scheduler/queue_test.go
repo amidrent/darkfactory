@@ -3,9 +3,11 @@ package scheduler
 import (
 	"crypto/sha256"
 	"df3/internal/book"
+	"df3/internal/release"
 	"fmt"
 	"math"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -57,6 +59,155 @@ func TestRankAndFence(t *testing.T) {
 	x.At = v.Until
 	if Renew(x, v, true) == nil {
 		t.Fatal("stale")
+	}
+}
+
+func recoveryQueue(t *testing.T) book.State {
+	t.Helper()
+	base, sha, revert := strings.Repeat("a", 40), strings.Repeat("b", 40), strings.Repeat("c", 40)
+	manifest := strings.Repeat("d", 64)
+	x := &book.Tx{At: 20}
+	x.Put(book.Project{ID: "agent-catalog", Push: true, Slots: 1})
+	x.Put(book.Request{ID: "R1", Project: "agent-catalog", Status: "active"})
+	x.Put(book.SpecReview{ID: "SR1", Project: "agent-catalog", CaseID: "review", Round: 1, Status: "pass", SpecPath: "spec.md", ManifestSHA256: manifest, At: x.At})
+	x.Put(book.Task{ID: "T01", Request: "R1", Project: "agent-catalog", Role: "release", SHA: sha, Status: "releasing",
+		Profile: book.ProfileFeature, SpecReviewID: "SR1", Stage3Required: true, RequireSpecReview: true, SecurityAudit: true,
+		SpecPath: "spec.md", PlanPath: "plan.md", ReviewMode: "dual", AllowedPaths: []string{"src/a", "src/b"}, DoD: "Repair only the reviewed paths"})
+	p := book.Proof{Task: "T01", AttemptID: "att-root", Branch: "main", Main: base, Base: base, SHA: sha, Hygiene: sha,
+		Worker: "worker", L1: "check", L2: "critic", L2Spec: "spec_critic", SharedCriticFamily: true, Files: 1, ManifestSHA256: manifest}
+	for i, role := range []string{p.Worker, p.L1, p.L2, p.L2Spec} {
+		r := book.Run{ID: role, Task: p.Task, Role: role, Start: int64(i + 1), End: int64(i + 2), AttemptID: p.AttemptID,
+			SHA: sha, ManifestSHA256: manifest, Status: "ok", Verdict: "DONE", Provider: "agy", Family: "google", Model: "gemini-4-neon"}
+		if i >= 2 {
+			r.Verdict, r.Provider, r.Family, r.Model = "APPROVE", "codex", "openai", "gpt-6.3-astra"
+		}
+		x.Put(r)
+	}
+	x.Put(book.Check{ID: p.L1, Run: p.L1, Path: "check", SHA: sha, Passed: 1})
+	next := func() *book.Tx {
+		x = &book.Tx{State: x.State, At: x.At + 1}
+		return x
+	}
+	binding, err := release.AcceptCandidate(next(), p, strings.Repeat("e", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stage := range []string{book.ReleaseMerge, book.ReleasePush, book.ReleaseCI, book.ReleaseDeploy, book.ReleaseCompensate,
+		book.ReleaseRevertFF, book.ReleaseRevertPush, book.ReleaseRestore, book.ReleaseProbe} {
+		intent, err := release.BeginIntent(next(), binding, stage)
+		if err != nil {
+			t.Fatal(stage, err)
+		}
+		e := book.ReleaseEvidence{Outcome: book.ReleaseOK, Observed: intent.Expected, EvidenceSHA256: manifest}
+		switch stage {
+		case book.ReleaseMerge:
+			e.Observed.Local = sha
+		case book.ReleasePush:
+			e.Observed.Remote = sha
+		case book.ReleaseDeploy:
+			e.Outcome, e.FailureCode, e.FailureDigest, e.LogSHA256 = book.ReleaseFailed, "RELEASE_DEPLOY", manifest, manifest
+		case book.ReleaseCompensate:
+			e.TreeEqual, e.RollbackCommit = true, revert
+		case book.ReleaseRevertFF:
+			e.Observed.Local = revert
+		case book.ReleaseRevertPush:
+			e.Observed.Remote = revert
+		}
+		if err := release.RecordEvidence(next(), intent, e); err != nil {
+			t.Fatal(stage, err)
+		}
+	}
+	failed, err := x.ReleaseProof(binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := release.Record(next(), failed); err != nil {
+		t.Fatal(err)
+	}
+	return x.State
+}
+
+func TestProvenRecoveryBindsFailedProofAndReviewedScope(t *testing.T) {
+	limits := Limits{Slots: 1, SlotMiB: 1, FreeMiB: 2}
+	s := recoveryQueue(t)
+	child := s.Tasks["T02"]
+	if rows := Rank(s, limits); len(rows) != 1 || !rows[0].Recovery || rows[0].Blocked != "" || !Proven(s, child) || child.SHA != s.Proofs["P1"].RollbackCommit {
+		t.Fatalf("valid rollback not dispatchable: %+v", rows)
+	}
+	for _, field := range []string{"scope", "both scopes", "order", "profile", "DoD", "security", "review", "spec", "plan", "cutover", "feedback",
+		"digest", "decision S", "parent S", "start S", "start B", "missing R", "duplicate decision", "duplicate child", "dependency"} {
+		t.Run(field, func(t *testing.T) {
+			s := recoveryQueue(t)
+			c, parent, d, p := s.Tasks["T02"], s.Tasks["T01"], s.Decisions["D1"], s.Proofs["P1"]
+			switch field {
+			case "scope":
+				c.AllowedPaths = nil
+			case "both scopes":
+				parent.AllowedPaths, c.AllowedPaths = []string{"src/"}, []string{"src/"}
+			case "order":
+				c.AllowedPaths[0], c.AllowedPaths[1] = c.AllowedPaths[1], c.AllowedPaths[0]
+			case "profile":
+				c.Profile = book.ProfileQuick
+			case "DoD":
+				c.DoD = ""
+			case "security":
+				c.SecurityAudit = false
+			case "review":
+				c.ReviewMode = "code_only"
+			case "spec":
+				c.SpecReviewID = ""
+			case "plan":
+				c.PlanPath = "different.md"
+			case "cutover":
+				c.Stage3Required = false
+			case "feedback":
+				c.Feedback += " extra"
+			case "digest":
+				p.FailureDigest = strings.Repeat("e", 64)
+			case "decision S":
+				d.SHA = c.SHA
+			case "parent S":
+				parent.SHA = c.SHA
+			case "start S":
+				c.SHA = p.SHA
+			case "start B":
+				c.SHA = p.Base
+			case "missing R":
+				p.RollbackCommit = ""
+			case "duplicate decision":
+				s.Decisions["D2"] = book.Decision{ID: "D2", Actor: "recovery", Task: "T03", Failure: p.ID}
+			case "duplicate child":
+				s.Tasks["T03"] = book.Task{ID: "T03", Parent: parent.ID, Role: "recovery"}
+			case "dependency":
+				c.Deps = []string{"T01"}
+			}
+			s.Tasks[c.ID], s.Tasks[parent.ID], s.Decisions[d.ID], s.Proofs[p.ID] = c, parent, d, p
+			if Proven(s, c) || Rank(s, limits)[0].Recovery {
+				t.Fatal("interchangeable recovery grant")
+			}
+		})
+	}
+}
+
+func TestProvenHistoricalRollbackNeverDispatches(t *testing.T) {
+	s := recoveryQueue(t)
+	p, d, c := s.Proofs["P1"], s.Decisions["D1"], s.Tasks["T02"]
+	s.ReleaseSteps = nil
+	p.RollbackCommit, p.FailureDigest, d.Kind, d.Ref = "", "", "", ""
+	c.SHA, c.PinnedMain, c.BaseAfterDeps, c.Feedback = p.SHA, "", "", p.Failed
+	c.Status = "done"
+	s.Proofs[p.ID], s.Decisions[d.ID], s.Tasks[c.ID] = p, d, c
+	if !Proven(s, c) {
+		t.Fatal("historical recovery is no longer readable")
+	}
+	c.Status = "queued"
+	s.Tasks[c.ID] = c
+	limits := Limits{Slots: 1, SlotMiB: 1, FreeMiB: 2}
+	if Proven(s, c) || Rank(s, limits)[0].Blocked != "proof" {
+		t.Fatal("legacy proof cannot grant a lease")
+	}
+	if _, err := Tick(&book.Tx{State: s, At: 100}, limits, c.ID); err != book.ErrDenied {
+		t.Fatal("legacy recovery acquired publication authority")
 	}
 }
 

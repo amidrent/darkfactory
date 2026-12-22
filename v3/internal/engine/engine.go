@@ -90,16 +90,10 @@ func (e *Engine) baseBranch() string {
 // or an eligible FastTrack task (empty SpecPath, non-hardened profile, non-dual review mode).
 func CanExecuteCodeTask(s book.State, t book.Task, cutoverAt int64) bool {
 	if t.Role == "recovery" {
-		if !t.Stage3Required && (cutoverAt <= 0 || t.Created < cutoverAt) {
-			return true
-		}
-		if !scheduler.Proven(s, t) {
-			return false
-		}
-		if parent, ok := s.Tasks[t.Parent]; ok && parent.ID != "" {
-			return CanExecuteCodeTask(s, parent, cutoverAt)
-		}
-		return false
+		// Cutover is evaluated on the reviewed release, not a newly minted
+		// child or a child with its Stage3Required bit cleared.
+		_, ok := release.PendingRecovery(s, t)
+		return ok && CanExecuteCodeTask(s, s.Tasks[t.Parent], cutoverAt)
 	}
 	if !t.Stage3Required && (cutoverAt <= 0 || t.Created < cutoverAt) {
 		return true
@@ -493,6 +487,13 @@ func (a *attempt) change(kind string, finish bool, fn func(*book.Tx) error) erro
 		if g.cancel == nil && v.Until <= x.At {
 			return g.lose(book.ErrDenied)
 		}
+		// Re-read both ends of the grant before writing the prepared tree or
+		// crossing the integration fence. Do not overwrite a changed ticket.
+		if a.t.Role == "recovery" && (kind == "prepared" || kind == "releasing") {
+			if a.base != a.verifiedBase(x.State) || !a.recoveryBase(x.State, a.main) {
+				return book.ErrDenied
+			}
+		}
 		if finish {
 			v.Token, v.Until = "", 0
 			x.Put(v)
@@ -529,6 +530,10 @@ func (a *attempt) stop(kind, text string) error {
 	return a.change("question", true, func(x *book.Tx) error { return x.Ask(x.Tasks[a.t.ID], kind, text, false) })
 }
 func (a *attempt) retry(text string) error {
+	if a.t.Role == "recovery" {
+		// Never replace the proof-bound feedback or start a rework chain.
+		return a.stop("red_stop", "RECOVERY_FAILED · Проверки исправления не пройдены. Проверьте квитанции перед продолжением.")
+	}
 	kind := "rework"
 	if a.t.Rework >= a.t.Max {
 		kind = "question"
@@ -607,6 +612,14 @@ func (a *attempt) registerTree(tree, main string) error {
 	return err
 }
 
+// verifiedBase returns the last deployed B, not the checkout. For a d-fix
+// these must remain different through review, confirmation and integration.
+func (a *attempt) recoveryBase(s book.State, main string) bool {
+	failed, ok := release.PendingRecovery(s, a.t)
+	return ok && a.Publish && a.t.Project == a.Project && a.baseBranch() == failed.Branch &&
+		a.base == failed.Base && main == a.t.PinnedMain && CanExecuteCodeTask(s, s.Tasks[a.t.Parent], a.Stage3CutoverAt)
+}
+
 func (a *attempt) prepare(s book.State) error {
 	main, err := runtime.Git(a.Repo, "rev-parse", "refs/heads/"+a.baseBranch())
 	if err != nil {
@@ -631,12 +644,12 @@ func (a *attempt) prepare(s book.State) error {
 		}
 	}
 	tree := filepath.Join(a.Root, a.t.ID)
-	if a.t.Worktree == "" {
-		// Only the initial recovery SHA denotes the failed release. On
-		// confirmation resume it denotes the candidate, not the base.
-		if a.t.Role == "recovery" && main != a.t.SHA {
-			return fault.New("RECOVERY_BASE", "Base moved after rollback. Inspect the failed release SHA")
+	if a.t.Role == "recovery" {
+		if a.t.Worktree != "" && a.t.Worktree != tree || !a.recoveryBase(s, main) || !release.RecoveryCheckout(s, a.t, a.Repo, a.baseBranch()) {
+			return fault.New("RECOVERY_BASE", "Verify the rollback commit, deployed baseline, reviewed scope and failure receipt")
 		}
+	}
+	if a.t.Worktree == "" {
 		a.main, a.t.PinnedMain = main, main
 		if err = a.registerTree(tree, main); err != nil {
 			return err
@@ -667,9 +680,6 @@ func (a *attempt) prepare(s book.State) error {
 		pinned := cmp.Or(a.t.PinnedMain, a.t.BaseAfterDeps, main)
 		stepBase := cmp.Or(a.t.BaseAfterDeps, pinned)
 		if pinned != main {
-			if a.t.Role == "recovery" {
-				return fault.New("RECOVERY_BASE", "Base moved after rollback. Inspect the failed release SHA")
-			}
 			scope, err := runtime.IntersectScope(a.t.AllowedPaths, a.Scope)
 			if err != nil || !a.disjointAdvance(s, pinned, stepBase, main, scope) {
 				return fault.New("BASE_MOVED", "Base branch advanced on overlapping or unscoped paths")
@@ -733,9 +743,6 @@ func (a *attempt) loadSpecReviewContext(s book.State) error {
 	a.planSnapshotPath = ""
 
 	srID := a.t.SpecReviewID
-	if srID == "" && a.t.Role == "recovery" && a.t.Parent != "" {
-		srID = s.Tasks[a.t.Parent].SpecReviewID
-	}
 	requireSpecCritic := a.t.Role != "teamlead" && book.ResolveReviewPolicy(a.t).RequireSpecCritic
 	if srID == "" {
 		if requireSpecCritic {
@@ -1255,6 +1262,12 @@ func hasReleaseConfirm(s book.State, taskID, sha string) bool {
 func reconstructGreenProof(s book.State, t book.Task, main, base, branch string, files []verify.File) (book.Proof, bool) {
 	if !release.SHA.MatchString(t.SHA) || len(files) == 0 {
 		return book.Proof{}, false
+	}
+	if t.Role == "recovery" {
+		failed, ok := release.RecoveryProof(s, t)
+		if !ok || main != t.PinnedMain || base != failed.Base || branch != failed.Branch || !CanExecuteCodeTask(s, s.Tasks[t.Parent], 0) {
+			return book.Proof{}, false
+		}
 	}
 	simplifyTarget := cmp.Or(t.ReviewedSHA, t.SHA)
 	reviewed := cmp.Or(t.SimplifiedFromSHA, simplifyTarget)

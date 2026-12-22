@@ -924,6 +924,165 @@ func TestPostCutoverRecoveryTaskNotDeadlocked(t *testing.T) {
 	}
 }
 
+// Drive the existing worker and independent reviewers up to hardened consent.
+// The disposable remote then advances B -> S -> R, never backwards. Only the
+// installation observations are simulated; the journal uses the real writer.
+func compensatedRelease(t *testing.T) *mergeRig {
+	t.Helper()
+	m := newMergeRig(t, true, book.ProfileHardened)
+	m.changeTask("T01", func(task *book.Task) { task.DoD, task.SecurityAudit = "Keep src/a reviewed", true })
+	m.run("T01")
+	m.approve("T01")
+	m.changeTask("T01", func(task *book.Task) { task.Status = "releasing" })
+	s := m.state()
+	p, ok := reconstructGreenProof(s, s.Tasks["T01"], m.base, m.base, m.Branch, m.checks())
+	if !ok {
+		t.Fatal("missing reviewed release")
+	}
+	var binding book.ReleaseBinding
+	m.must(m.B.Change(0, "release_step", func(x *book.Tx) (err error) {
+		binding, err = release.AcceptCandidate(x, p, strings.Repeat("e", 64))
+		return err
+	}))
+	var r string
+	for _, stage := range []string{book.ReleaseMerge, book.ReleasePush, book.ReleaseCI, book.ReleaseDeploy, book.ReleaseSmoke,
+		book.ReleaseCompensate, book.ReleaseRevertFF, book.ReleaseRevertPush, book.ReleaseRestore, book.ReleaseProbe} {
+		var intent book.ReleaseStep
+		m.must(m.B.Change(0, "release_step", func(x *book.Tx) (err error) {
+			intent, err = release.BeginIntent(x, binding, stage)
+			return err
+		}))
+		e := book.ReleaseEvidence{Outcome: book.ReleaseOK, EvidenceSHA256: strings.Repeat("f", 64), Observed: intent.Expected}
+		switch stage {
+		case book.ReleaseMerge, book.ReleaseRevertFF:
+			next := p.SHA
+			if stage == book.ReleaseRevertFF {
+				next = r
+			}
+			m.git(m.Repo, "merge", "--ff-only", "--no-overwrite-ignore", next)
+		case book.ReleasePush, book.ReleaseRevertPush:
+			_, err := m.remote.push(m.mainSHA())
+			m.must(err)
+		case book.ReleaseDeploy:
+			e.Observed.Deployed = p.SHA
+		case book.ReleaseSmoke:
+			e.Outcome, e.FailureCode = book.ReleaseFailed, "RELEASE_SMOKE"
+			e.FailureDigest, e.LogSHA256 = strings.Repeat("b", 64), strings.Repeat("c", 64)
+		case book.ReleaseCompensate:
+			dir := t.TempDir()
+			m.git(m.Repo, "worktree", "add", "--detach", dir, p.SHA)
+			m.git(dir, "revert", "--no-edit", p.SHA)
+			r = m.git(dir, "rev-parse", "HEAD")
+			e.RollbackCommit, e.TreeEqual = r, m.git(dir, "rev-parse", "HEAD^{tree}") == m.git(dir, "rev-parse", m.base+"^{tree}")
+		case book.ReleaseRestore:
+			e.Observed.Deployed = m.base
+		}
+		e.Observed.Local, e.Observed.Remote = m.mainSHA(), m.git(m.remote.bareRemote, "rev-parse", "refs/heads/main")
+		m.must(m.B.Change(0, "release_step", func(x *book.Tx) error { return release.RecordEvidence(x, intent, e) }))
+	}
+	failed, err := m.state().ReleaseProof(binding)
+	m.must(err)
+	m.must(m.B.Change(0, "release", func(x *book.Tx) error { return release.Record(x, failed) }))
+	m.restart()
+	return m
+}
+
+func TestRecoveryPrepareReconstructAndStage3(t *testing.T) {
+	m := compensatedRelease(t)
+	s := m.state()
+	failed, child := s.Proofs["P1"], s.Tasks["T02"]
+	r := failed.RollbackCommit
+	if r == "" || m.verifiedBase(s) != failed.Base || r != m.mainSHA() || child.SHA != r || !scheduler.Proven(s, child) ||
+		!CanExecuteCodeTask(s, child, m.Stage3CutoverAt) {
+		t.Fatal("restarted engine lost B or R")
+	}
+	for _, drift := range []string{"checkout S", "checkout B", "scope", "feedback", "decision", "review", "newer round", "legacy", "deployed R"} {
+		bad := m.state()
+		c := child
+		switch drift {
+		case "checkout S":
+			c.SHA = failed.SHA
+		case "checkout B":
+			c.PinnedMain = failed.Base
+		case "scope":
+			c.AllowedPaths = []string{"src/"}
+		case "feedback":
+			c.Feedback = "other failure"
+		case "decision":
+			d := bad.Decisions["D2"]
+			d.SHA = r
+			bad.Decisions[d.ID] = d
+		case "review":
+			sr := bad.SpecReviews[c.SpecReviewID]
+			sr.Findings = []book.SpecFinding{{ID: "F1", Status: "still_open"}}
+			bad.SpecReviews[sr.ID] = sr
+		case "newer round":
+			sr := bad.SpecReviews[c.SpecReviewID]
+			sr.ID, sr.Round = "SR2", sr.Round+1
+			bad.SpecReviews[sr.ID] = sr
+		case "legacy":
+			bad.ReleaseSteps = nil
+			p, d := failed, bad.Decisions["D2"]
+			p.RollbackCommit, p.FailureDigest, d.Kind, d.Ref = "", "", "", ""
+			bad.Proofs[p.ID], bad.Decisions[d.ID] = p, d
+			c.SHA, c.Feedback, c.PinnedMain, c.BaseAfterDeps = p.SHA, p.Failed, "", ""
+		case "deployed R":
+			m.LastVerified = r
+		}
+		bad.Tasks[c.ID] = c
+		if drift != "deployed R" && CanExecuteCodeTask(bad, c, m.Stage3CutoverAt) {
+			t.Fatal("Stage 3 granted", drift)
+		}
+		a := attempt{Engine: m.Engine, t: c, ctx: t.Context()}
+		assertFaultCode(t, a.prepare(bad), "RECOVERY_BASE")
+		m.LastVerified = failed.Base
+	}
+	m.runners[child.ID] = &dualHarness{editFile: "src/a"}
+	m.run(child.ID)
+	approved := m.approve(child.ID)
+	m.restart()
+	s = m.state()
+	c := s.Tasks[child.ID]
+	if c.SHA != approved || c.PinnedMain != r || c.BaseAfterDeps != r || m.git(c.Worktree, "rev-parse", "HEAD^") != r || c.Feedback != child.Feedback {
+		t.Fatal("worker did not start on R with the original feedback")
+	}
+	m.assertRuns(child.ID, 1, 1)
+	p, ok := reconstructGreenProof(s, c, r, failed.Base, m.Branch, m.checks())
+	if !ok || p.AttemptID == failed.AttemptID || p.L2 == failed.L2 || p.L2Spec == failed.L2Spec || p.L1 == failed.L1 {
+		t.Fatal("repair lacked a fresh independent proof")
+	}
+	for _, pair := range [][2]string{{failed.SHA, failed.Base}, {failed.Base, failed.Base}, {r, r}, {r, failed.SHA}} {
+		if _, ok := reconstructGreenProof(s, c, pair[0], pair[1], m.Branch, m.checks()); ok {
+			t.Fatal("reconstructed against incorrect checkout or installation", pair)
+		}
+	}
+	legacy := m.state()
+	legacy.ReleaseSteps = nil
+	prior, d := failed, legacy.Decisions["D2"]
+	prior.RollbackCommit, prior.FailureDigest, d.Kind, d.Ref = "", "", "", ""
+	legacy.Proofs[prior.ID], legacy.Decisions[d.ID] = prior, d
+	if _, ok := reconstructGreenProof(legacy, c, r, failed.Base, m.Branch, m.checks()); ok {
+		t.Fatal("reconstructed live proof from pre-journal rollback")
+	}
+	if _, err := release.Execute(t.Context(), legacy, m.Repo, p, m, func() error { t.Fatal("legacy receipt reached publication fence"); return nil }); err == nil || len(m.stages) != 0 {
+		t.Fatal("legacy receipt granted a new push")
+	}
+	l := m.claim(c.ID)
+	s = m.state()
+	a := attempt{Engine: m.Engine, t: s.Tasks[c.ID], l: l, ctx: t.Context()}
+	m.must(a.own(s))
+	defer a.keepAlive()()
+	m.must(a.prepare(s))
+	if a.main != r || a.base != failed.Base || a.t.SHA != approved {
+		t.Fatal("confirmation resume lost the authorized repair")
+	}
+	m.must(a.retry("P1 failed repair"))
+	if s := m.state(); s.Tasks[c.ID].Status != "waiting_owner" || s.Tasks[c.ID].Rework != 0 || s.Questions["Q3"].Kind != "red_stop" ||
+		s.Tasks[c.ID].Feedback != child.Feedback || len(s.Tasks) != 2 {
+		t.Fatal("failed repair scheduled rework instead of freezing")
+	}
+}
+
 func TestBaseAfterDepsPersistedAcrossReworkAndStrictTicketScope(t *testing.T) {
 	root, base, b := setupProfileEnv(t, false)
 	repo := filepath.Join(root, "repo")

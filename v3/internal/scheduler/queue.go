@@ -144,22 +144,39 @@ type Limits struct {
 	Stage3Ready             func(book.State, book.Task) bool `json:"-" yaml:"-"`
 }
 
+// Proven is also used to inspect completed, pre-journal recoveries. Their
+// historical decision can explain a past run, never qualify for a new grant.
 func Proven(s book.State, t book.Task) bool {
 	if t.Role != "recovery" || t.Parent == "" {
 		return false
+	}
+	if slices.Contains([]string{"queued", "waiting_deps", "rework"}, t.Status) {
+		_, ok := release.PendingRecovery(s, t)
+		return ok
+	}
+	if _, ok := release.RecoveryProof(s, t); ok {
+		return true
 	}
 	parent := s.Tasks[t.Parent]
 	if parent.Status != "failed" || parent.Project != t.Project || parent.Request != t.Request || parent.Role != "release" || t.Request == "" {
 		return false
 	}
 	for _, d := range s.Decisions {
+		if d.Actor != "recovery" || d.Task != t.ID || d.Kind != "" || d.Ref != "" {
+			continue
+		}
 		p := s.Proofs[d.Failure]
-		if p.ID == d.Failure && p.At > 0 && p.At <= d.At && d.At <= t.Created && p.SHA == parent.SHA && p.Merge == p.SHA && p.Push == p.SHA && p.CI == p.SHA && release.Green(s, p) && release.SHA.MatchString(p.Base) && d.Actor == "recovery" && d.Task == t.ID && p.Task == t.Parent && p.SHA == d.SHA && p.SHA != "" && (p.Failed == "deploy" || p.Failed == "smoke") && p.Rollback == p.Base && p.Base != "" {
+		key := book.ReleaseBinding{Project: t.Project, Task: p.Task, AttemptID: p.AttemptID, SHA: p.SHA}
+		if p.RollbackCommit == "" && p.FailureDigest == "" && s.ReleaseSteps[key.StageKey(book.ReleaseAccepted)].ID == "" &&
+			p.ID == d.Failure && p.At > 0 && p.At <= d.At && d.At <= t.Created && p.Task == t.Parent && p.SHA == parent.SHA && p.SHA == d.SHA &&
+			p.Merge == p.SHA && p.Push == p.SHA && p.CI == p.SHA && (p.Failed == "deploy" || p.Failed == "smoke") &&
+			p.Rollback == p.Base && release.SHA.MatchString(p.Base) && release.Green(s, p) {
 			return true
 		}
 	}
 	return false
 }
+
 func Rank(s book.State, l Limits) []book.Candidate {
 	priority := map[string]int{}
 	boost := map[string]string{}

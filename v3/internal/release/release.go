@@ -8,6 +8,7 @@ import (
 	"df3/internal/fault"
 	"df3/internal/runtime"
 	"df3/internal/verify"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
@@ -58,6 +59,9 @@ func validSimplify(t book.Task, p book.Proof, target string) bool {
 func Green(s book.State, p book.Proof) bool {
 	t := s.Tasks[p.Task]
 	if !SHA.MatchString(t.SHA) || p.SHA != t.SHA || p.Hygiene != t.SHA || !validRebase(t, p) {
+		return false
+	}
+	if t.Role == "recovery" && !recoveryCandidate(s, t, p) {
 		return false
 	}
 	v := proofValidator{s, t, p}
@@ -293,7 +297,14 @@ func Execute(ctx context.Context, s book.State, repo string, p book.Proof, tr Tr
 	if !authorized(s, t, p.Branch) || !SHA.MatchString(p.SHA) || !SHA.MatchString(p.Base) || !SHA.MatchString(p.Main) {
 		return p, errReleaseTarget
 	}
-	if native, ok := tr.(Pipeline); ok {
+	native, isNative := tr.(Pipeline)
+	if t.Role == "recovery" {
+		failed, ok := PendingRecovery(s, t)
+		if !ok || p.ID != "" || p.At != 0 || isNative != (failed.RollbackCommit != "") {
+			return p, errReleaseTarget
+		}
+	}
+	if isNative {
 		if native.BindPublication(t.Project, repo, p.Branch) == nil || native.Journal == nil || native.Runner == nil || native.Fallback != nil || native.effect != nil ||
 			native.Native != (Native{Remote: native.Binding.Remote, AskPass: native.AskPass}) || !filepath.IsAbs(native.AskPass) ||
 			!Green(s, p) || p.L2Skipped || fence == nil || ctx.Err() != nil || fence() != nil {
@@ -358,7 +369,8 @@ func noIgnoredCollision(repo, from, to string) bool {
 	return true
 }
 
-func (pl Pipeline) inspect(ctx context.Context, t book.Task, p book.Proof) bool {
+func (pl Pipeline) inspect(ctx context.Context, s book.State, p book.Proof) bool {
+	t := s.Tasks[p.Task]
 	if !cleanBranch(pl.Repo, p.Branch, p.Main) || p.SHA == p.Main || p.SHA == p.Base || t.PinnedMain != p.Main ||
 		t.Role == "release" && p.Main != p.Base || t.Role == "recovery" && p.Main == p.Base ||
 		t.Branch == "" || !cleanBranch(t.Worktree, t.Branch, p.SHA) || !noIgnoredCollision(pl.Repo, p.Main, p.SHA) {
@@ -367,10 +379,9 @@ func (pl Pipeline) inspect(ctx context.Context, t book.Task, p book.Proof) bool 
 	if _, err := runtime.Git(pl.Repo, "merge-base", "--is-ancestor", p.Main, p.SHA); err != nil {
 		return false
 	}
-	if p.Main != p.Base {
-		baseTree, err := runtime.Git(pl.Repo, "rev-parse", p.Base+"^{tree}")
-		mainTree, mainErr := runtime.Git(pl.Repo, "rev-parse", p.Main+"^{tree}")
-		if err != nil || mainErr != nil || !SHA.MatchString(baseTree) || baseTree != mainTree {
+	if t.Role == "recovery" {
+		failed, ok := PendingRecovery(s, t)
+		if !ok || failed.RollbackCommit != p.Main || !exactRevert(pl.Repo, p.Base, failed.SHA, p.Main) {
 			return false
 		}
 	}
@@ -415,7 +426,7 @@ func (pl Pipeline) execute(ctx context.Context, s book.State, p book.Proof, fenc
 		return p, errReleaseTarget
 	}
 	plan, err := pl.Runner.Plan(p.SHA)
-	if err != nil || !plan.matches(pl, p.SHA) || plan.Base != p.Base || !pl.inspect(ctx, t, p) {
+	if err != nil || !plan.matches(pl, p.SHA) || plan.Base != p.Base || !pl.inspect(ctx, live, p) {
 		return p, fault.New("RELEASE_GATE", "Verify the enrolled target, base, scope, hygiene and clean checkout")
 	}
 	var baseline Target
@@ -599,7 +610,9 @@ func executeEmbedded(ctx context.Context, s book.State, repo string, p book.Proo
 					return p, e
 				}
 				if e == nil && got == p.Base {
-					p.Rollback = got
+					// Distinguish a fresh, file-only simulation from an old Book
+					// receipt. Record never persists this transient proof ID.
+					p.ID, p.Rollback = embeddedRollback, got
 				}
 			}
 			return p, nil
@@ -612,19 +625,231 @@ func executeEmbedded(ctx context.Context, s book.State, repo string, p book.Proo
 	return p, nil
 }
 
+const embeddedRollback = "embedded-rollback"
+
+func releaseRoot(s book.State, t book.Task, p book.Proof) book.ReleaseStep {
+	key := book.ReleaseBinding{Project: t.Project, Task: p.Task, AttemptID: p.AttemptID, SHA: p.SHA}
+	return s.ReleaseSteps[key.StageKey(book.ReleaseAccepted)]
+}
+
+// ReleaseProof reconstructs the final receipt from the journal. Additionally
+// require that the witnessed inverse, not just an equal tree or a claimed
+// rollback SHA, made it to both refs and that the installation is back on B.
+func restored(s book.State, t book.Task, p book.Proof) bool {
+	r := p.RollbackCommit
+	if !SHA.MatchString(r) || r == p.SHA || r == p.Base || !validDigest(p.FailureDigest) ||
+		p.Main != p.Base || p.Rollback != p.Base || !SHA.MatchString(p.Base) || p.SHA == p.Base ||
+		p.Merge != p.SHA || p.Push != p.SHA || p.CI != p.SHA || p.Smoke != "" ||
+		!(p.Failed == book.ReleaseDeploy && p.Deploy == "" || p.Failed == book.ReleaseSmoke && p.Deploy == p.SHA) {
+		return false
+	}
+	root := releaseRoot(s, t, p)
+	observed, err := s.ReleaseProof(root.ReleaseBinding)
+	observed.ID, observed.At = p.ID, p.At
+	if err != nil || observed != p || root.Role != "release" || root.Project != t.Project || root.Task != t.ID || root.SHA != t.SHA ||
+		root != book.NewReleaseCandidate(t, root.Candidate, root.TargetManifestSHA256, root.At) {
+		return false
+	}
+	failure := s.ReleaseSteps[root.ResultKey(p.Failed)]
+	if failure.FailureCode != "RELEASE_"+strings.ToUpper(p.Failed) || failure.FailureDigest != p.FailureDigest ||
+		failure.Observed.Local != p.SHA || failure.Observed.Remote != p.SHA || !validDigest(failure.LogSHA256) ||
+		failure.Observed.Deployed != p.SHA && failure.Observed.Deployed != p.Base {
+		return false
+	}
+	prior := failure
+	for _, stage := range []string{book.ReleaseCompensate, book.ReleaseRevertFF, book.ReleaseRevertPush, book.ReleaseRestore, book.ReleaseProbe} {
+		intent, result := s.ReleaseSteps[root.StageKey(stage)], s.ReleaseSteps[root.ResultKey(stage)]
+		if intent != prior.Intent(stage, intent.At) || result != intent.Result(result.ReleaseEvidence, result.At) ||
+			intent.At <= prior.At || result.At <= intent.At || result.Outcome != book.ReleaseOK || !validDigest(result.EvidenceSHA256) {
+			return false
+		}
+		want := intent.Expected
+		switch stage {
+		case book.ReleaseCompensate:
+			if !result.TreeEqual || result.RollbackCommit != r {
+				return false
+			}
+		case book.ReleaseRevertFF:
+			want.Local = r
+		case book.ReleaseRevertPush:
+			want.Remote = r
+		case book.ReleaseRestore:
+			want.Deployed = p.Base
+		}
+		if result.Observed != want {
+			return false
+		}
+		prior = result
+	}
+	return prior.Observed == (book.ReleaseHeads{Local: r, Remote: r, Deployed: p.Base}) && prior.At < p.At
+}
+
+// Project only the reviewed contract. In particular, never inherit a checkout,
+// dependency merge, approval, rework counter or a Simplify run from S.
+func recoveryTerms(t book.Task) book.Task {
+	return book.Task{
+		Project: t.Project, Request: t.Request, Profile: t.Profile, Preferred: t.Preferred, Effort: t.Effort, Max: t.Max,
+		Stage3Required: t.Stage3Required, RequireSpecReview: t.RequireSpecReview, SecurityAudit: t.SecurityAudit,
+		FastTrack: t.FastTrack, UrgentIncident: t.UrgentIncident, UrgentDecisionID: t.UrgentDecisionID,
+		SpecPath: t.SpecPath, PlanPath: t.PlanPath, SpecReviewID: t.SpecReviewID, ReviewMode: t.ReviewMode,
+		DoD: t.DoD, Simplify: t.Simplify, AllowedPaths: slices.Clone(t.AllowedPaths),
+	}
+}
+
+// Only a fixed stage and public commit IDs belong in worker feedback. Bind
+// that text AND the private failure digest via the immutable decision, so
+// editing both mutable task rows cannot silently expand a reviewed scope.
+func recoveryRef(terms book.Task, p book.Proof, feedback string) string {
+	data, _ := json.Marshal([]any{"d-fix/v1", terms, p.ID, p.Task, p.SHA, p.Base, p.RollbackCommit, p.Failed, p.FailureDigest, feedback})
+	return digest(data)
+}
+
+// RecoveryProof joins the one child and decision to their failed green root.
+// A simulator grant is test-only and can never enter the native publisher.
+func RecoveryProof(s book.State, t book.Task) (book.Proof, bool) {
+	parent, current := s.Tasks[t.Parent], s.Tasks[t.ID]
+	terms := recoveryTerms(t)
+	if t.Role != "recovery" || t.ID == "" || t.Parent == "" || parent.ID != t.Parent || parent.Role != "release" || parent.Status != "failed" ||
+		t.Request == "" || s.Requests[t.Request].Project != t.Project || t.Branch != "df/"+t.ID || len(t.Deps) != 0 || t.Source != "" ||
+		current.ID != t.ID || current.Parent != t.Parent || current.Role != t.Role || current.SHA != t.SHA || current.Feedback != t.Feedback ||
+		current.PinnedMain != t.PinnedMain || current.BaseAfterDeps != t.BaseAfterDeps || current.Branch != t.Branch || len(current.Deps) != 0 ||
+		!reflect.DeepEqual(recoveryTerms(parent), terms) || !reflect.DeepEqual(recoveryTerms(current), terms) {
+		return book.Proof{}, false
+	}
+	var d book.Decision
+	for id, v := range s.Decisions {
+		if v.Actor == "recovery" && (v.Task == t.ID || s.Proofs[v.Failure].Task == parent.ID) {
+			if d.ID != "" || id == "" || v.ID != id || v.Task != t.ID {
+				return book.Proof{}, false
+			}
+			d = v
+		}
+	}
+	for id, child := range s.Tasks {
+		if child.Role == "recovery" && child.Parent == parent.ID && id != t.ID {
+			return book.Proof{}, false
+		}
+	}
+	p := s.Proofs[d.Failure]
+	if p.ID == "" || p.ID != d.Failure || p.Task != parent.ID || p.At <= 0 || p.At != d.At || d.At != t.Created ||
+		p.SHA != parent.SHA || d.SHA != p.SHA || d.Reason != p.Failed || d.Ref != recoveryRef(terms, p, t.Feedback) || !Green(s, p) {
+		return book.Proof{}, false
+	}
+	main := p.RollbackCommit
+	if testing.Testing() && d.Kind == embeddedRollback && main == "" && p.FailureDigest == "" && releaseRoot(s, parent, p).ID == "" {
+		// Only the old file-only transport can issue this distinct simulation.
+		if p.Rollback != p.Base || p.Push != p.SHA || p.CI != p.SHA || p.Merge != p.SHA {
+			return book.Proof{}, false
+		}
+		main = p.SHA
+	} else if d.Kind != "d-fix" || t.SHA == p.SHA || !restored(s, parent, p) {
+		return book.Proof{}, false
+	}
+	return p, t.PinnedMain == main && t.BaseAfterDeps == main && SHA.MatchString(t.SHA) &&
+		(t.Worktree != "" || t.SHA == main) && t.SHA != p.Base
+}
+
+// PendingRecovery is stricter than historical proof validation. A final proof
+// or even the first accepted recovery intent exhausts dispatch authority.
+func PendingRecovery(s book.State, t book.Task) (book.Proof, bool) {
+	p, ok := RecoveryProof(s, t)
+	if !ok || t.Release != "unverified" || t.Rework != 0 || !authorized(s, t, p.Branch) ||
+		slices.Contains([]string{"failed", "done", "stopped", "waiting_owner", "rework"}, t.Status) {
+		return book.Proof{}, false
+	}
+	for _, other := range s.Proofs {
+		if other.Task == t.ID {
+			return book.Proof{}, false
+		}
+	}
+	for _, q := range s.Questions {
+		if q.Status == "open" && (q.Task == t.ID || q.Project == t.Project && q.Kind == "red_stop") {
+			return book.Proof{}, false
+		}
+	}
+	if p.RollbackCommit != "" {
+		root := releaseRoot(s, s.Tasks[t.Parent], p)
+		if s.LastReleaseStep(t.Project).ID != root.ResultKey(book.ReleaseProbe) {
+			return book.Proof{}, false
+		}
+	}
+	return p, true
+}
+
+// RecoveryCheckout checks Git outside the Book writer. At preparation the
+// probe attests remote R and deployed B; execute independently reads both
+// again under the integration fence before fast-forwarding the checkout.
+func RecoveryCheckout(s book.State, t book.Task, repo, branch string) bool {
+	failed, ok := PendingRecovery(s, t)
+	if !ok || branch != failed.Branch || !cleanBranch(repo, branch, t.PinnedMain) ||
+		failed.RollbackCommit != "" && !exactRevert(repo, failed.Base, failed.SHA, t.PinnedMain) {
+		return false
+	}
+	if t.Worktree == "" {
+		return true
+	}
+	_, err := runtime.Git(repo, "merge-base", "--is-ancestor", t.PinnedMain, t.SHA)
+	return err == nil && cleanBranch(t.Worktree, t.Branch, t.SHA) && runtime.WithinScope(t.Worktree, t.PinnedMain, t.SHA, t.AllowedPaths)
+}
+
+func recoveryCandidate(s book.State, t book.Task, p book.Proof) bool {
+	// Only an already stored pre-journal receipt can take the historical
+	// path. A journaled recovery cannot shed its journal and become legacy.
+	if p.ID != "" && s.Proofs[p.ID] == p && releaseRoot(s, t, p).ID == "" {
+		for _, d := range s.Decisions {
+			if d.Task == t.ID && d.Actor == "recovery" && d.Kind == "d-fix" {
+				return false
+			}
+		}
+		return true
+	}
+	failed, ok := RecoveryProof(s, t)
+	if !ok || p.ID != "" && failed.RollbackCommit != "" && releaseRoot(s, t, p).ID == "" {
+		return false
+	}
+	return !p.L2Skipped && p.AttemptID != "" && p.AttemptID != failed.AttemptID && p.Main == t.PinnedMain &&
+		p.Base == failed.Base && p.Branch == failed.Branch && p.SHA != p.Main && p.ReviewedSHA == "" && p.FastTrack == t.FastTrack
+}
+
+// Record is one Book transaction, including the failure disposition. An exact
+// redelivery after a lost commit acknowledgement never allocates a new ID.
 func Record(x *book.Tx, p book.Proof) error {
 	t := x.Tasks[p.Task]
-	key := book.ReleaseBinding{Project: t.Project, Task: p.Task, AttemptID: p.AttemptID, SHA: p.SHA}
-	if root, ok := x.ReleaseSteps[key.StageKey(book.ReleaseAccepted)]; ok {
+	root := releaseRoot(x.State, t, p)
+	embedded := testing.Testing() && p.ID == embeddedRollback && root.ID == "" && p.RollbackCommit == "" && p.FailureDigest == ""
+	if embedded {
+		p.ID = ""
+	}
+	for _, old := range x.Proofs {
+		if old.Task != p.Task {
+			continue
+		}
+		if p.ID == "" && p.At == 0 {
+			p.ID, p.At = old.ID, old.At
+		}
+		if p == old {
+			return nil
+		}
+		return book.ErrDenied
+	}
+	if p.ID != "" || p.At != 0 || t.ID != p.Task || p.Task == "" {
+		return book.ErrDenied
+	}
+	if root.ID != "" {
 		observed, err := x.ReleaseProof(root.ReleaseBinding)
-		if err != nil || observed != p || p.Failed == "" && !candidateAllowed(x, root.Candidate) {
+		if err != nil || observed != p || root.Role != t.Role || p.Failed == "" && !candidateAllowed(x, root.Candidate) {
 			return errReleaseTarget
 		}
+	} else if p.RollbackCommit != "" || p.FailureDigest != "" {
+		return errReleaseTarget
 	}
 	p.At = x.At
 	p.ID = fmt.Sprintf("P%d", len(x.Proofs)+1)
 	if !Green(x.State, p) {
 		return fault.New("RELEASE_PROOF", "Verify the exact candidate and the order of worker, tests, critic and arbiter receipts")
+	}
+	if p.RollbackCommit != "" && !restored(x.State, t, p) {
+		return errReleaseTarget
 	}
 	x.Put(p)
 	if Verified(x.State, p) {
@@ -641,37 +866,32 @@ func Record(x *book.Tx, p book.Proof) error {
 	t.Status = "failed"
 	t.Release = "unverified"
 	x.Put(t)
-	if t.Role == "recovery" || p.Base == "" || p.Rollback != p.Base || (p.Failed != "deploy" && p.Failed != "smoke") {
-		return x.Ask(t, "red_stop", "RELEASE_"+strings.ToUpper(p.Failed)+" · Выпуск остановлен. Проверьте результат этапа и SHA перед продолжением.", false)
+	if t.Role == "recovery" {
+		return x.Ask(t, "red_stop", "RECOVERY_FAILED · Повторный выпуск остановлен. Нужна проверка владельца. Повторного отката не будет.", false)
 	}
-	id := fmt.Sprintf("T%02d", len(x.Tasks)+1)
-	x.Put(book.Task{
-		ID:                id,
-		Request:           t.Request,
-		Project:           t.Project,
-		Parent:            t.ID,
-		Profile:           t.Profile,
-		Role:              "recovery",
-		Title:             "Восстановление · " + t.Title,
-		Feedback:          p.Failed,
-		Branch:            "df/" + id,
-		Effort:            t.Effort,
-		Max:               t.Max,
-		Created:           x.At,
-		Status:            "queued",
-		Priority:          1,
-		Release:           "unverified",
-		SHA:               p.SHA,
-		Stage3Required:    t.Stage3Required,
-		RequireSpecReview: t.RequireSpecReview,
-		SecurityAudit:     t.SecurityAudit,
-		FastTrack:         t.FastTrack,
-		UrgentIncident:    t.UrgentIncident,
-		SpecPath:          t.SpecPath,
-		SpecReviewID:      t.SpecReviewID,
-		PlanPath:          t.PlanPath,
-		AllowedPaths:      slices.Clone(t.AllowedPaths),
-	})
-	x.Put(book.Decision{ID: fmt.Sprintf("D%d", len(x.Decisions)+1), Task: id, Actor: "recovery", Failure: p.ID, Reason: p.Failed, SHA: p.SHA, At: x.At})
+	if t.Role != "release" || p.RollbackCommit == "" && !embedded || p.Rollback != p.Base || (p.Failed != book.ReleaseDeploy && p.Failed != book.ReleaseSmoke) {
+		return x.Ask(t, "red_stop", "RELEASE_FAILED · Выпуск остановлен. Проверьте результат этапа и SHA перед продолжением.", false)
+	}
+	child := recoveryTerms(t)
+	child.ID = fmt.Sprintf("T%02d", len(x.Tasks)+1)
+	if _, exists := x.Tasks[child.ID]; exists {
+		return book.ErrDenied
+	}
+	child.Parent, child.Role, child.Branch = t.ID, "recovery", "df/"+child.ID
+	child.Title, child.Created, child.Priority = "Восстановление · "+t.Title, x.At, 1
+	child.Status, child.Release = "queued", "unverified"
+	child.SHA = p.RollbackCommit
+	child.Feedback = fmt.Sprintf("RELEASE_%s · Failed %s; repair from %s with baseline %s.", strings.ToUpper(p.Failed), p.SHA, p.RollbackCommit, p.Base)
+	kind := "d-fix"
+	if embedded {
+		kind, child.SHA, child.Feedback = embeddedRollback, p.SHA, p.Failed
+	}
+	child.PinnedMain, child.BaseAfterDeps = child.SHA, child.SHA
+	x.Put(child)
+	x.Put(book.Decision{ID: fmt.Sprintf("D%d", len(x.Decisions)+1), Task: child.ID, Actor: "recovery", Failure: p.ID, Reason: p.Failed,
+		Kind: kind, SHA: p.SHA, At: x.At, Ref: recoveryRef(recoveryTerms(t), p, child.Feedback)})
+	if _, ok := RecoveryProof(x.State, child); !ok {
+		return book.ErrDenied
+	}
 	return nil
 }

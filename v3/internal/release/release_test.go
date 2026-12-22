@@ -2,6 +2,7 @@ package release
 
 import (
 	"df3/internal/book"
+	"errors"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -632,6 +633,62 @@ func TestGreenSimplifyRunBindings(t *testing.T) {
 	}
 }
 
+// Journal the complete transition rather than manufacturing Rollback or R on
+// a final proof. An empty failure stage models a successful second release.
+func journalRelease(t *testing.T, b *book.Book, candidate book.Proof, failed string) book.Proof {
+	t.Helper()
+	var binding book.ReleaseBinding
+	if err := b.Change(0, "release_step", func(x *book.Tx) (err error) {
+		binding, err = AcceptCandidate(x, candidate, targetDigest)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := strings.Repeat("e", 40)
+	stages := []string{book.ReleaseMerge, book.ReleasePush, book.ReleaseCI, book.ReleaseDeploy}
+	if failed != book.ReleaseDeploy {
+		stages = append(stages, book.ReleaseSmoke)
+	}
+	if failed != "" && binding.Role == "release" {
+		stages = append(stages, book.ReleaseCompensate, book.ReleaseRevertFF, book.ReleaseRevertPush, book.ReleaseRestore, book.ReleaseProbe)
+	}
+	for _, stage := range stages {
+		intent := begin(t, b, binding, stage)
+		e := book.ReleaseEvidence{Outcome: book.ReleaseOK, Observed: intent.Expected, EvidenceSHA256: digest([]byte(stage))}
+		switch stage {
+		case failed:
+			e.Outcome, e.FailureCode = book.ReleaseFailed, "RELEASE_"+strings.ToUpper(stage)
+			e.FailureDigest, e.LogSHA256 = digest([]byte("private failure")), digest([]byte("private log"))
+		case book.ReleaseMerge:
+			e.Observed.Local = candidate.SHA
+		case book.ReleasePush:
+			e.Observed.Remote = candidate.SHA
+		case book.ReleaseDeploy:
+			e.Observed.Deployed = candidate.SHA
+		case book.ReleaseCompensate:
+			e.RollbackCommit, e.TreeEqual = r, true
+		case book.ReleaseRevertFF:
+			e.Observed.Local = r
+		case book.ReleaseRevertPush:
+			e.Observed.Remote = r
+		case book.ReleaseRestore:
+			e.Observed.Deployed = candidate.Base
+		}
+		if err := observe(b, intent, e); err != nil {
+			t.Fatal(stage, err)
+		}
+	}
+	s, err := b.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.ReleaseProof(binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 func TestRecordRecoveryFullTenFieldInheritance(t *testing.T) {
 	b, err := book.Open(filepath.Join(t.TempDir(), "store", "book.db"))
 	if err != nil {
@@ -646,26 +703,20 @@ func TestRecordRecoveryFullTenFieldInheritance(t *testing.T) {
 	parent.FastTrack = false
 	parent.UrgentIncident = true
 	parent.PlanPath = "docs/plan.md"
+	parent.DoD, parent.ReviewMode = "Keep the release scoped", "dual"
+	parent.UrgentDecisionID = "D0"
 	parent.AllowedPaths = []string{"v3/internal/release/release.go", "v3/internal/engine/engine.go"}
-	s.Tasks["T01"] = parent
-
-	// Simulate failed smoke + verified rollback to base.
-	p.ID = ""
-	p.At = 0
-	p.Merge = p.SHA
-	p.Push = p.SHA
-	p.CI = p.SHA
-	p.Deploy = p.SHA
-	p.Failed = "smoke"
-	p.Rollback = p.Base
+	p.ID, p.At = "", 0
 
 	if err := b.Change(0, "seed", func(x *book.Tx) error {
 		x.Put(s.Projects[parent.Project])
 		x.Put(book.Request{ID: "R1", Project: parent.Project, Title: "Release", Outcome: "Done", Raw: "Release", Status: "active", Profile: book.ProfileHardened, Created: x.At})
 		sr := s.SpecReviews["SR1"]
-		sr.At = x.At
+		sr.At, sr.Profile = x.At, parent.Profile
 		x.Put(sr)
 		x.Put(parent)
+		x.Put(book.Question{ID: "Q1", Task: parent.ID, SHA: p.SHA, Kind: "release_confirm", Status: "answered"})
+		x.Put(book.Decision{ID: "D1", Actor: "owner", Task: parent.ID, Question: "Q1", SHA: p.SHA, At: x.At})
 		for _, r := range s.Runs {
 			x.Put(r)
 		}
@@ -677,6 +728,7 @@ func TestRecordRecoveryFullTenFieldInheritance(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	p = journalRelease(t, b, p, book.ReleaseSmoke)
 	if err := b.Change(0, "record_failed_release", func(x *book.Tx) error {
 		return Record(x, p)
 	}); err != nil {
@@ -694,8 +746,15 @@ func TestRecordRecoveryFullTenFieldInheritance(t *testing.T) {
 	if rec.Branch != "df/T02" {
 		t.Fatalf("expected recovery task branch %q, got %q", "df/T02", rec.Branch)
 	}
-	// Verify all 10 inherited fields verbatim.
-	if rec.Profile != parent.Profile ||
+	d := got.Decisions["D2"]
+	if rec.SHA != p.RollbackCommit || rec.BaseAfterDeps != rec.SHA || rec.PinnedMain != rec.SHA || rec.SHA == p.SHA || rec.SHA == p.Base ||
+		d.SHA != p.SHA || d.Actor != "recovery" || d.Failure != "P1" || d.Task != rec.ID || !validDigest(d.Ref) || !book.Clean(rec.Feedback) ||
+		!strings.Contains(rec.Feedback, "RELEASE_SMOKE") || strings.Contains(rec.Feedback+d.Reason+d.Ref, p.FailureDigest) ||
+		got.Proofs[d.Failure].FailureDigest != p.FailureDigest || got.Tasks[parent.ID].SHA != p.SHA || got.Tasks[parent.ID].Status != "failed" {
+		t.Fatal("lost the failure, leaked private evidence or confused S, R and B")
+	}
+	if rec.Request != parent.Request || rec.DoD != parent.DoD || rec.ReviewMode != parent.ReviewMode || rec.UrgentDecisionID != parent.UrgentDecisionID ||
+		rec.Profile != parent.Profile ||
 		rec.Stage3Required != parent.Stage3Required ||
 		rec.RequireSpecReview != parent.RequireSpecReview ||
 		rec.SecurityAudit != parent.SecurityAudit ||
@@ -706,6 +765,147 @@ func TestRecordRecoveryFullTenFieldInheritance(t *testing.T) {
 		rec.PlanPath != parent.PlanPath ||
 		!slices.Equal(rec.AllowedPaths, parent.AllowedPaths) {
 		t.Fatalf("recovery task did not inherit all 10 fields:\ngot:  %+v\nwant: %+v", rec, parent)
+	}
+}
+
+func TestRecordLegacyRollbackDoesNotGrantNewRecovery(t *testing.T) {
+	s, p := seedDualState(t)
+	s.Requests = map[string]book.Request{"R1": {ID: "R1", Project: publishingProject}}
+	p.ID, p.At = "", 0
+	p.Merge, p.Push, p.CI, p.Failed, p.Rollback = p.SHA, p.SHA, p.SHA, book.ReleaseDeploy, p.Base
+	x := &book.Tx{State: s, At: 2000}
+	if err := Record(x, p); err != nil || len(x.Decisions) != 0 || len(x.Tasks) != 1 || x.Questions["Q1"].Kind != "red_stop" {
+		t.Fatal("a bare rollback=B claim must freeze, not grant a new recovery", err)
+	}
+}
+
+func TestRecordRecoveryCrashDeduplication(t *testing.T) {
+	f, _ := newRollbackSite(t, book.ReleaseSmoke)
+	_, git, sends := rollbackRemote(t, f)
+	failed, err := f.execute(t.Context(), f.s, f.proof, allow, git)
+	if err != nil || failed.RollbackCommit == "" {
+		t.Fatal("missing rollback", err)
+	}
+	record := func(x *book.Tx) error { return Record(x, failed) }
+	crash := errors.New("power loss before commit")
+	if err := f.Journal.Change(0, "release", func(x *book.Tx) error {
+		if err := record(x); err != nil {
+			return err
+		}
+		return crash
+	}); !errors.Is(err, crash) {
+		t.Fatal(err)
+	}
+	reopen := func() *book.Book {
+		t.Helper()
+		b, err := book.OpenExisting(f.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(b.Close)
+		return b
+	}
+	f.Journal.Close()
+	f.Journal = reopen()
+	before := f.view(t)
+	if len(before.Proofs)+len(before.Decisions) != 0 || len(before.Tasks) != 1 || before.Tasks[failed.Task].Status != "releasing" {
+		t.Fatal("partially committed failure disposition")
+	}
+	for name, bad := range map[string]func(*book.Proof){
+		"missing R":      func(p *book.Proof) { p.RollbackCommit = "" },
+		"R is B":         func(p *book.Proof) { p.RollbackCommit = p.Base },
+		"R is S":         func(p *book.Proof) { p.RollbackCommit = p.SHA },
+		"other R":        func(p *book.Proof) { p.RollbackCommit = strings.Repeat("1", 40) },
+		"other baseline": func(p *book.Proof) { p.Rollback = p.RollbackCommit },
+		"other digest":   func(p *book.Proof) { p.FailureDigest = targetDigest },
+	} {
+		p := failed
+		bad(&p)
+		if err := f.Journal.Change(0, "release", func(x *book.Tx) error { return Record(x, p) }); err == nil {
+			t.Fatal("published a child for", name)
+		}
+	}
+	results := make(chan error, 2)
+	for _, writer := range []*book.Book{f.Journal, reopen()} {
+		go func() { results <- writer.Change(0, "release", record) }()
+	}
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.Journal.Close() // lost acknowledgement after commit
+	f.Journal = reopen()
+	if err := f.Journal.Change(0, "release", record); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Journal.Change(0, "release", func(x *book.Tx) error {
+		bad := failed
+		bad.FailureDigest = targetDigest
+		return Record(x, bad)
+	}); err == nil {
+		t.Fatal("conflicting replay accepted")
+	}
+	s := f.view(t)
+	if s.Seq != before.Seq+1 || len(s.Proofs) != 1 || len(s.Tasks) != 2 || len(s.Decisions) != 1 || len(*sends) != 2 ||
+		s.Decisions["D1"].Failure != "P1" || s.Proofs["P1"].RollbackCommit != failed.RollbackCommit || s.Tasks["T02"].SHA != failed.RollbackCommit {
+		t.Fatal("redelivery duplicated or changed the atomic proof/parent/decision/child")
+	}
+	for _, tc := range []struct {
+		stage string
+		alter func(*book.ReleaseStep)
+	}{
+		{book.ReleaseCompensate, func(v *book.ReleaseStep) { v.TreeEqual = false }},
+		{book.ReleaseCompensate, func(v *book.ReleaseStep) { v.RollbackCommit = failed.Base }},
+		{book.ReleaseRevertFF, func(v *book.ReleaseStep) { v.Observed.Local = failed.SHA }},
+		{book.ReleaseRevertPush, func(v *book.ReleaseStep) { v.Observed.Remote = failed.Base }},
+		{book.ReleaseRestore, func(v *book.ReleaseStep) { *v = book.ReleaseStep{} }},
+		{book.ReleaseProbe, func(v *book.ReleaseStep) { v.Observed.Local = failed.SHA }},
+		{book.ReleaseProbe, func(v *book.ReleaseStep) { v.Observed.Remote = failed.Base }},
+		{book.ReleaseProbe, func(v *book.ReleaseStep) { v.Observed.Deployed = failed.RollbackCommit }},
+	} {
+		bad := f.view(t)
+		key := bad.LastReleaseStep(f.Project).ResultKey(tc.stage)
+		v := bad.ReleaseSteps[key]
+		tc.alter(&v)
+		bad.ReleaseSteps[key] = v
+		if _, ok := PendingRecovery(bad, bad.Tasks["T02"]); ok {
+			t.Fatal("unwitnessed rollback accepted", tc.stage)
+		}
+	}
+}
+
+func TestNoRecoveryGrandchild(t *testing.T) {
+	f, site := newRollbackSite(t, book.ReleaseDeploy)
+	_, git, sends := rollbackRemote(t, f)
+	first, err := f.execute(t.Context(), f.s, f.proof, allow, git)
+	if err != nil || first.RollbackCommit == "" {
+		t.Fatal("root did not compensate", err)
+	}
+	if err := f.Journal.Change(0, "release", func(x *book.Tx) error { return Record(x, first) }); err != nil {
+		t.Fatal(err)
+	}
+	checkRepeatFailure(t, f, git, first.RollbackCommit)
+	s := f.view(t)
+	last := s.LastReleaseStep(f.Project)
+	second, err := s.ReleaseProof(last.ReleaseBinding)
+	if err != nil || !Green(s, second) || second.Main != first.RollbackCommit || second.Base != first.Base || second.Rollback != "" {
+		t.Fatal("invalid second failure", err)
+	}
+	for range 2 {
+		if err := f.Journal.Change(0, "release", func(x *book.Tx) error { return Record(x, second) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s = f.view(t)
+	q := s.Questions["Q1"]
+	if len(s.Tasks) != 2 || len(s.Decisions) != 1 || len(s.Proofs) != 2 || len(s.Questions) != 1 || site.probes != 1 ||
+		len(*sends) != 3 || s.LastReleaseStep(f.Project) != last || s.Tasks[second.Task].Status != "waiting_owner" ||
+		q.Kind != "red_stop" || !strings.HasPrefix(q.Text, "RECOVERY_FAILED") || q.Auto != nil || q.Status != "open" || q.Task != second.Task || q.SHA != second.SHA {
+		t.Fatal("repeat must freeze at one owner stop without compensation, retry or grandchild")
+	}
+	if _, ok := PendingRecovery(s, s.Tasks[second.Task]); ok {
+		t.Fatal("failed recovery retained dispatch authority")
 	}
 }
 
@@ -795,15 +995,11 @@ func TestRecordRecoveryBranchNamingAndLegacyPreservation(t *testing.T) {
 		L2Spec:         "df3-rel-l2a2",
 		Hygiene:        shaNew,
 		Files:          1,
-		Merge:          shaNew,
-		Push:           shaNew,
-		CI:             shaNew,
-		Failed:         "deploy",
-		Rollback:       mainSHA,
 		AttemptID:      "att-rel",
 		ManifestSHA256: manifest,
 	}
-	if err := b.Change(3000, "record_rollback", func(x *book.Tx) error {
+	failProof = journalRelease(t, b, failProof, book.ReleaseDeploy)
+	if err := b.Change(0, "record_rollback", func(x *book.Tx) error {
 		return Record(x, failProof)
 	}); err != nil {
 		t.Fatalf("Record failed: %v", err)
@@ -831,8 +1027,9 @@ func TestRecordRecoveryBranchNamingAndLegacyPreservation(t *testing.T) {
 	}
 
 	// Verify the new df/T03 recovery task can be verified with canonical df-* run IDs.
-	if err := b.Change(4000, "verify_recovery_with_df_runs", func(x *book.Tx) error {
+	if err := b.Change(0, "review_recovery_with_df_runs", func(x *book.Tx) error {
 		rec.SHA = shaRec
+		rec.Worktree = "isolated"
 		rec.Status = "releasing"
 		x.Put(rec)
 		x.Put(book.Run{ID: "df-rec-w3", Task: "T03", Role: "worker", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", Verdict: "DONE", SHA: shaRec, Start: 3100, End: 3200, AttemptID: "att-rec", ManifestSHA256: manifest})
@@ -840,27 +1037,16 @@ func TestRecordRecoveryBranchNamingAndLegacyPreservation(t *testing.T) {
 		x.Put(book.Check{ID: "df-rec-c3", Run: "df-rec-c3", Path: "l1_cmd", SHA: shaRec, Passed: 1, Failed: 0, Exit: 0})
 		x.Put(book.Run{ID: "df-rec-l2b3", Task: "T03", Role: "critic", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra", Status: "ok", Verdict: "APPROVE", SHA: shaRec, Start: 3300, End: 3400, AttemptID: "att-rec", ManifestSHA256: manifest})
 		x.Put(book.Run{ID: "df-rec-l2a3", Task: "T03", Role: "spec_critic", Provider: "devin", Family: "devin", Model: "swe-2.1", Status: "ok", Verdict: "APPROVE", SHA: shaRec, Start: 3305, End: 3410, AttemptID: "att-rec", ManifestSHA256: manifest})
-		return Record(x, book.Proof{
-			Task:           "T03",
-			Branch:         "main",
-			Main:           mainSHA,
-			Base:           mainSHA,
-			SHA:            shaRec,
-			Worker:         "df-rec-w3",
-			L1:             "df-rec-c3",
-			L2:             "df-rec-l2b3",
-			L2Spec:         "df-rec-l2a3",
-			Hygiene:        shaRec,
-			Files:          1,
-			Merge:          shaRec,
-			Push:           shaRec,
-			CI:             shaRec,
-			Deploy:         shaRec,
-			Smoke:          shaRec,
-			AttemptID:      "att-rec",
-			ManifestSHA256: manifest,
-		})
+		return nil
 	}); err != nil {
+		t.Fatal(err)
+	}
+	repair := journalRelease(t, b, book.Proof{
+		Task: "T03", Branch: "main", Main: failProof.RollbackCommit, Base: mainSHA, SHA: shaRec,
+		Worker: "df-rec-w3", L1: "df-rec-c3", L2: "df-rec-l2b3", L2Spec: "df-rec-l2a3",
+		Hygiene: shaRec, Files: 1, AttemptID: "att-rec", ManifestSHA256: manifest,
+	}, "")
+	if err := b.Change(0, "release", func(x *book.Tx) error { return Record(x, repair) }); err != nil {
 		t.Fatalf("Record recovery proof with df-* runs failed: %v", err)
 	}
 	finalState, err := b.View(0)
