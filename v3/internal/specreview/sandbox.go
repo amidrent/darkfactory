@@ -5,20 +5,31 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
+	"df3/internal/book"
 	"df3/internal/fault"
 	"df3/internal/runtime"
 	"df3/internal/strict"
+	"df3/internal/usage"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // TerminalInfo is the subset of `hc get --json` inspected by the Stage 3 controller.
@@ -929,6 +940,10 @@ type ExecuteRequest struct {
 	Prompt      string
 	SessionRaw  []byte
 	WallTimeout time.Duration
+
+	// Private return channel, separate from all reviewer-controlled JSON.
+	meter     *panelMeasurement
+	terminals *sync.Map
 }
 
 // Executor runs the sandboxed Stage 3 blind reviewer and returns its parsed output.
@@ -954,8 +969,8 @@ func readVerdictOutFile(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !st.Mode().IsRegular() {
-		return nil, fault.New("SPEC_REVIEW_OUTPUT", "Stage 3 verdict output must be a regular file")
+	if !st.Mode().IsRegular() || st.Sys().(*syscall.Stat_t).Nlink != 1 {
+		return nil, fault.New("SPEC_REVIEW_OUTPUT", "Stage 3 verdict output must be a private regular file")
 	}
 	if st.Size() > maxVerdictOutBytes {
 		return nil, fault.New("SPEC_REVIEW_OUTPUT", "Stage 3 verdict output exceeds size limit")
@@ -1023,9 +1038,11 @@ func (e HerdrExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewO
 	}
 	defer os.RemoveAll(stageDir)
 	_ = os.Chmod(stageDir, 0700)
-	if realStage, rErr := filepath.EvalSymlinks(stageDir); rErr == nil {
-		stageDir = realStage
+	realStage, err := filepath.EvalSymlinks(stageDir)
+	if err != nil || !filepath.IsAbs(realStage) || panelOverlap(realStage, req.Repo) || panelOverlap(realStage, "/usr") {
+		return ReviewOutput{}, "", fault.New("STAGE_DIR", "Private review staging must be outside sandbox mounts")
 	}
+	stageDir = realStage
 
 	tmpHome := filepath.Join(stageDir, "home")
 	tmpOutDir := filepath.Join(stageDir, "out")
@@ -1078,6 +1095,11 @@ func (e HerdrExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewO
 		"DF_SPEC_REVIEW_CASE":  req.CaseID,
 		"DF3_SPEC_REVIEW_OUT":  outFile,
 		"DF3_SPEC_REVIEW_CASE": req.CaseID,
+		// Clear any inherited controller enrollment and previous correlation.
+		"DF_USAGE_DIR":                 "",
+		"DF_USAGE_KEYS_FD":             "",
+		"DF_SPEC_REVIEW_USAGE_KEYS_FD": "",
+		"DF_USAGE_CHANNEL":             "",
 	}
 	if catalogRoot != "" {
 		env["AGENT_CATALOG_ROOT"] = catalogRoot
@@ -1094,21 +1116,48 @@ func (e HerdrExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewO
 
 	runCtx, cancel := context.WithTimeout(ctx, wall)
 	defer cancel()
+	return runPanelTerminal(runCtx, rpc, poll, req, params, tabTitle, outFile)
+}
 
+func runPanelTerminal(runCtx context.Context, rpc HerdrRPC, poll time.Duration, req ExecuteRequest, params map[string]any, tabTitle, outFile string) (ReviewOutput, string, error) {
+	m := req.meter
+	if m == nil {
+		m = &panelMeasurement{}
+	}
+	argv, env := params["argv"].([]string), params["env"].(map[string]string)
+	if err := m.start(runCtx, req, argv, env); err != nil {
+		return ReviewOutput{}, tabTitle, err
+	}
 	if err := runCtx.Err(); err != nil {
 		return ReviewOutput{}, tabTitle, err
 	}
-	addr, _, err := rpc.RunTerminal(runCtx, params)
+	addr, pid, err := rpc.RunTerminal(runCtx, params)
 	if err != nil {
 		return ReviewOutput{}, tabTitle, err
 	}
+	if addr == "" {
+		return ReviewOutput{}, tabTitle, fault.New("HERDR_FENCE", "Missing Stage 3 terminal address")
+	}
+	if req.terminals != nil {
+		if _, reused := req.terminals.LoadOrStore([2]string{req.Machine, addr}, true); reused {
+			return ReviewOutput{}, tabTitle, fault.New("HERDR_FENCE", "Panel members cannot share a terminal")
+		}
+	}
 
-	// Always call hc keep --off BEFORE hc kill on cleanup.
+	// A cancelled reviewer still gets a bounded flush, but never while the
+	// terminal can still write. Keep the private staging alive until sealing.
+	owned, finished := true, false
 	defer func() {
+		if !owned { // Never signal another member's terminal.
+			return
+		}
 		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cleanCancel()
 		_ = rpc.KeepOff(cleanCtx, addr)
-		_ = rpc.Kill(cleanCtx, addr)
+		killErr := rpc.Kill(cleanCtx, addr)
+		if m.capture != nil && !m.untrusted && (finished || killErr == nil) {
+			m.untrusted = m.capture.seal(panelTerminal{addr, pid}) != nil
+		}
 	}()
 
 	tick := time.NewTicker(poll)
@@ -1119,7 +1168,15 @@ func (e HerdrExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewO
 		if err != nil {
 			return ReviewOutput{}, tabTitle, fault.Wrap("HERDR_INSPECT", "Lost visibility of Stage 3 Herdr terminal", err)
 		}
+		if info.Address != "" && info.Address != addr || info.PID != 0 && info.PID != pid ||
+			info.Name != "" && info.Name != herdrTerminalName(req.RunID) || info.Cwd != "" && info.Cwd != req.Repo ||
+			info.Labels["df.run"] != "" && info.Labels["df.run"] != req.RunID ||
+			len(info.Argv) != 0 && !slices.Equal(info.Argv, argv) {
+			owned, m.untrusted = false, true
+			return ReviewOutput{}, tabTitle, fault.New("HERDR_FENCE", "Stage 3 terminal binding changed")
+		}
 		if info.State == "finished" {
+			finished = true
 			break
 		}
 		if outFile != "" {
@@ -1168,6 +1225,642 @@ func (e HerdrExecutor) Execute(ctx context.Context, req ExecuteRequest) (ReviewO
 		return ReviewOutput{}, tabTitle, err
 	}
 	return parsed, tabTitle, nil
+}
+
+// Stage 3 uses the same protected producer.sock protocol as runtime/usage.go.
+// runtime consumes and closes DF_USAGE_KEYS_FD at package initialization; the
+// service manager must pass a separate sealed descriptor for this controller.
+// Neither the producer key nor the receipt key is read from a session path.
+const (
+	panelSidecarMax = 16 << 10
+	panelFlush      = 2 * time.Second
+)
+
+type panelPeer struct {
+	Dev, Ino uint64
+	UID      uint32
+}
+
+type panelHost struct {
+	dir            string
+	root           panelPeer
+	producer, host *usage.Signer
+}
+
+var panelEnrollment = readPanelEnrollment()
+
+func readPanelEnrollment() panelHost {
+	fd, err := strconv.Atoi(os.Getenv("DF_SPEC_REVIEW_USAGE_KEYS_FD"))
+	if err != nil || fd < 3 {
+		return panelHost{}
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	const required = unix.F_SEAL_WRITE | unix.F_SEAL_SHRINK | unix.F_SEAL_GROW
+	seals, err := unix.FcntlInt(uintptr(fd), unix.F_GET_SEALS, 0)
+	if err != nil || seals&required != required || unix.Fstat(fd, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 0 || st.Size != 64 {
+		return panelHost{}
+	}
+	var keys [64]byte
+	defer clear(keys[:])
+	var zero [32]byte
+	if n, err := unix.Pread(fd, keys[:], 0); err != nil || n != len(keys) || bytes.Equal(keys[:32], keys[32:]) ||
+		bytes.Equal(keys[:32], zero[:]) || bytes.Equal(keys[32:], zero[:]) {
+		return panelHost{}
+	}
+	dir := os.Getenv("DF_USAGE_DIR")
+	root, err := panelIdentity(dir, false)
+	if err != nil {
+		return panelHost{}
+	}
+	producer, _ := usage.NewSigner("interactive-producer-v1", keys[:32])
+	host, _ := usage.NewSigner("panel-host-v1", keys[32:])
+	return panelHost{dir, root, producer, host}
+}
+
+func panelIdentity(path string, socket bool) (panelPeer, error) {
+	var st unix.Stat_t
+	if !filepath.IsAbs(path) || path == "/" || filepath.Clean(path) != path || unix.Lstat(path, &st) != nil {
+		return panelPeer{}, usage.ErrUntrusted
+	}
+	if socket {
+		if st.Mode&unix.S_IFMT != unix.S_IFSOCK || st.Mode&0077 != 0 || st.Nlink != 1 {
+			return panelPeer{}, usage.ErrUntrusted
+		}
+	} else if real, err := filepath.EvalSymlinks(path); err != nil || path != real || st.Mode != unix.S_IFDIR|0700 || st.Uid != uint32(os.Geteuid()) {
+		return panelPeer{}, usage.ErrUntrusted
+	}
+	return panelPeer{st.Dev, st.Ino, st.Uid}, nil
+}
+
+func (h panelHost) valid() bool {
+	root, err := panelIdentity(h.dir, false)
+	return err == nil && h.dir == os.Getenv("DF_USAGE_DIR") && h.root == root
+}
+
+func panelHash(v any) string {
+	b, _ := json.Marshal(v)
+	return sha256Hex(b)
+}
+
+// Field order is part of the pipe-v1 commitment. The opaque channel tag is
+// public correlation only; both replies require a producer signature.
+type panelTerminal struct {
+	Address string
+	PID     int
+}
+
+type panelPacket struct {
+	Op, Executable, Mode, Provider, Launch string
+	Scope                                  usage.Scope
+	Peer                                   panelPeer
+	Version, PrefixSHA256                  string
+	Billing                                usage.BillingMode
+	Terminal                               panelTerminal
+	Size                                   int64
+	NativeSeal, Proof                      usage.Attestation
+}
+
+func (p panelPacket) manifest(data []byte) usage.Record {
+	proof := p.Proof
+	p.Proof = usage.Attestation{}
+	return usage.Record{ID: "pipe-v1:" + panelHash(p) + ":" + sha256Hex(data), Scope: p.Scope,
+		Accounting: usage.UnknownAccounting(), Attestation: proof}
+}
+
+func (h panelHost) exchange(parent context.Context, req panelPacket) (panelPacket, []byte, error) {
+	ctx, cancel := context.WithTimeout(parent, panelFlush)
+	defer cancel()
+	path := filepath.Join(h.dir, "producer.sock")
+	if peer, err := panelIdentity(path, true); err != nil || peer != req.Peer || !h.valid() {
+		return panelPacket{}, nil, usage.ErrUntrusted
+	}
+	c, err := (&net.Dialer{}).DialContext(ctx, "unix", path)
+	if err != nil {
+		return panelPacket{}, nil, usage.ErrUntrusted
+	}
+	defer c.Close()
+	deadline, _ := ctx.Deadline()
+	raw, err := c.(*net.UnixConn).SyscallConn()
+	var cred *unix.Ucred
+	if err != nil || c.SetDeadline(deadline) != nil || raw.Control(func(fd uintptr) {
+		cred, _ = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+	}) != nil || cred == nil || cred.Uid != req.Peer.UID || json.NewEncoder(c).Encode(req) != nil {
+		return panelPacket{}, nil, usage.ErrUntrusted
+	}
+	reader := bufio.NewReaderSize(c, panelSidecarMax)
+	line, err := reader.ReadSlice('\n')
+	var reply panelPacket
+	if err != nil || jsonv2.Unmarshal(line, &reply, jsonv2.RejectUnknownMembers(true)) != nil || reply.Size < 0 || reply.Size > usage.MaxJSONLSessionBytes {
+		return panelPacket{}, nil, usage.ErrUntrusted
+	}
+	// The panel already knows the attempt (round). Never let a discovery
+	// reply select another seat, mode, model or launch window.
+	want := req
+	if req.Op == "open" {
+		want.Scope.Session, want.Scope.StartOffset = reply.Scope.Session, reply.Scope.StartOffset
+		want.Version, want.PrefixSHA256, want.Billing = reply.Version, reply.PrefixSHA256, reply.Billing
+	} else {
+		want.Size, want.NativeSeal = reply.Size, reply.NativeSeal
+	}
+	want.Proof = reply.Proof
+	if reply != want {
+		return panelPacket{}, nil, usage.ErrScope
+	}
+	data, err := io.ReadAll(io.LimitReader(reader, reply.Size+1))
+	peer, statErr := panelIdentity(path, true)
+	if err != nil || statErr != nil || peer != req.Peer || int64(len(data)) != reply.Size || !h.valid() ||
+		h.producer.VerifyRecord(reply.manifest(data)) != nil {
+		return panelPacket{}, nil, usage.ErrUntrusted
+	}
+	return reply, data, nil
+}
+
+func (p panelPacket) supported() bool {
+	if !p.Billing.Valid() && (p.Billing != "" || p.Scope.Backend != "pi" && p.Scope.Backend != "codex") {
+		return false
+	}
+	switch p.Scope.Backend {
+	case "pi":
+		return p.Version == strconv.Itoa(usage.PiSessionVersion)
+	case "codex":
+		return p.Version == usage.CodexCLIVersion || p.Version == usage.CodexCLIVersionV178
+	case "agy":
+		return p.Version == usage.AGYVersion && p.Scope.StartOffset == 0 && (p.Provider == "google" || p.Provider == "anthropic")
+	case "opencode":
+		return p.Version == usage.OpenCodeVersion && p.Scope.StartOffset == 0 && p.Provider != ""
+	}
+	return false
+}
+
+// Private files are create-once. Pin the actual file, not just a pathname;
+// even replacement by an identical copy must not silently change the binding.
+type panelFile struct {
+	path     string
+	dev, ino uint64
+	changed  unix.Timespec
+}
+
+func panelRead(path string, limit int64) ([]byte, panelFile, error) {
+	fd, err := unix.Openat2(unix.AT_FDCWD, path, &unix.OpenHow{Flags: unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NONBLOCK, Resolve: unix.RESOLVE_NO_SYMLINKS})
+	if err != nil {
+		return nil, panelFile{}, err
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	var st, after unix.Stat_t
+	if unix.Fstat(fd, &st) != nil || st.Mode != unix.S_IFREG|0600 || st.Uid != uint32(os.Geteuid()) || st.Nlink != 1 || st.Size > limit {
+		return nil, panelFile{}, usage.ErrUntrusted
+	}
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || int64(len(b)) != st.Size || unix.Lstat(path, &after) != nil || after.Dev != st.Dev || after.Ino != st.Ino || after.Ctim != st.Ctim {
+		return nil, panelFile{}, usage.ErrUntrusted
+	}
+	return b, panelFile{path, st.Dev, st.Ino, st.Ctim}, nil
+}
+
+func (h panelHost) save(name string, v any) (panelFile, error) {
+	data, err := json.Marshal(v)
+	if err != nil || len(data) >= panelSidecarMax || !h.valid() {
+		return panelFile{}, usage.ErrUntrusted
+	}
+	path := filepath.Join(h.dir, name)
+	fd, err := unix.Openat2(unix.AT_FDCWD, path, &unix.OpenHow{Flags: unix.O_WRONLY | unix.O_CREAT | unix.O_EXCL | unix.O_CLOEXEC,
+		Mode: 0600, Resolve: unix.RESOLVE_NO_SYMLINKS})
+	if err != nil {
+		return panelFile{}, usage.ErrUntrusted
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	var st unix.Stat_t
+	if _, err := f.Write(append(data, '\n')); err != nil || f.Sync() != nil || unix.Fstat(fd, &st) != nil ||
+		st.Mode != unix.S_IFREG|0600 || st.Nlink != 1 || st.Dev != h.root.Dev || !h.valid() {
+		return panelFile{}, usage.ErrUntrusted
+	}
+	d, err := os.Open(h.dir)
+	if err != nil {
+		return panelFile{}, usage.ErrUntrusted
+	}
+	defer d.Close()
+	return panelFile{path, st.Dev, st.Ino, st.Ctim}, d.Sync()
+}
+
+func (f panelFile) load(dst any) error {
+	b, pin, err := panelRead(f.path, panelSidecarMax)
+	if err != nil || pin != f || jsonv2.Unmarshal(b, dst, jsonv2.RejectUnknownMembers(true)) != nil {
+		return usage.ErrUntrusted
+	}
+	return nil
+}
+
+func panelOverlap(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if real, err := filepath.EvalSymlinks(b); err == nil {
+		b = real
+	}
+	return a == b || isInsideRoot(a, b) || isInsideRoot(b, a)
+}
+
+// The minimal bwrap route uses mountBinaryRO's canonical executable (which
+// can be a Node entry point), not necessarily the shim name from PATH.
+func panelExecutable(bin, client string) bool {
+	if bin == client {
+		return true
+	}
+	path, err := exec.LookPath(client)
+	if err != nil {
+		return false
+	}
+	real, err := filepath.EvalSymlinks(path)
+	return err == nil && real == bin
+}
+
+// Resolve the actual client before requesting a stream. A configured Pi
+// runner may have a custom basename, and a Pi session billed by opencode-go
+// is not a native OpenCode export. Never search the prompt for selectors.
+func panelRoute(seat runtime.Seat, argv []string) (p panelPacket) {
+	if len(argv) < 5 || !seat.Eligible("spec_review") {
+		return p
+	}
+	cli := argv[:len(argv)-1]
+	if cli[1] == "--die-with-parent" {
+		// A case ID passed through --setenv can itself be "--". The last
+		// separator before the inner prefix (not the prompt delimiter) wins.
+		sep := len(cli) - 5
+		for sep >= 0 && cli[sep] != "--" {
+			sep--
+		}
+		if sep < 0 {
+			return p
+		}
+		cli = cli[sep+1:]
+	}
+	p.Executable = filepath.Base(cli[0])
+	p.Provider, p.Scope.Model = seat.Family, seat.Model
+	switch {
+	case len(cli) >= 10 && cli[1] == "--model" && cli[7] == "--sandbox" && cli[8] == "bwrap-ro" && cli[9] == "--interactive" &&
+		usesPiReviewRunner(seat) && cli[2] == runtime.PiModelSpec(seat):
+		p.Mode = runtime.CodexModePi
+		if p.Executable == "pi-runner" {
+			p.Mode = runtime.CodexModePiRunner
+		}
+		p.Scope.Backend = "pi"
+		p.Provider, p.Scope.Model, _ = strings.Cut(cli[2], "/")
+	case seat.Provider == "pi" && panelExecutable(cli[0], "pi") && slices.Contains(cli, "--print") && cli[len(cli)-1] == "--":
+		i := slices.Index(cli, "--model")
+		if i < 0 || i+1 >= len(cli) || cli[i+1] != runtime.PiModelSpec(seat) {
+			return panelPacket{}
+		}
+		p.Scope.Backend, p.Mode = "pi", "print"
+		p.Provider, p.Scope.Model, _ = strings.Cut(cli[i+1], "/")
+	case seat.Provider == "agy" && panelExecutable(cli[0], "agy") && cli[1] == "--model" && cli[2] == runtime.AgyCLIModel(seat.Model) && cli[len(cli)-1] == "-p":
+		p.Scope.Backend, p.Scope.Model, p.Mode = "agy", cli[2], "print"
+	case p.Executable == "codex" && seat.Provider == "codex" && cli[1] == "--model" && cli[2] == seat.Model && cli[len(cli)-1] == "--":
+		p.Scope.Backend = "codex"
+	case p.Executable == "opencode" && seat.Provider == "opencode" && cli[1] == "--model" && cli[2] == seat.Family+"/"+seat.Model && cli[len(cli)-1] == "--prompt":
+		p.Scope.Backend = "opencode"
+	default:
+		return panelPacket{}
+	}
+	return p
+}
+
+func (req ExecuteRequest) memberHash() string {
+	return panelHash([]any{req.Project, req.CaseID, req.Round, req.RunID, req.Seat, req.Machine, req.SpaceID, req.Repo})
+}
+
+type panelMeasurement struct {
+	member    string
+	capture   *panelCapture
+	untrusted bool
+}
+
+type panelCapture struct {
+	panelHost
+	open                panelPacket
+	meta, claim, result panelFile
+	terminal            panelTerminal
+	endMS               int64
+}
+
+func (c *panelCapture) name() string {
+	// Case IDs are not path components or fixed-size runtime ticket IDs.
+	return "panel-" + sha256Hex([]byte(c.open.Scope.RunID)) + ".usage"
+}
+
+// A shared RO mount is enough to break blindness. In particular the worktree
+// gitdir and commondir may be outside the reviewed tree, even for Pi where
+// these mounts are resolved by the runner rather than listed on its argv.
+func panelIsolated(req ExecuteRequest, argv []string, env map[string]string, dirs ...string) bool {
+	stage := filepath.Dir(env["HOME"])
+	mounts := []string{req.Repo, "/usr", "/etc", env["PI_CODING_AGENT_DIR"], env["AGENT_CATALOG_ROOT"]}
+	if usesPiReviewRunner(req.Seat) {
+		home, realHome := hostHomePaths()
+		mountGitWorktreeRO(req.Repo, home, realHome, func(src, _ string) { mounts = append(mounts, src) })
+	}
+	for i, arg := range argv {
+		if (arg == "--ro-bind" || arg == "--bind" || arg == "--ro-bind-extra" || arg == "--rw-bind-out") && i+1 < len(argv) && !isInsideRoot(argv[i+1], stage) {
+			mounts = append(mounts, argv[i+1])
+		}
+	}
+	for _, mount := range mounts {
+		if panelOverlap(stage, mount) {
+			return false
+		}
+	}
+	mounts = append(mounts, stage)
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		if real, err := filepath.EvalSymlinks(dir); err == nil {
+			dir = real
+		}
+		for _, mount := range mounts {
+			if panelOverlap(dir, mount) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (m *panelMeasurement) start(ctx context.Context, req ExecuteRequest, argv []string, env map[string]string) error {
+	h := panelEnrollment
+	dir := os.Getenv("DF_USAGE_DIR")
+	if m.member != "" && m.member != req.memberHash() || !panelIsolated(req, argv, env, dir, h.dir) {
+		m.untrusted = true
+		return usage.ErrUntrusted
+	}
+	if dir == "" && h.dir == "" {
+		return nil
+	}
+	m.untrusted = true
+	p := panelRoute(req.Seat, argv)
+	if p.Scope.Backend == "" {
+		m.untrusted = req.Seat.Provider != "devin" // no native capability
+		return nil
+	}
+	if !h.valid() || req.CaseID == "" || req.RunID == "" || req.Round <= 0 {
+		return nil
+	}
+	peer, err := panelIdentity(filepath.Join(h.dir, "producer.sock"), true)
+	if err != nil {
+		return nil
+	}
+	p.Op, p.Peer = "open", peer
+	p.Launch = panelHash([]any{req.memberHash(), argv, sha256Hex(req.SessionRaw)})
+	p.Scope.RunID, p.Scope.Attempt = req.RunID, int64(req.Round)
+	p.Scope.LaunchNonce = "panel1:" + rand.Text() + ":" + p.Launch
+	p.Scope.StartMS = time.Now().UnixMilli()
+	p.Scope.EndMS = p.Scope.StartMS
+	open, _, err := h.exchange(ctx, p)
+	if err != nil || !open.supported() || open.Scope.StartOffset > usage.MaxJSONLSessionBytes || len(open.PrefixSHA256) != 64 ||
+		open.Scope.StartOffset == 0 && open.PrefixSHA256 != sha256Hex(nil) {
+		return nil
+	}
+	c := &panelCapture{panelHost: h, open: open}
+	channel := panelHash(open)
+	claim, err := h.host.SignRecord(channel, open.Scope, usage.UnknownAccounting())
+	if err != nil {
+		return nil
+	}
+	if c.meta, err = h.save(c.name()+".meta", open); err != nil {
+		return nil
+	}
+	// Unlike persistent workers, panel members never resume one another's
+	// sessions. O_EXCL on the shared session index rejects even a concurrent
+	// reservation or a previous incomplete launch before disclosing a tag.
+	index := "session-" + panelHash([2]string{open.Scope.Backend, open.Scope.Session})
+	if c.claim, err = h.save(index, claim); err != nil || !c.bound() {
+		return nil
+	}
+	m.capture, m.untrusted = c, false
+	env["DF_USAGE_CHANNEL"] = channel
+	return nil
+}
+
+func (c *panelCapture) bound() bool {
+	var p panelPacket
+	var claim usage.Record
+	return c.valid() && c.meta.load(&p) == nil && p == c.open && c.producer.VerifyRecord(p.manifest(nil)) == nil &&
+		c.claim.load(&claim) == nil && claim.ID == panelHash(p) && claim.Scope == p.Scope && c.host.VerifyRecord(claim) == nil
+}
+
+func (c *panelCapture) receiptID() string {
+	return "panel-v1:" + panelHash(c.open) + ":" + panelHash(c.terminal)
+}
+
+func (c *panelCapture) seal(terminal panelTerminal) error {
+	if terminal.Address == "" || terminal.PID <= 1 || !c.bound() {
+		return usage.ErrUntrusted
+	}
+	c.terminal, c.endMS = terminal, time.Now().UnixMilli()
+	req := c.open
+	req.Op, req.Terminal, req.Scope.EndMS, req.Proof = "seal", terminal, c.endMS, usage.Attestation{}
+	p, data, err := c.exchange(context.Background(), req)
+	if err != nil {
+		return usage.ErrUntrusted
+	}
+	a, err := c.decode(p, data)
+	if err != nil || !c.bound() {
+		return usage.ErrUntrusted
+	}
+	r, err := c.host.SignRecord(c.receiptID(), p.Scope, a)
+	if err != nil {
+		return usage.ErrUntrusted
+	}
+	c.result, err = c.save(c.name(), r)
+	return err
+}
+
+func (m panelMeasurement) receipt(runID string, attempt int) (usage.Accounting, error) {
+	c := m.capture
+	if m.untrusted || c == nil || c.endMS == 0 || !c.bound() {
+		return usage.Accounting{}, usage.ErrUntrusted
+	}
+	want := c.open.Scope
+	want.EndMS = c.endMS
+	var r usage.Record
+	if want.RunID != runID || want.Attempt != int64(attempt) || c.result.load(&r) != nil || r.Scope != want ||
+		r.ID != c.receiptID() || c.host.VerifyRecord(r) != nil {
+		return usage.Accounting{}, usage.ErrUntrusted
+	}
+	return r.Accounting, nil
+}
+
+func (h panelHost) tariffs() (*usage.TariffSet, error) {
+	raw, _, err := panelRead(filepath.Join(h.dir, "tariffs.json"), usage.MaxJSONLRecordBytes)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, usage.ErrUntrusted
+	}
+	// As for interactive runs, an omitted numerator is not a zero rate.
+	rates := jsonv2.UnmarshalFunc(func(data []byte, r *usage.Rate) error {
+		var pair struct {
+			Num *int64 `json:"num"`
+			Den *int64 `json:"den"`
+		}
+		if jsonv2.Unmarshal(data, &pair, jsonv2.RejectUnknownMembers(true)) != nil || pair.Num == nil || pair.Den == nil {
+			return usage.ErrMalformed
+		}
+		*r = usage.Rate{Num: *pair.Num, Den: *pair.Den}
+		return nil
+	})
+	var entries []usage.Tariff
+	if jsonv2.Unmarshal(raw, &entries, jsonv2.RejectUnknownMembers(true), jsonv2.WithUnmarshalers(rates)) != nil || entries == nil {
+		return nil, usage.ErrUntrusted
+	}
+	for _, entry := range entries {
+		if strings.ContainsAny(entry.Version, `/\`) || book.Sensitive(entry.Version) {
+			return nil, usage.ErrUntrusted
+		}
+	}
+	return usage.NewTariffSet(entries...)
+}
+
+// One run can represent only a single complete provenance tuple. Aggregate
+// exact contributions before rounding once, never sum rounded per-call costs.
+type panelCosts struct {
+	total usage.ExactCost
+	gap   bool
+}
+
+func (s *panelCosts) add(c usage.Cost) error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	if !c.Known || s.gap {
+		s.gap = true
+		return nil
+	}
+	if !s.total.Known {
+		s.total = usage.ExactCost{Known: true, MicroUSD: new(big.Rat), Source: c.Source, RateVersion: c.RateVersion, TariffDigest: c.TariffDigest}
+	} else if c.Source != s.total.Source || c.RateVersion != s.total.RateVersion || c.TariffDigest != s.total.TariffDigest {
+		s.gap = true
+		return nil
+	}
+	amount := new(big.Rat).SetInt64(c.Micro)
+	if c.ExactDen != "" {
+		if _, ok := amount.SetString(c.ExactNum + "/" + c.ExactDen); !ok {
+			return usage.ErrMalformed
+		}
+	}
+	s.total.MicroUSD.Add(s.total.MicroUSD, amount)
+	return nil
+}
+
+func (s panelCosts) accounting(a usage.Accounting) (usage.Accounting, error) {
+	if !s.gap && s.total.Known {
+		cost, err := s.total.Cost()
+		if err != nil {
+			return usage.Accounting{}, err
+		}
+		a.Cost = cost
+	}
+	return a, a.Validate()
+}
+
+func (h panelHost) decode(p panelPacket, data []byte) (usage.Accounting, error) {
+	if !p.supported() || len(data) > usage.MaxJSONLSessionBytes || len(data) > 0 && data[len(data)-1] != '\n' ||
+		p.Scope.StartOffset < 0 || p.Scope.StartOffset > int64(len(data)) || sha256Hex(data[:p.Scope.StartOffset]) != p.PrefixSHA256 {
+		return usage.Accounting{}, usage.ErrUntrusted
+	}
+	tariffs, err := h.tariffs()
+	if err != nil {
+		return usage.Accounting{}, usage.ErrUntrusted
+	}
+	var bound usage.ScopedJSONL
+	switch p.Scope.Backend {
+	case "pi":
+		session, err := usage.DecodePiJSONL(data)
+		if err != nil {
+			return usage.Accounting{}, usage.ErrUntrusted
+		}
+		bound, err = session.Bind(p.Scope)
+		if err != nil {
+			return usage.Accounting{}, usage.ErrUntrusted
+		}
+	case "codex":
+		rollout, err := usage.DecodeCodexRollout(data)
+		if err != nil || rollout.CLIVersion != p.Version {
+			return usage.Accounting{}, usage.ErrUntrusted
+		}
+		bound, err = rollout.Bind(p.Scope)
+		if err != nil {
+			return usage.Accounting{}, usage.ErrUntrusted
+		}
+	case "agy", "opencode":
+		return h.native(p, data, tariffs)
+	default:
+		return usage.Accounting{}, usage.ErrUntrusted
+	}
+	var costs panelCosts
+	for _, r := range bound.Records {
+		if p.Scope.Backend == "pi" && r.Provider != p.Provider {
+			return usage.Accounting{}, usage.ErrScope
+		}
+		cost := r.Accounting.Cost
+		if !cost.Known && tariffs != nil && p.Billing.Valid() {
+			cost, err = usage.ResolveCost(usage.PriceRequest{Provider: p.Provider, Model: r.Model, BillingMode: p.Billing,
+				AtMS: r.TimestampMS, Tokens: r.Accounting.Tokens}, tariffs)
+			if err != nil {
+				return usage.Accounting{}, err
+			}
+		}
+		if err := costs.add(cost); err != nil {
+			return usage.Accounting{}, err
+		}
+	}
+	return costs.accounting(bound.Accounting)
+}
+
+func (h panelHost) native(p panelPacket, data []byte, tariffs *usage.TariffSet) (usage.Accounting, error) {
+	format := usage.AGYGoogle
+	if p.Scope.Backend == "opencode" {
+		format = usage.OpenCodeAssistant
+	} else if p.Provider == "anthropic" {
+		format = usage.AGYAnthropic
+	}
+	b := usage.NativeBinding{Scope: p.Scope, Provider: p.Provider, Version: p.Version, Format: format, BillingMode: p.Billing}
+	var frames []usage.NativeFrame
+	for line := range bytes.Lines(data) {
+		line = line[:len(line)-1]
+		var frame struct {
+			AtMS      int64
+			Data      json.RawMessage
+			BilledUSD string
+		}
+		if len(line) > usage.MaxJSONLRecordBytes || strict.Decode(line, &frame) != nil || len(frame.Data) == 0 {
+			return usage.Accounting{}, usage.ErrUntrusted
+		}
+		frames = append(frames, usage.NativeFrame{AtMS: frame.AtMS, Data: frame.Data, BilledUSD: frame.BilledUSD})
+	}
+	decoded, err := (usage.NativeAdapter{Producer: h.producer, Host: h.host, Tariffs: tariffs}).Decode(b, frames, p.NativeSeal)
+	if err != nil {
+		return usage.Accounting{}, usage.ErrUntrusted
+	}
+	a, t := usage.UnknownAccounting(), decoded.Totals
+	if t.Records > 0 && t.KnownTokenRecords == t.Records {
+		a.Tokens = usage.Tokens{Known: true, In: t.InputTokens, Out: t.OutputTokens}
+		if t.KnownCacheRecords == t.Records {
+			a.Tokens.CacheKnown, a.Tokens.Cached, a.Tokens.CacheWrite = true, t.CacheReadTokens, t.CacheWriteTokens
+		}
+	}
+	if t.Records > 0 && t.KnownChargeRecords == t.Records {
+		a.Charge = usage.Charge{Known: true, Micro: t.ChargeMicro}
+	}
+	var costs panelCosts
+	for _, r := range decoded.Records {
+		if err := costs.add(r.Accounting.Cost); err != nil {
+			return usage.Accounting{}, err
+		}
+	}
+	return costs.accounting(a)
 }
 
 // extractJSONObject extracts the last top-level JSON object from terminal output.

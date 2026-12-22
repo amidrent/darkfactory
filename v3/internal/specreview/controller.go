@@ -9,6 +9,7 @@ import (
 	"df3/internal/runtime"
 	"df3/internal/strict"
 	"df3/internal/telemetry"
+	"df3/internal/usage"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -30,16 +31,44 @@ type ReviewOutput struct {
 	Findings []book.SpecFinding `json:"findings"`
 }
 
+// Discard accounting claims without ever decoding their values. Other extra
+// fields (in particular invented finding provenance) remain schema errors.
+func stripReviewCounters(obj map[string]json.RawMessage) {
+	for k := range obj {
+		switch strings.ToLower(strings.ReplaceAll(k, "_", "")) {
+		case "usage", "usagemetadata", "accounting", "tokens", "tokensin", "tokensout", "inputtokens", "outputtokens",
+			"prompttokens", "completiontokens", "reasoningtokens", "totaltokens", "cachedinputtokens", "cachedtokens",
+			"cachewritetokens", "tokensknown", "cacheknown", "cost", "costmicro", "costknown",
+			"usagesource", "rateversion", "tariffdigest", "chargemicro", "chargeknown":
+			delete(obj, k)
+		}
+	}
+}
+
 // ParseReviewOutput strictly decodes a Stage 3 reviewer JSON verdict.
 func ParseReviewOutput(raw []byte) (ReviewOutput, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return ReviewOutput{}, fault.New("SPEC_REVIEW_OUTPUT", "Empty Stage 3 reviewer output")
 	}
-	if _, ok := strict.Object(trimmed); !ok {
+	obj, ok := strict.Object(trimmed)
+	if !ok {
 		return ReviewOutput{}, fault.New("SPEC_REVIEW_OUTPUT", "Stage 3 reviewer output must be an unambiguous JSON object")
 	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	stripReviewCounters(obj)
+	for k, raw := range obj {
+		if strings.EqualFold(k, "findings") {
+			var findings []map[string]json.RawMessage
+			if json.Unmarshal(raw, &findings) == nil {
+				for _, f := range findings {
+					stripReviewCounters(f)
+				}
+				obj[k], _ = json.Marshal(findings)
+			}
+		}
+	}
+	filtered, _ := json.Marshal(obj)
+	dec := json.NewDecoder(bytes.NewReader(filtered))
 	dec.DisallowUnknownFields()
 	var out ReviewOutput
 	if err := dec.Decode(&out); err != nil {
@@ -650,12 +679,32 @@ func AggregatePanelOutputs(s book.State, project string, plan CasePlan, runs []b
 	return verdict, nil
 }
 
+// Only the private launch receipt may supply measurements, never ReviewOutput.
+// Read once, after all siblings have finished, even if the panel was cancelled.
+func (m panelMeasurement) join(r *book.Run) {
+	if m.capture == nil && !m.untrusted {
+		return
+	}
+	a, err := m.receipt(r.ID, r.Attempt)
+	if err != nil {
+		r.Error = strings.TrimSpace(r.Error + " " + usage.ErrUntrusted.Error())
+		a = usage.UnknownAccounting()
+	}
+	r.TokensKnown, r.TokensIn, r.TokensOut = a.Tokens.Known, int(a.Tokens.In), int(a.Tokens.Out)
+	r.CacheKnown, r.CachedTokens = a.Tokens.CacheKnown, int(a.Tokens.Cached)
+	r.CostKnown, r.CostMicro, r.UsageSource = a.Cost.Known, int(a.Cost.Micro), string(a.Cost.Source)
+	r.RateVersion, r.TariffDigest = a.Cost.RateVersion, a.Cost.TariffDigest
+	r.ChargeKnown, r.ChargeMicro = a.Charge.Known, int(a.Charge.Micro)
+}
+
 // executePanel assigns each goroutine a distinct result slot. The first error
 // cancels all siblings, including ones still waiting for a sandbox verdict.
 func (res *Result) executePanel(ctx context.Context, cfg Config, state book.State, prev *book.SpecReview, base ExecuteRequest) ([]ReviewOutput, error) {
 	panelCtx, cancelPanel := context.WithCancelCause(ctx)
 	defer cancelPanel(nil)
 	outputs := make([]ReviewOutput, res.PanelSize)
+	meters := make([]panelMeasurement, res.PanelSize)
+	var terminals sync.Map
 	var wg sync.WaitGroup
 	for i, seat := range res.SelectedSeats {
 		wg.Go(func() {
@@ -663,9 +712,11 @@ func (res *Result) executePanel(ctx context.Context, cfg Config, state book.Stat
 			r.ID = newSpecReviewRunID(res.CaseID, res.Round, i+1)
 			req := base
 			req.RunID, req.Seat, req.Machine = r.ID, seat, r.Machine
-			r.Start = cfg.Now()
+			req.meter, req.terminals = &meters[i], &terminals
+			req.meter.member = req.memberHash()
+			r.Attempt, r.Start = res.Round, cfg.Now()
 			out, tab, err := cfg.Executor.Execute(panelCtx, req)
-			r.End = max(r.Start, cfg.Now())
+			r.Tab, r.End = tab, max(r.Start, cfg.Now())
 			if err == nil {
 				err = out.validateVerdict()
 			}
@@ -674,13 +725,24 @@ func (res *Result) executePanel(ctx context.Context, cfg Config, state book.Stat
 			}
 			if err != nil {
 				cancelPanel(err)
+				r.Status, r.Verdict, r.Error = "fail", "ERROR", "SPEC_REVIEW_FAILED"
+				var f *fault.Fault
+				if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &f) && f.Code == "SPEC_REVIEW_TIMEOUT" {
+					r.Status, r.Verdict, r.Error = "timeout", "TIMEOUT", "SPEC_REVIEW_TIMEOUT"
+				} else if errors.Is(err, context.Canceled) {
+					r.Error = "CANCELLED"
+				}
 				return
 			}
-			r.Tab, r.Status, r.Verdict = tab, "ok", strings.ToUpper(out.Status)
+			r.Status, r.Verdict = "ok", strings.ToUpper(out.Status)
 			outputs[i] = out
 		})
 	}
 	wg.Wait()
+	for i, m := range meters {
+		m.join(&res.Runs[i])
+	}
+	res.Run = &res.Runs[0]
 	return outputs, context.Cause(panelCtx)
 }
 
@@ -830,7 +892,7 @@ func Run(ctx context.Context, cfg Config, req Request) (Result, error) {
 	if cfg.Executor == nil {
 		cfg.Executor = HerdrExecutor{}
 	}
-	outputs, err := res.executePanel(ctx, cfg, state, plan.Prev, ExecuteRequest{
+	outputs, execErr := res.executePanel(ctx, cfg, state, plan.Prev, ExecuteRequest{
 		Project:     cfg.Project,
 		ProjectHome: cfg.Home,
 		CaseID:      plan.CaseID,
@@ -843,10 +905,26 @@ func Run(ctx context.Context, cfg Config, req Request) (Result, error) {
 		Prompt:      prompt,
 		SessionRaw:  sess.RawBytes,
 	})
-	if err != nil {
-		return Result{}, err
+	// A failed panel never advances the review chain. Preserve the entire
+	// execution event (including a successful sibling) independently of the
+	// rejected round. A later commit gate can also reject measured work.
+	failed := func(cause error) (Result, error) {
+		res.SpecReview = book.SpecReview{}
+		if execErr != nil || slices.ContainsFunc(res.Runs, func(r book.Run) bool { return r.UsageSource != "" }) {
+			if saveErr := cfg.Book.Change(0, "spec_review_failed", func(x *book.Tx) error {
+				for _, r := range res.Runs {
+					x.Put(r)
+				}
+				return nil
+			}); saveErr != nil {
+				return res, errors.Join(cause, fault.Wrap("SPEC_REVIEW_ACCOUNTING", "Failed to record panel executions", saveErr))
+			}
+		}
+		return res, cause
 	}
-	res.Run = &res.Runs[0]
+	if execErr != nil {
+		return failed(execErr)
+	}
 	res.SpecReview.RunID = res.Run.ID
 	endAt := res.Run.End
 	for _, r := range res.Runs[1:] {
@@ -856,17 +934,17 @@ func Run(ctx context.Context, cfg Config, req Request) (Result, error) {
 	// Defense-in-depth: confirm read-only Stage 3 execution did not mutate reviewed docs.
 	postPkt, postErr := ReadPacket(cfg.Repo, cfg.Project, req.SpecPath, req.PlanPath, req.TicketsPath)
 	if postErr != nil || postPkt.ManifestSHA256 != pkt.ManifestSHA256 {
-		return Result{}, fault.New("REPO_MUTATED", "Reviewed documents changed during read-only Stage 3 execution")
+		return failed(fault.New("REPO_MUTATED", "Reviewed documents changed during read-only Stage 3 execution"))
 	}
 
 	// Verify findings against live Book state before writing artifacts.
 	liveState, err := cfg.Book.View(0)
 	if err != nil {
-		return Result{}, fault.Wrap("BOOK_VIEW", "Failed to re-read Book state", err)
+		return failed(fault.Wrap("BOOK_VIEW", "Failed to re-read Book state", err))
 	}
 	reviewOut, err := AggregatePanelOutputs(liveState, cfg.Project, plan, res.Runs, outputs, endAt)
 	if err != nil {
-		return Result{}, err
+		return failed(err)
 	}
 
 	sr := res.SpecReview
@@ -874,7 +952,7 @@ func Run(ctx context.Context, cfg Config, req Request) (Result, error) {
 	sr.Status, sr.OpenFindings, sr.Summary = reviewOut.Status, reviewOut.OpenFindings, reviewOut.Summary
 	stored, err := writePanelArtifacts(storeDir, cfg.AllowTempStoreTest, pkt, sr, securityAudit, endAt)
 	if err != nil {
-		return Result{}, err
+		return failed(err)
 	}
 	sr.ReportRelPath, sr.ReportSHA256 = stored.ReportRelPath, stored.ReportSHA256
 
@@ -910,13 +988,17 @@ func Run(ctx context.Context, cfg Config, req Request) (Result, error) {
 		return nil
 	})
 	if err != nil {
-		return Result{}, err
+		return failed(err)
 	}
 
 	return res, nil
 }
 
 func newSpecReviewRunID(caseID string, round, seat int) string {
+	// Case IDs are free text; usage.Scope requires a bounded, whitespace-free ID.
+	if len(caseID) > 200 || strings.ContainsFunc(caseID, func(r rune) bool { return r <= ' ' || r >= 127 }) {
+		caseID = sha256Hex([]byte(caseID))
+	}
 	var buf [6]byte
 	_, _ = rand.Read(buf[:])
 	return fmt.Sprintf("sr-%s-r%d-s%d-%s", caseID, round, seat, hex.EncodeToString(buf[:]))

@@ -1854,7 +1854,7 @@ func TestPanelFailureCancelsSibling(t *testing.T) {
 					return ReviewOutput{}, "", fault.New(code, "seat two failed")
 				}
 			}}
-			_, err := Run(ctx, f.baseConfig(executor), f.reviewRequest("A"))
+			res, err := Run(ctx, f.baseConfig(executor), f.reviewRequest("A"))
 			assertFaultCode(t, err, code)
 			select {
 			case <-stopped:
@@ -1862,8 +1862,14 @@ func TestPanelFailureCancelsSibling(t *testing.T) {
 				t.Fatal("controller did not wait for sibling cleanup")
 			}
 			s, err := f.book.View(0)
-			if ctx.Err() != nil || err != nil || len(s.Runs) != 0 || len(s.SpecReviews) != 0 {
-				t.Fatalf("panel failed to cancel atomically: ctx=%v runs=%d reviews=%d err=%v", ctx.Err(), len(s.Runs), len(s.SpecReviews), err)
+			if ctx.Err() != nil || err != nil || len(s.Runs) != 2 || len(s.SpecReviews) != 0 || s.Seq != 2 ||
+				res.Run == nil || len(res.Runs) != 2 || *res.Run != res.Runs[0] || res.SpecReview.ID != "" {
+				t.Fatalf("failed panel must record both executions but no round: ctx=%v runs=%d reviews=%d err=%v", ctx.Err(), len(s.Runs), len(s.SpecReviews), err)
+			}
+			for _, r := range res.Runs {
+				if s.Runs[r.ID] != r || r.End == 0 || r.Status == "ok" || r.TokensKnown || r.CostKnown {
+					t.Fatalf("failed execution lost, accepted, or incorrectly measured: %+v", r)
+				}
 			}
 		})
 	}
