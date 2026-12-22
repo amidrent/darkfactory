@@ -706,3 +706,83 @@ func TestMigrationDryRunWriteValidationParity(t *testing.T) {
 		})
 	}
 }
+
+func TestMigrationRejectsNonAdjacentSameMillisecondConflicts(t *testing.T) {
+	now := time.Now().UnixMilli()
+	base := now - 10*60*1000
+	t0 := base + 10_000
+	const seat = "agy/gemini-4-neon"
+	for _, tc := range []struct {
+		name string
+		put  func(at int64, value string) any
+	}{
+		{"subscriptions", func(at int64, value string) any {
+			return Signal{ID: "subscription:" + seat, Kind: "subscription", At: at, Ref: value}
+		}},
+		{"quota_snapshots", func(at int64, value string) any {
+			return Signal{ID: "quota:" + seat, Kind: "quota", At: at, Ref: value}
+		}},
+		{"samples", func(at int64, value string) any {
+			free := map[string]int64{"80": 1024, "70": 768, "75": 512}[value]
+			return Sample{ID: "s" + value, Machine: "lab", Role: "worker", Total: 2048, Free: free, At: at}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, path := openTestBook(t)
+			// T -> T+1000 -> conflicting T must not hide behind the high-water
+			// mark at T+1000.
+			for i, step := range []struct {
+				at    int64
+				value string
+			}{
+				{t0, "80"},
+				{t0 + 1000, "70"},
+				{t0, "75"},
+			} {
+				v := tc.put(step.at, step.value)
+				if err := b.Change(base+int64(i+1)*1000, "heartbeat", func(x *Tx) error {
+					switch v := v.(type) {
+					case Signal:
+						x.Put(v)
+					case Sample:
+						x.Put(v)
+					default:
+						return ErrBookReduce
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			b.Close()
+			original, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dry, dryErr := Migrate(t.Context(), migrationTestOptions(path, false, nil))
+			if !errors.Is(dryErr, ErrBookReduce) || dry.OK {
+				t.Fatalf("dry-run: ok=%v err=%v", dry.OK, dryErr)
+			}
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(original, got) {
+				t.Fatal("dry-run changed source Book")
+			}
+			var opened *testTelemetryStore
+			write, writeErr := Migrate(t.Context(), migrationTestOptions(path, true, func(p, generation string, _ time.Time) (MigrationStore, error) {
+				opened = newTestTelemetryStore(p, generation)
+				return opened, nil
+			}))
+			if !errors.Is(writeErr, ErrBookReduce) || write.OK {
+				t.Fatalf("write: ok=%v err=%v", write.OK, writeErr)
+			}
+			if dryErr.Error() != writeErr.Error() {
+				t.Fatalf("error mismatch: dry=%q write=%q", dryErr, writeErr)
+			}
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(original, got) {
+				t.Fatal("write changed source Book")
+			}
+			if _, err := Verify(path); err != nil {
+				t.Fatalf("source damaged: %v", err)
+			}
+		})
+	}
+}

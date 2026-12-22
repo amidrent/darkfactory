@@ -142,6 +142,16 @@ type migrationStream struct {
 	tickHigh    map[string]int64
 	subHigh     map[string]quotaSeed
 	quotaHigh   map[string]quotaSeed
+	// Seen retains every eligible (key, at) observation so a same-instant
+	// conflict cannot hide behind a later high-water mark.
+	subSeen    map[keyAt]quotaSeed
+	quotaSeen  map[keyAt]quotaSeed
+	sampleSeen map[keyAt][32]byte
+}
+
+type keyAt struct {
+	key string
+	at  int64
 }
 
 func (s *migrationStream) checkSource() error {
@@ -252,20 +262,37 @@ func (s *migrationStream) flushSamples(ctx context.Context) error {
 	return nil
 }
 
+func migrationSampleDigest(v Sample) ([32]byte, bool) {
+	c := cloneSample(v)
+	c.ID = ""
+	if len(c.Runs) == 0 {
+		c.Runs = nil
+	}
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return [32]byte{}, false
+	}
+	return sha256.Sum256(raw), true
+}
+
 func (s *migrationStream) sample(ctx context.Context, v Sample) error {
 	if !validMigrationSample(v) {
 		return ErrBookReduce
 	}
-	if prev, ok := s.samplesHigh[v.Machine]; ok {
-		if v.At < prev.At {
-			return nil
+	sum, ok := migrationSampleDigest(v)
+	if !ok {
+		return ErrBookReduce
+	}
+	at := keyAt{v.Machine, v.At}
+	if prev, ok := s.sampleSeen[at]; ok {
+		if prev != sum {
+			return ErrBookReduce
 		}
-		if v.At == prev.At {
-			if !sameMigrationSample(prev, v) {
-				return ErrBookReduce
-			}
-			return nil
-		}
+		return nil
+	}
+	s.sampleSeen[at] = sum
+	if prev, ok := s.samplesHigh[v.Machine]; ok && v.At <= prev.At {
+		return nil
 	}
 	s.samplesHigh[v.Machine] = cloneSample(v)
 	s.result.Eligible["samples"]++
@@ -325,16 +352,16 @@ func (s *migrationStream) signal(ctx context.Context, id string, v Signal, quota
 					return false, ErrBookReduce
 				}
 				seed := quotaSeed{v.At, pct, "unverified"}
-				if prev, ok := s.subHigh[key]; ok {
-					if v.At < prev.at {
+				at := keyAt{key, v.At}
+				if prev, ok := s.subSeen[at]; ok {
+					if prev.value == seed.value && prev.status == seed.status {
 						return true, nil
 					}
-					if v.At == prev.at {
-						if prev.value == seed.value && prev.status == seed.status {
-							return true, nil
-						}
-						return false, ErrBookReduce
-					}
+					return false, ErrBookReduce
+				}
+				s.subSeen[at] = seed
+				if prev, ok := s.subHigh[key]; ok && v.At <= prev.at {
+					return true, nil
 				}
 				s.subHigh[key] = seed
 				s.result.Eligible["subscriptions"]++
@@ -569,16 +596,16 @@ func (s *migrationStream) split(ctx context.Context, m Mark, typ string, p []byt
 		if !validMigrationSeat(seat) || v.value < 0 || v.value > 100 || !validMigrationStatus(v.status) {
 			return m, typ, nil, ErrBookReduce
 		}
-		if prev, ok := s.quotaHigh[seat]; ok {
-			if v.at < prev.at {
+		at := keyAt{seat, v.at}
+		if prev, ok := s.quotaSeen[at]; ok {
+			if prev.value == v.value && prev.status == v.status {
 				continue
 			}
-			if v.at == prev.at {
-				if prev.value == v.value && prev.status == v.status {
-					continue
-				}
-				return m, typ, nil, ErrBookReduce
-			}
+			return m, typ, nil, ErrBookReduce
+		}
+		s.quotaSeen[at] = v
+		if prev, ok := s.quotaHigh[seat]; ok && v.at <= prev.at {
+			continue
 		}
 		s.quotaHigh[seat] = v
 		s.result.Eligible["quota_snapshots"]++
@@ -1708,7 +1735,8 @@ func Migrate(ctx context.Context, o MigrationOptions) (MigrationResult, error) {
 		Equality: []string{"Projects", "Requests", "Tasks", "Words", "Questions", "Decisions", "Runs", "Checks", "Proofs", "SpecReviews", "TrackRuns", "Signals", "Leases", "Changes", "prefixes", "scorecard", "release.Green", "integrity_check", "chain", "book_state"}}
 	s := migrationStream{opt: o, result: &out, dirID: fence.id, pin: pin, now: time.Now().UnixMilli(), renewals: map[string]int64{}, probes: map[string]int64{},
 		samplesHigh: map[string]Sample{}, pulseHigh: map[string]int64{}, leaseHigh: map[string]int64{}, tickHigh: map[string]int64{},
-		subHigh: map[string]quotaSeed{}, quotaHigh: map[string]quotaSeed{}}
+		subHigh: map[string]quotaSeed{}, quotaHigh: map[string]quotaSeed{},
+		subSeen: map[keyAt]quotaSeed{}, quotaSeen: map[keyAt]quotaSeed{}, sampleSeen: map[keyAt][32]byte{}}
 	if err := s.checkSource(); err != nil {
 		return out, err
 	}
