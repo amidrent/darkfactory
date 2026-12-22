@@ -171,13 +171,14 @@ def quiescent():
 def space():
     size = private(a.book).st_size
     # Telemetry is a hard-capped 20 MiB project-quota directory: statvfs there
-    # already reports remaining quota, so subtract existing bytes and never add
-    # reserve_bytes or other roots' charges to that cap.
-    existing = 0
+    # already reports remaining quota. Model actual kernel block quota usage
+    # (directory metadata plus st_blocks*512 for existing telemetry files), so
+    # never subtract st_size, reserve_bytes or other roots' charges from it.
+    existing = private(a.telemetry.parent, True).st_blocks * 512
     for suffix in ('', '-wal', '-shm'):
         p = Path(str(a.telemetry) + suffix)
         if os.path.lexists(p):
-            existing += private(p).st_size
+            existing += private(p).st_blocks * 512
     fs = os.statvfs(a.telemetry.parent)
     require(fs.f_bavail * fs.f_frsize >= max(0, 20*MIB - existing), 'INSUFFICIENT_SPACE')
     # Charge shared devices cumulatively, including the detached rehearsal,

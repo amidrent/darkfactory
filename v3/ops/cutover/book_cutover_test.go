@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -426,26 +427,35 @@ func TestBookCutover(t *testing.T) {
 		}
 	})
 	t.Run("telemetry-space-with-reserve", func(t *testing.T) {
-		f := newGateFixture(t, bin, false)
-		var existing int64
-		for _, suffix := range []string{"", "-wal", "-shm"} {
-			st, err := os.Lstat(f.telem + suffix)
-			if os.IsNotExist(err) {
-				continue
-			}
+		const quota = int64(20 << 20)
+		allocBytes := func(path string) int64 {
+			t.Helper()
+			st, err := os.Lstat(path)
 			must(t, err)
-			existing += st.Size()
+			sys, ok := st.Sys().(*syscall.Stat_t)
+			if !ok {
+				t.Fatalf("missing stat blocks for %s", path)
+			}
+			return sys.Blocks * 512
 		}
-		if existing <= 0 || existing >= 20<<20 {
-			t.Fatalf("unexpected existing telemetry bytes: %d", existing)
+		telemetryAllocated := func(dir, telem string) int64 {
+			t.Helper()
+			total := allocBytes(dir)
+			for _, suffix := range []string{"", "-wal", "-shm"} {
+				p := telem + suffix
+				if _, err := os.Lstat(p); os.IsNotExist(err) {
+					continue
+				} else if err != nil {
+					t.Fatal(err)
+				}
+				total += allocBytes(p)
+			}
+			return total
 		}
-		// Simulate an enforced 20 MiB project quota whose remaining space is
-		// exactly the quota minus the existing telemetry file set. With
-		// reserve_bytes > 0 the telemetry check must still pass (no reserve
-		// added to a hard cap), while other roots still enforce reserve_bytes.
-		avail := int64(20<<20) - existing
-		py := embeddedCutoverPython(t, string(readFile(t, filepath.Join(bin, "book-cutover.sh"))))
-		wrapper := fmt.Sprintf(`import os as _os
+		run := func(t *testing.T, f *gateFixture, avail int64, wantErr string) {
+			t.Helper()
+			py := embeddedCutoverPython(t, string(readFile(t, filepath.Join(bin, "book-cutover.sh"))))
+			wrapper := fmt.Sprintf(`import os as _os
 _os.umask(0o077)
 _real_statvfs = _os.statvfs
 def _statvfs(path):
@@ -454,19 +464,75 @@ def _statvfs(path):
     return _real_statvfs(path)
 _os.statvfs = _statvfs
 `, filepath.Dir(f.telem), avail)
-		scriptArgs := append([]string{"-I", "-", bin}, f.args("--dry-run", "--reserve-bytes", "1")...)
-		cmd := exec.CommandContext(t.Context(), "/usr/bin/python3", scriptArgs...)
-		cmd.Stdin = strings.NewReader(wrapper + py)
-		cmd.Dir = f.home
-		cmd.Env = f.env("")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("quota-capped dry-run failed: %v\n%s", err, out)
+			scriptArgs := append([]string{"-I", "-", bin}, f.args("--dry-run", "--reserve-bytes", "1")...)
+			cmd := exec.CommandContext(t.Context(), "/usr/bin/python3", scriptArgs...)
+			cmd.Stdin = strings.NewReader(wrapper + py)
+			cmd.Dir = f.home
+			cmd.Env = f.env("")
+			out, err := cmd.CombinedOutput()
+			if wantErr != "" {
+				if err == nil || !bytes.Contains(out, []byte(wantErr)) {
+					t.Fatalf("want %s, got %v: %s", wantErr, err, out)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("quota-capped dry-run failed: %v\n%s", err, out)
+			}
+			var report gateReport
+			if json.Unmarshal(out, &report) != nil || !report.OK || report.Phase != "rehearsed" {
+				t.Fatalf("invalid quota-capped report: %s", out)
+			}
 		}
-		var report gateReport
-		if json.Unmarshal(out, &report) != nil || !report.OK || report.Phase != "rehearsed" {
-			t.Fatalf("invalid quota-capped report: %s", out)
-		}
+		t.Run("empty-dir-metadata-block", func(t *testing.T) {
+			f := newGateFixture(t, bin, false)
+			for _, suffix := range []string{"", "-wal", "-shm"} {
+				if err := os.Remove(f.telem + suffix); err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+			}
+			dir := filepath.Dir(f.telem)
+			dirBlocks := allocBytes(dir)
+			if dirBlocks <= 0 || dirBlocks >= quota {
+				t.Fatalf("unexpected directory allocation: %d", dirBlocks)
+			}
+			// The 20 MiB project quota already charges the directory block even
+			// when no telemetry file exists yet.
+			run(t, f, quota-dirBlocks, "")
+		})
+		t.Run("populated-non-page-aligned", func(t *testing.T) {
+			f := newGateFixture(t, bin, false)
+			before, err := os.Stat(f.telem)
+			must(t, err)
+			// Force a non-page-aligned telemetry image; SQLite tolerates trailing
+			// bytes, while the kernel charges the final partial 4 KiB block.
+			file, err := os.OpenFile(f.telem, os.O_WRONLY|os.O_APPEND, 0)
+			must(t, err)
+			_, err = file.Write(make([]byte, 100))
+			must(t, err)
+			must(t, file.Close())
+			after, err := os.Stat(f.telem)
+			must(t, err)
+			if after.Size() == before.Size() || after.Size()%4096 == 0 {
+				t.Fatalf("telemetry file is still page aligned: %d", after.Size())
+			}
+			fileAlloc, rounded := allocBytes(f.telem), (after.Size()+4095)/4096*4096
+			if fileAlloc != rounded || fileAlloc <= after.Size() {
+				t.Fatalf("unexpected allocated bytes: size=%d alloc=%d rounded=%d", after.Size(), fileAlloc, rounded)
+			}
+			total := telemetryAllocated(filepath.Dir(f.telem), f.telem)
+			if total <= allocBytes(filepath.Dir(f.telem))+after.Size() {
+				t.Fatalf("mock did not account block rounding: total=%d", total)
+			}
+			// With reserve_bytes > 0 the telemetry check must still pass (no
+			// reserve added to a hard cap), while other roots enforce reserve.
+			run(t, f, quota-total, "")
+		})
+		t.Run("genuine-shortage", func(t *testing.T) {
+			f := newGateFixture(t, bin, false)
+			total := telemetryAllocated(filepath.Dir(f.telem), f.telem)
+			run(t, f, quota-total-1, "INSUFFICIENT_SPACE")
+		})
 	})
 	t.Run("overlapping-roots-two-way", func(t *testing.T) {
 		roles := []string{"book", "telemetry", "backup", "state"}
