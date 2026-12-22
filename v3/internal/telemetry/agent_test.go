@@ -30,12 +30,23 @@ func TestSigned(t *testing.T) {
 	now := time.Now().UnixMilli()
 	v := book.Sample{At: now, Machine: "lab", Role: "work", Online: true, Total: 1}
 	raw, _ := json.Marshal(v)
-	accept := func(sig string) bool { return Accept(b, map[string]string{"lab": key}, raw, sig, now) == nil }
+	store, _ := openTestStore(t, "")
+	accept := func(sig string) bool {
+		return AcceptToStore(t.Context(), store, b, map[string]string{"lab": key}, raw, sig, now) == nil
+	}
 	if accept(Sign(key+"x", raw)) || !accept(Sign(key, raw)) || accept(Sign(key, raw)) {
 		t.Fatal("binding")
 	}
-	s, _ := b.View(0)
-	if Latest(s, now)["lab"] == nil || Latest(s, now+30000)["lab"] != nil {
+	s, err := b.View(0)
+	if err != nil || s.Seq != 0 || len(s.Samples) != 0 {
+		t.Fatalf("meter changed Book: seq=%d err=%v", s.Seq, err)
+	}
+	cut := store.ForBook(s).ReadState(t.Context(), now)
+	if cut.Stale || cut.Revision != 1 || cut.TelemetryAsOfMs == nil || *cut.TelemetryAsOfMs != now {
+		t.Fatalf("bad read cut: %+v", cut.Freshness)
+	}
+	s.Samples = cut.Samples
+	if Latest(s, now)["lab"] == nil || Latest(s, now+29999)["lab"] == nil || Latest(s, now+30000)["lab"] != nil {
 		t.Fatal("missing gap")
 	}
 }
@@ -151,8 +162,8 @@ func TestAcceptToStoreValidation(t *testing.T) {
 func TestAcceptToStoreConcurrent(t *testing.T) {
 	now := time.Now().UnixMilli()
 	b := agentBook(t, now)
-	s, path := openTestStore(t, "same")
-	peer, err := OpenStore(path, "same")
+	s, path := openTestStore(t, "")
+	peer, err := OpenStore(path, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,6 +228,11 @@ func TestAcceptToStoreUnavailable(t *testing.T) {
 	ctx := t.Context()
 	check(ctx, nil, b, ErrUnavailable)
 	check(ctx, s, nil, ErrUnavailable)
+	foreign, _ := openTestStore(t, "foreign")
+	check(ctx, foreign, b, ErrGeneration)
+	if mustMeta(t, foreign).Revision != 0 {
+		t.Fatal("mismatched generation accepted a sample")
+	}
 	moved := agentBook(t, now)
 	dir, err := moved.PinnedDir()
 	if err != nil {
@@ -305,6 +321,76 @@ func TestAcceptToStoreCompactionAndReset(t *testing.T) {
 		t.Fatal("fresh sample after reset window", err)
 	}
 	checkAgentBook(t, b)
+}
+
+func TestObservatoryCutsRetentionAndCorruption(t *testing.T) {
+	ctx := t.Context()
+	s, _ := openTestStore(t, "")
+	now := floorBucket(time.Now().UnixMilli())
+	s.now = func() time.Time { return time.UnixMilli(now) }
+	old := now - StoreRawRetentionMs - StoreBucketMs
+	if err := s.PutSamples(ctx, []book.Sample{testSample("lab", old), testSample("lab", old+100), testSample("lab", now)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if gap := s.ReadState(ctx, old); !gap.Stale || gap.TelemetryAsOfMs != nil || len(gap.Samples) != 0 {
+		t.Fatal("interpolated a compacted bucket before its actual observation")
+	}
+	v := s.ReadState(ctx, old+100)
+	if p := v.Samples["lab"]; v.Stale || p.At != old+100 || p.Runs != nil {
+		t.Fatalf("bad compacted sample: %+v", p)
+	}
+	if err := s.PutQuota(ctx, "seat", now-quotaFreshMs, intPtr(70), "observed"); err != nil {
+		t.Fatal(err)
+	}
+	if v := s.ReadState(ctx, now-1); v.Quota["seat"] != 70 {
+		t.Fatal("fresh quota missing")
+	}
+	if v := s.ReadState(ctx, now); len(v.Quota) != 0 || v.Samples["lab"].At != now {
+		t.Fatal("expired quota survived or latest raw observation masked")
+	}
+	if err := s.AddHeartbeat(ctx, "daemon", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.writer.ExecContext(ctx, `UPDATE samples SET cpu=101 WHERE step_ms=0`); err != nil {
+		t.Fatal(err)
+	}
+	if v := s.ReadState(ctx, now); !v.Stale || v.TelemetryAsOfMs != nil || v.Samples != nil || v.Heartbeats != nil {
+		t.Fatal("published a partially corrupt cut")
+	}
+	// TTL is enforced on read even when the maintenance loop has stopped.
+	now += StoreRetentionMs + 1
+	if v := s.ReadState(ctx, old+100); !v.Stale || len(v.Samples) != 0 {
+		t.Fatal("expired history was revived")
+	}
+	if pts, f := s.ReadQuotaSeries(ctx, 0, now); !f.Stale || pts != nil {
+		t.Fatal("expired quota series was revived")
+	}
+}
+
+func TestObservatoryBoundedQuotaSeries(t *testing.T) {
+	ctx := t.Context()
+	s, _ := openTestStore(t, "")
+	now := floorBucket(time.Now().UnixMilli())
+	// More than a full response, all within TTL. Seed via one fixture query
+	// rather than forcing one fsync per row on the test host.
+	_, err := s.writer.ExecContext(ctx, `WITH RECURSIVE points(i) AS (
+		VALUES(0) UNION ALL SELECT i+1 FROM points WHERE i<?1
+	) INSERT INTO quota_snapshots(seat,bucket_ms,at_ms,remaining,status)
+	SELECT 'seat'||(i%5), ?2-(i/5)*?3, ?2-(i/5)*?3, i%101, 'observed' FROM points`, maxQuotaPoints, now, StoreBucketMs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	points, f := s.ReadQuotaSeries(ctx, 0, now)
+	if !f.Stale || len(points) != maxQuotaPoints || points[len(points)-1].AtMs != now {
+		t.Fatalf("truncation: length=%d freshness=%+v", len(points), f)
+	}
+	points, f = s.ReadQuotaSeries(ctx, now, now)
+	if f.Stale || len(points) != 5 || points[0].Seat != "seat0" || points[4].Seat != "seat4" {
+		t.Fatalf("inclusive window: length=%d freshness=%+v", len(points), f)
+	}
 }
 
 func TestProcessTree(t *testing.T) {

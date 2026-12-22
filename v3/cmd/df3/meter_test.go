@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"df3/cmd/df3/internal/agent"
@@ -98,6 +99,10 @@ func TestMeterOncePostsSignedSampleToLiveServe(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	before, head, err := book.ReadCurrent(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Reserve a free loopback port, then let `df3 serve --write --meter-keys-file` listen on it.
 	probeLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -122,6 +127,13 @@ func TestMeterOncePostsSignedSampleToLiveServe(t *testing.T) {
 		serveCancel()
 		if err := <-serveErr; err != nil {
 			t.Errorf("df3 serve exited with error: %v", err)
+		}
+		// Both the Book and telemetry writer hold shared lifecycle locks.
+		guard, err := book.LockMaintenance(dbPath)
+		if err != nil {
+			t.Errorf("serve leaked a lifecycle lock: %v", err)
+		} else {
+			guard.Close()
 		}
 	}()
 
@@ -179,12 +191,110 @@ func TestMeterOncePostsSignedSampleToLiveServe(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
 		t.Fatal(err)
 	}
+	after, afterHead, err := book.ReadCurrent(t.Context(), dbPath)
+	if err != nil || after.Seq != before.Seq || afterHead != head || len(after.Samples) != 0 {
+		t.Fatalf("signed meter wrote Book: before=%d after=%d err=%v", before.Seq, after.Seq, err)
+	}
+	reader, err := telemetry.OpenForBook(filepath.Join(filepath.Dir(dbPath), "telemetry.db"), after, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if rev, err := reader.Revision(t.Context()); err != nil || rev != 1 || snap.Revision != rev || snap.Stale || snap.Lost != 0 {
+		t.Fatalf("meter revision=%d state=%+v err=%v", rev, snap.Freshness, err)
+	}
 	host := snap.Hosts["cloud-worker"]
 	if host == nil {
 		t.Fatalf("expected cloud-worker sample in Hosts, got %+v", snap.Hosts)
 	}
 	if !host.Online || host.Role != "worker" || host.Total <= 0 || host.Free < 0 || host.Free > host.Total || host.Disk < 0 || host.Disk > 100 || host.Heartbeat <= 0 {
 		t.Fatalf("unexpected sample values: %+v", host)
+	}
+}
+
+func TestStatusTelemetryHeartbeatAndLegacyReplay(t *testing.T) {
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "private")
+	file, path := filepath.Join(dir, "book.db"), filepath.Join(dir, "telemetry.db")
+	b, err := book.Open(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	now := time.Now().UnixMilli()
+	if err := b.Change(now-60_000, "seed", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "one"})
+		x.Put(book.Project{ID: "two"})
+		x.Put(book.Signal{ID: "pulse:one", Kind: "pulse", At: x.At})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want int64) {
+		t.Helper()
+		var out bytes.Buffer
+		if err := runWithOut(ctx, []string{"status", "--book", file, "--project", "one", "--json"}, &out); err != nil {
+			t.Fatal(err)
+		}
+		var result struct {
+			Projects []struct {
+				ID   string `json:"id"`
+				Beat *int64 `json:"heartbeat_ms"`
+			} `json:"projects"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &result); err != nil || len(result.Projects) != 1 || result.Projects[0].ID != "one" {
+			t.Fatalf("bad filtered status: %s", out.Bytes())
+		}
+		got := result.Projects[0].Beat
+		if want == 0 && got != nil || want != 0 && (got == nil || *got != want) {
+			t.Fatalf("want heartbeat_ms=%d (0 means unknown), got %s", want, out.Bytes())
+		}
+	}
+	check(now - 60_000)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("status initialized the absent telemetry store")
+	}
+	store, err := telemetry.OpenStore(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	check(now - 60_000) // empty unmigrated store
+	if err := store.AddHeartbeat(ctx, "one", now-100); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddHeartbeat(ctx, "one", now+600_000); err != nil {
+		t.Fatal(err)
+	}
+	check(now - 100)
+	generation := strings.Repeat("e", 64)
+	if err := b.Change(now-1, "migration_receipt", func(x *book.Tx) error {
+		x.Put(book.MigrationReceipt{ID: generation, SourceHeadSHA256: generation, BackupSHA256: strings.Repeat("c", 64),
+			SourceSeq: 2, KeptRows: 1, DroppedTelemetryRows: 1, PolicyVersion: "test", AtMs: x.At})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check(0) // neither mismatched observations nor legacy pulses authorize a fallback
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+".old"); err != nil {
+		t.Fatal(err)
+	}
+	check(0)
+	migrated, err := telemetry.OpenStore(path, generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer migrated.Close()
+	check(0)
+	if err := migrated.AddHeartbeat(ctx, "one", now); err != nil {
+		t.Fatal(err)
+	}
+	check(now)
+	if n, err := b.Count(); err != nil || n != 2 {
+		t.Fatalf("status mutated the Book: seq=%d err=%v", n, err)
 	}
 }
 
@@ -226,11 +336,11 @@ func TestMeterEnvCompatAndConflicts(t *testing.T) {
 	}
 
 	positiveCases := []struct {
-		name        string
-		dfKeyFile   string
-		df3KeyFile  string
-		dfMachKey   string
-		df3MachKey  string
+		name       string
+		dfKeyFile  string
+		df3KeyFile string
+		dfMachKey  string
+		df3MachKey string
 	}{
 		{"machine_key_canonical_only", "", "", keyA, ""},
 		{"machine_key_legacy_only", "", "", "", keyA},

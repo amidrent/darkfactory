@@ -6,6 +6,7 @@ import (
 	"df3/internal/fault"
 	"df3/internal/notify"
 	"df3/internal/release"
+	"df3/internal/telemetry"
 	"encoding/json"
 	"errors"
 	"io"
@@ -46,7 +47,22 @@ func projectStatus(ctx context.Context, file, project string, out io.Writer) err
 			return fault.New("STATUS_READ", "Check ledger schema and WAL access")
 		}
 	}
-	return writeStatus(out, s, head, latestQueue(s), project)
+	// A failed read is not proof that a legacy pulse is still authoritative.
+	// Only an absent or genuinely empty pre-migration store permits replay.
+	asOf := time.Now().UnixMilli()
+	path := filepath.Join(filepath.Dir(abs), "telemetry.db")
+	store, err := telemetry.OpenForBook(path, s, false)
+	var beats map[string]int64
+	if err == nil {
+		defer store.Close()
+		beats, err = store.ReadHeartbeats(ctx, asOf)
+	} else if _, statErr := os.Lstat(path); os.IsNotExist(statErr) {
+		err = nil
+	}
+	if len(s.MigrationReceipts) == 0 && err == nil && len(beats) == 0 {
+		return writeStatus(out, s, head, latestQueue(s), project)
+	}
+	return writeStatusWithHeartbeats(out, s, head, latestQueue(s), project, beats)
 }
 
 // latestQueue returns the queue snapshot with the highest logical timestamp.
@@ -69,7 +85,17 @@ func latestQueue(s book.State) book.Queue {
 	return best
 }
 
+// writeStatus preserves the legacy replay projection, including its zero
+// sentinel. A live store supplies actual observations or explicit unknowns.
 func writeStatus(out io.Writer, s book.State, head string, queue book.Queue, project string) error {
+	beats := make(map[string]int64, len(s.Projects))
+	for id := range s.Projects {
+		beats[id] = s.Signals["pulse:"+id].At
+	}
+	return writeStatusWithHeartbeats(out, s, head, queue, project, beats)
+}
+
+func writeStatusWithHeartbeats(out io.Writer, s book.State, head string, queue book.Queue, project string, beats map[string]int64) error {
 	projects := []any{}
 	tasks := []any{}
 	requests := []any{}
@@ -81,7 +107,11 @@ func writeStatus(out io.Writer, s book.State, head string, queue book.Queue, pro
 		if project != "" && id != project {
 			continue
 		}
-		projects = append(projects, map[string]any{"id": p.ID, "rank": p.Rank, "slots": p.Slots, "publish": p.Push, "heartbeat_ms": s.Signals["pulse:"+id].At})
+		var heartbeat *int64
+		if at, ok := beats[id]; ok {
+			heartbeat = &at
+		}
+		projects = append(projects, map[string]any{"id": p.ID, "rank": p.Rank, "slots": p.Slots, "publish": p.Push, "heartbeat_ms": heartbeat})
 	}
 	for _, id := range slices.Sorted(maps.Keys(s.Requests)) {
 		r := s.Requests[id]

@@ -518,24 +518,39 @@ From the assigned Herdr worktree
 				if kErr != nil {
 					return kErr
 				}
-				app.Keys = loaded
+				app.MeterKeys = loaded
 			}
 			if len(envMachineKeys) > 0 {
-				if app.Keys == nil {
-					app.Keys = envMachineKeys
+				if app.MeterKeys == nil {
+					app.MeterKeys = envMachineKeys
 				} else {
 					for k, v := range envMachineKeys {
-						app.Keys[k] = v
+						app.MeterKeys[k] = v
 					}
 				}
 			}
 		}
-		srv := http.Server{Addr: *addr, Handler: app, ReadHeaderTimeout: 4 * time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 16384}
+		srv := http.Server{Addr: *addr, Handler: &app, ReadHeaderTimeout: 4 * time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 16384}
 		var reader serveReader
 		if live != nil {
 			reader = live
 		}
-		e = serveVerified(ctx, &srv, reader, *headReceipt)
+		defer func() {
+			if app.Telemetry != nil && app.Telemetry.Close() != nil {
+				fmt.Fprintln(os.Stderr, "dfc TELEMETRY_UNAVAILABLE · Store close failed")
+			}
+		}()
+		e = serveVerified(ctx, &srv, reader, *headReceipt, func(state book.State) {
+			// Do not create or trust a sibling before Book admission. Degraded
+			// reads remain available; meter writes will fail closed with 503.
+			path, err := telemetry.BookStorePath(live)
+			if err == nil {
+				app.Telemetry, err = telemetry.OpenForBook(path, state, *write && !*mini)
+			}
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "dfc TELEMETRY_UNAVAILABLE · Serving Book without telemetry")
+			}
+		})
 		if e == http.ErrServerClosed {
 			return nil
 		}
@@ -573,7 +588,7 @@ type serveReader interface {
 
 // Admission is synchronous. Neither a failed genesis/continuity check nor an
 // unusable live projection or non-green proof may reach warmup or bind a port.
-func serveVerified(ctx context.Context, srv serveListener, live serveReader, receipt string) error {
+func serveVerified(ctx context.Context, srv serveListener, live serveReader, receipt string, onAdmission ...func(book.State)) error {
 	var warmup serveEvents
 	if live != nil {
 		var err error
@@ -594,6 +609,9 @@ func serveVerified(ctx context.Context, srv serveListener, live serveReader, rec
 		}
 		if err := checkBookProofs(state); err != nil {
 			return err
+		}
+		for _, setup := range onAdmission {
+			setup(state)
 		}
 		// Admission already warmed View. Expose only the remaining cold
 		// projection, not a second unchecked read of the live state.

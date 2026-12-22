@@ -39,12 +39,16 @@ type Server struct {
 	PublicOrigin        string
 	TailscaleOwner      string
 	Owner               int64
-	Keys                map[string]string
+	MeterKeys           map[string]string
+	Telemetry           *telemetry.Store
 	Write, MiniOnly     bool
 	AuthProbe           func(time.Time) []telemetry.AuthWarning
 }
 type Snapshot struct {
 	book.State
+	telemetry.Freshness
+	Heartbeats   map[string]int64       `json:"heartbeats"`
+	LatestQuota  []telemetry.QuotaPoint `json:"quota_latest"`
 	At           int64
 	Queue        []book.Candidate
 	Quota        map[string]int
@@ -65,7 +69,7 @@ func Project(s book.State, at, from int64, demoMode, mini bool) Snapshot {
 	var l scheduler.Limits
 	var last int64
 	for _, q := range s.Queues {
-		if q.At > last {
+		if q.At <= at && q.At > last {
 			last = q.At
 			l = scheduler.Limits{FreeMiB: q.Free, Slots: q.Slots, Quota: q.Quota, SlotMiB: q.SlotMiB, Killed: q.Killed}
 		}
@@ -116,37 +120,40 @@ func Project(s book.State, at, from int64, demoMode, mini bool) Snapshot {
 		if statusSince[id] == 0 {
 			if t.Returned > 0 && t.Returned <= at {
 				statusSince[id] = t.Returned
-			} else if t.Created > 0 {
+			} else if t.Created > 0 && t.Created <= at {
 				statusSince[id] = t.Created
 			}
 		}
 	}
 	v := Snapshot{
 		MaxSpecReviewRounds: book.MaxSpecReviewRounds,
-
-		At:           at,
-		Queue:        scheduler.Rank(s, l),
-		Quota:        l.Quota,
-		AuthWarnings: authWarnings,
-		MemGuards:    memGuards,
-		StatusSince:  statusSince,
-		Slots:        l.Slots,
-		Free:         l.FreeMiB,
-		Hosts:        hosts,
-		Diagnostics:  diagnostics.Window(s, from, at),
+		Freshness:           telemetry.Freshness{AsOfMs: at, Stale: !demoMode},
+		At:                  at,
+		Queue:               scheduler.Rank(s, l),
+		Quota:               l.Quota,
+		AuthWarnings:        authWarnings,
+		MemGuards:           memGuards,
+		StatusSince:         statusSince,
+		Slots:               l.Slots,
+		Free:                l.FreeMiB,
+		Hosts:               hosts,
+		Diagnostics:         diagnostics.Window(s, from, at),
 	}
 	// Only decision liveness markers may reach the owner UI, not signal
 	// references, operational signals or revocation reasons.
 	var markers map[string]book.Signal
 	if !mini {
 		for k, sig := range s.Signals {
+			if sig.At > at {
+				continue
+			}
 			if strings.HasPrefix(k, book.DecisionRevokedSignalPrefix) || strings.HasPrefix(k, book.DecisionConsumedSignalPrefix) {
 				if markers == nil {
 					markers = make(map[string]book.Signal)
 				}
 				markers[k] = book.Signal{ID: k, Kind: sig.Kind, At: sig.At}
 			}
-			if strings.HasPrefix(k, "probe:") && sig.Ref != "" {
+			if strings.HasPrefix(k, "probe:") && (sig.Ref == "observed" || sig.Ref == "QUOTA_UNAVAILABLE") {
 				if v.Probes == nil {
 					v.Probes = map[string]string{}
 				}
@@ -154,6 +161,23 @@ func Project(s book.State, at, from int64, demoMode, mini bool) Snapshot {
 			}
 		}
 	}
+	// State is a value but its maps may be shared with another projection.
+	// Never expose old dispatch percentages as a second, unbounded quota feed.
+	if !demoMode {
+		s.Queues = maps.Clone(s.Queues)
+		for k, q := range s.Queues {
+			if q.At > at {
+				delete(s.Queues, k)
+				continue
+			}
+			q.Quota = nil
+			s.Queues[k] = q
+		}
+	}
+	s.Tasks = maps.Clone(s.Tasks)
+	s.Requests = maps.Clone(s.Requests)
+	s.Projects = maps.Clone(s.Projects)
+	s.Runs = maps.Clone(s.Runs)
 	for k, t := range s.Tasks {
 		t.Worktree = ""
 		t.Source = ""
@@ -193,7 +217,7 @@ func Project(s book.State, at, from int64, demoMode, mini bool) Snapshot {
 		s.Projects[k] = p
 	}
 	for k, r := range s.Runs {
-		r.Tab = ""
+		r.Tab, r.Machine = "", ""
 		if mini {
 			r.Error = ""
 		}
@@ -216,13 +240,19 @@ func Project(s book.State, at, from int64, demoMode, mini bool) Snapshot {
 	// Raw TrackRun facts (including phase digests) never travel through the
 	// embedded State projection; M1-32 alone adds a separate sanitized field.
 	s.TrackRuns = nil
-	// The receipt's event mark is also keyed by the private source head.
-	if len(s.MigrationReceipts) != 0 {
-		s.History = slices.DeleteFunc(slices.Clone(s.History), func(m book.Mark) bool { return m.Kind == "migration_receipt" })
+	// Event marks can themselves be keyed by a private signal or source head.
+	if len(s.MigrationReceipts) != 0 || !demoMode && len(s.Signals) != 0 {
+		s.History = slices.DeleteFunc(slices.Clone(s.History), func(m book.Mark) bool {
+			_, signal := s.Signals[m.ID]
+			return m.Kind == "migration_receipt" || !demoMode && signal
+		})
 	}
 	s.MigrationReceipts = nil
 	s.Signals = markers
 	if mini {
+		s.Decisions = maps.Clone(s.Decisions)
+		s.Checks = maps.Clone(s.Checks)
+		s.Questions = maps.Clone(s.Questions)
 		for k, v := range s.Decisions {
 			v.Reason = htmlsnap.Safe(v.Reason)
 			s.Decisions[k] = v
@@ -371,13 +401,26 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body := http.MaxBytesReader(w, r.Body, 65536)
-	if !mini && s.Write && path == "/api/sample" && r.Method == "POST" && s.Live != nil {
-		var data strings.Builder
-		if _, e := io.Copy(&data, body); e != nil || len(r.Header.Values("X-Signature")) != 1 || r.URL.RawQuery != "" || telemetry.Accept(s.Live, s.Keys, []byte(data.String()), r.Header.Get("X-Signature"), time.Now().UnixMilli()) != nil {
+	if path == "/api/sample" && r.Method == http.MethodPost {
+		if mini || !s.Write || r.Host != s.Host || origin != "" && origin != "http://"+s.Host ||
+			len(r.Header.Values("X-Signature")) != 1 || r.URL.RawQuery != "" || r.URL.ForceQuery {
 			deny()
 			return
 		}
-		w.WriteHeader(http.StatusNoContent)
+		data, err := io.ReadAll(body)
+		if err != nil {
+			deny()
+			return
+		}
+		err = telemetry.AcceptToStore(r.Context(), s.Telemetry, s.Live, s.MeterKeys, data, r.Header.Get("X-Signature"), time.Now().UnixMilli())
+		switch {
+		case err == nil:
+			w.WriteHeader(http.StatusNoContent)
+		case errors.Is(err, telemetry.ErrInvalid), errors.Is(err, book.ErrDenied):
+			deny()
+		default:
+			http.Error(w, "Телеметрия недоступна", http.StatusServiceUnavailable)
+		}
 		return
 	}
 	q, parseErr := url.ParseQuery(r.URL.RawQuery)
@@ -584,28 +627,20 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if path == "/api/events" && !mini {
+		if q.Has("at") {
+			deny()
+			return
+		}
 		h.Set("Content-Type", "text/event-stream")
+		store := s.Telemetry
+		if demoMode {
+			store = nil
+		}
+		start := time.Now()
 		timer := time.NewTicker(time.Second)
 		defer timer.Stop()
-		last := -1
-		for {
-			n, e := db.Count()
-			if e != nil {
-				return
-			}
-			if n != last {
-				fmt.Fprintf(w, "data: %d\n\n", n)
-				if http.NewResponseController(w).Flush() != nil {
-					return
-				}
-				last = n
-			}
-			select {
-			case <-r.Context().Done():
-				return
-			case <-timer.C:
-			}
-		}
+		streamEvents(w, r, db, store, start, timer.C)
+		return
 	}
 	if path == "/api/factory-events" {
 		if mini {
@@ -668,9 +703,40 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	var store *telemetry.Store
+	if !demoMode && s.Telemetry != nil && (path == "/api/state" || path == "/api/scorecard") {
+		binding := state
+		if q.Has("at") && len(state.MigrationReceipts) == 0 {
+			// A pre-receipt prefix can still belong to a compacted Book. Only
+			// consult the verified current generation, never its observations.
+			binding, e = db.View(0)
+		}
+		if e == nil {
+			store = s.Telemetry.ForBook(binding)
+		}
+	}
 	switch path {
 	case "/api/state":
+		var ops telemetry.StateView
+		if !demoMode {
+			ops = store.ReadState(r.Context(), at)
+			// Preserve legacy replay only for an unmigrated Book without a
+			// store. Never let an older Book sample defeat an offline meter.
+			if s.Telemetry != nil || len(state.MigrationReceipts) != 0 {
+				state.Samples = ops.Samples
+			}
+		}
 		v := Project(state, at, from, demoMode, mini)
+		if !demoMode {
+			v.Freshness, v.Heartbeats = ops.Freshness, ops.Heartbeats
+			v.Quota, v.LatestQuota = ops.Quota, ops.LatestQuota
+			v.Diagnostics.Heartbeat = ops.Heartbeats["daemon"]
+			if v.Diagnostics.Heartbeat == 0 {
+				for _, beat := range ops.Heartbeats {
+					v.Diagnostics.Heartbeat = max(v.Diagnostics.Heartbeat, beat)
+				}
+			}
+		}
 		if !demoMode && !mini && !q.Has("at") {
 			probe := s.AuthProbe
 			if probe == nil {
@@ -698,7 +764,16 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "INVALID_WINDOW"})
 			return
 		}
-		_ = json.NewEncoder(w).Encode(rep)
+		if demoMode {
+			_ = json.NewEncoder(w).Encode(rep)
+			return
+		}
+		series, freshness := store.ReadQuotaSeries(r.Context(), rep.FromMs, at)
+		_ = json.NewEncoder(w).Encode(struct {
+			scorecard.Report
+			telemetry.Freshness
+			QuotaSeries []telemetry.QuotaPoint `json:"quota_series"`
+		}{rep, freshness, series})
 	case "/api/snapshot":
 		if mini {
 			deny()
@@ -709,6 +784,60 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		htmlsnap.Render(w, state, at)
 	default:
 		http.NotFound(w, r)
+	}
+}
+
+// Do not let an unavailable ancillary read reset the stream's high-water mark.
+func eventRevision(ctx context.Context, db *book.Book, store *telemetry.Store, previous int64) int64 {
+	state, err := db.View(0)
+	if err != nil {
+		return previous
+	}
+	rev, err := store.ForBook(state).Revision(ctx)
+	if err != nil {
+		return previous
+	}
+	return max(previous, rev)
+}
+
+// The visible client owns the connection and its 30 s disconnected fallback.
+// Only Book changes produce default numeric messages. A named refresh carries
+// the telemetry revision, not a fabricated Book sequence or cursor.
+func streamEvents(w http.ResponseWriter, r *http.Request, db *book.Book, store *telemetry.Store, now time.Time, ticks <-chan time.Time) {
+	last := -1
+	var revision int64
+	var next time.Time
+	for {
+		n, err := db.Count()
+		if err != nil {
+			return
+		}
+		changed := n != last
+		if changed {
+			if _, err := fmt.Fprintf(w, "data: %d\n\n", n); err != nil {
+				return
+			}
+		}
+		if store != nil && !now.Before(next) {
+			next = now.Add(15 * time.Second)
+			rev := eventRevision(r.Context(), db, store, revision)
+			if last >= 0 && rev > revision {
+				if _, err := fmt.Fprintf(w, "event: telemetry\ndata: {\"revision\":%d}\n\n", rev); err != nil {
+					return
+				}
+				changed = true
+			}
+			revision = rev
+		}
+		if changed && http.NewResponseController(w).Flush() != nil {
+			return
+		}
+		last = n
+		select {
+		case <-r.Context().Done():
+			return
+		case now = <-ticks:
+		}
 	}
 }
 
