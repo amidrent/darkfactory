@@ -3,10 +3,7 @@ package engine
 import (
 	"context"
 	"df3/internal/book"
-	"df3/internal/runtime"
 	"df3/internal/telemetry"
-	"fmt"
-	"path/filepath"
 	"sync"
 	"time"
 )
@@ -15,6 +12,9 @@ import (
 // block admission, the five-minute decision clock or the dispatcher pulse.
 func (e *Engine) Run(ctx context.Context, spool string) error {
 	ctx, cancel := context.WithCancel(ctx)
+	var pulses pulseWriter
+	defer pulses.close()
+	members := []Member{{Engine: e, Spool: spool}}
 	var wg sync.WaitGroup
 	defer func() { cancel(); wg.Wait() }()
 	wake := make(chan struct{}, 1)
@@ -42,7 +42,7 @@ func (e *Engine) Run(ctx context.Context, spool string) error {
 	var deadline <-chan time.Time
 	var last time.Time
 	for {
-		pulse := time.Since(last) >= 15*time.Second
+		pulse := time.Since(last) >= pulseInterval
 		n, err := e.B.Watermark()
 		if err != nil {
 			return err
@@ -50,21 +50,7 @@ func (e *Engine) Run(ctx context.Context, spool string) error {
 		if pulse || previous != n {
 			if pulse {
 				last = time.Now()
-				if err = runtime.Atomic(filepath.Join(spool, "heartbeat"), []byte(fmt.Sprint(last.UnixMilli()))); err != nil {
-					return err
-				}
-				if err = e.Reconcile(spool); err != nil {
-					return err
-				}
-				if err = e.B.Change(0, "heartbeat", func(x *book.Tx) error {
-					key := "pulse:" + e.Project
-					v := x.Signals[key]
-					if v.At > 0 && x.At-v.At > 30000 {
-						x.Put(book.Signal{ID: fmt.Sprintf("miss:%d", x.At), Kind: "miss", At: x.At, Ref: e.Project})
-					}
-					x.Put(book.Signal{ID: key, Kind: "pulse", At: x.At})
-					return nil
-				}); err != nil {
+				if err = pulses.tick(e.B, members, last.UnixMilli()); err != nil {
 					return err
 				}
 			}

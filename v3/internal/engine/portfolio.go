@@ -7,7 +7,6 @@ import (
 	"df3/internal/runtime"
 	"df3/internal/scheduler"
 	"df3/internal/telemetry"
-	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -25,6 +24,7 @@ type Portfolio struct {
 	Limits  scheduler.Limits
 	Probes  map[string]Probe
 	Stop    string
+	pulses  pulseWriter
 }
 
 func stopped(path string) bool {
@@ -58,6 +58,11 @@ func (p *Portfolio) validate() error {
 // modifying the registered slot counts or the scheduler's priority algorithm.
 func (p *Portfolio) dispatch(free int, launch func(*Engine, book.Lease)) error {
 	l := p.Limits
+	var err error
+	l.BookDir, err = p.B.PinnedDir()
+	if err != nil {
+		return err
+	}
 	l.Killed = l.Killed || stopped(p.Stop)
 	l.FreeMiB = free
 	l.Quota = map[string]int{}
@@ -142,24 +147,7 @@ func (p *Portfolio) dispatch(free int, launch func(*Engine, book.Lease)) error {
 	return nil
 }
 func (p *Portfolio) pulse() error {
-	for _, m := range p.Members {
-		if err := runtime.Atomic(filepath.Join(m.Spool, "heartbeat"), []byte(fmt.Sprint(time.Now().UnixMilli()))); err != nil {
-			return fault.Wrap("HEARTBEAT", "Cannot write the project heartbeat", err)
-		}
-		if err := m.Engine.Reconcile(m.Spool); err != nil {
-			return err
-		}
-	}
-	return p.B.Change(0, "heartbeat", func(x *book.Tx) error {
-		for _, m := range p.Members {
-			k := "pulse:" + m.Engine.Project
-			if v := x.Signals[k]; v.At > 0 && x.At-v.At > 30000 {
-				x.Put(book.Signal{ID: fmt.Sprintf("miss:%s:%d", m.Engine.Project, x.At), Kind: "miss", At: x.At, Ref: m.Engine.Project})
-			}
-			x.Put(book.Signal{ID: k, Kind: "pulse", At: x.At})
-		}
-		return nil
-	})
+	return p.pulses.tick(p.B, p.Members, time.Now().UnixMilli())
 }
 
 // GC is best effort: a failed snapshot or repository inspection can wait for
@@ -187,6 +175,7 @@ func (p *Portfolio) Run(parent context.Context) error {
 		return err
 	}
 	ctx, cancel := context.WithCancel(parent)
+	defer p.pulses.close()
 	var wg sync.WaitGroup
 	defer func() { cancel(); wg.Wait() }()
 	wake := make(chan struct{}, 1)
@@ -246,17 +235,17 @@ func (p *Portfolio) Run(parent context.Context) error {
 	var deadline <-chan time.Time
 	previous := -1
 	for {
-		pulse := time.Since(last) >= 15*time.Second
+		pulse := time.Since(last) >= pulseInterval
 		n, err := p.B.Watermark()
 		if err != nil {
 			return err
 		}
 		if pulse || n != previous {
 			if pulse {
+				last = time.Now()
 				if err = p.pulse(); err != nil {
 					return err
 				}
-				last = time.Now()
 			}
 			_, free := telemetry.Memory()
 			if err = p.dispatch(int(free), launch); err != nil {
