@@ -21,6 +21,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -36,13 +37,14 @@ type Server struct {
 	Assets              fs.FS
 	Host, Secret, Token string
 	MiniOrigin          string
-	PublicOrigin        string
-	TailscaleOwner      string
-	Owner               int64
-	MeterKeys           map[string]string
-	Telemetry           *telemetry.Store
-	Write, MiniOnly     bool
-	AuthProbe           func(time.Time) []telemetry.AuthWarning
+	// Legacy assertions only. Neither field enables a listener or header auth.
+	PublicOrigin    string
+	TailscaleOwner  string
+	Owner           int64
+	MeterKeys       map[string]string
+	Telemetry       *telemetry.Store
+	Write, MiniOnly bool
+	AuthProbe       func(time.Time) []telemetry.AuthWarning
 }
 
 // OwnerTrackRun is a positive allowlist, not an embedded Book fact. In
@@ -82,6 +84,7 @@ func ownerTrackRuns(runs map[string]book.TrackRun) map[string]OwnerTrackRun {
 type Snapshot struct {
 	book.State
 	TrackRuns map[string]OwnerTrackRun `json:",omitempty"`
+	Incidents map[string]OwnerIncident `json:",omitempty"`
 	telemetry.Freshness
 	Heartbeats   map[string]int64       `json:"heartbeats"`
 	LatestQuota  []telemetry.QuotaPoint `json:"quota_latest"`
@@ -278,14 +281,15 @@ func Project(s book.State, at, from int64, demoMode, mini bool) Snapshot {
 	// rely on the outer JSON field shadowing a raw embedded map.
 	if !demoMode && !mini {
 		v.TrackRuns = ownerTrackRuns(s.TrackRuns)
+		v.Incidents = OwnerIncidents(s, at, demoMode, mini)
 	}
 	s.TrackRuns = nil
 	// Event marks can themselves be keyed by a private release step, signal or source head.
-	if len(s.ReleaseSteps) != 0 || len(s.MigrationReceipts) != 0 || !demoMode && len(s.Signals) != 0 {
+	if len(s.ReleaseSteps) != 0 || len(s.MigrationReceipts) != 0 || len(s.Signals) != 0 {
 		s.History = slices.DeleteFunc(slices.Clone(s.History), func(m book.Mark) bool {
 			_, step := s.ReleaseSteps[m.ID]
 			_, signal := s.Signals[m.ID]
-			return step || m.Kind == "migration_receipt" || !demoMode && signal
+			return step || m.Kind == "migration_receipt" || signal
 		})
 	}
 	// Failed proofs repeat the private output digest for recovery binding.
@@ -379,25 +383,85 @@ func ValidMiniOrigin(origin string) bool {
 	return ok
 }
 
-func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	h := w.Header()
-	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self' https://web.telegram.org")
+func securityHeaders(h http.Header, tailnet bool) {
+	ancestors := "'self' https://web.telegram.org"
+	if tailnet {
+		ancestors = "'none'"
+		h.Set("X-Frame-Options", "DENY")
+	}
+	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors "+ancestors)
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Cache-Control", "no-store")
 	h.Set("Referrer-Policy", "no-referrer")
-	deny := func() { http.Error(w, "Нет доступа", http.StatusForbidden) }
+}
+
+func ownerAsset(path string) bool {
+	return path == "/" || path == "/manifest.webmanifest" || path == "/sw.js" ||
+		strings.HasPrefix(path, "/assets/") || strings.HasPrefix(path, "/icons/")
+}
+
+func (s Server) serveAsset(w http.ResponseWriter, r *http.Request, path string, tailnet bool) {
+	h := w.Header()
+	switch path {
+	case "/manifest.webmanifest":
+		h.Set("Content-Type", "application/manifest+json; charset=utf-8")
+	case "/sw.js":
+		h.Set("Content-Type", "application/javascript; charset=utf-8")
+		if !tailnet {
+			h.Set("Cache-Control", "no-cache")
+		}
+	}
+	if s.Assets == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if tailnet {
+		// Never delegate a directory listing, path redirect or SPA fallback.
+		name := strings.TrimPrefix(path, "/")
+		if path == "/" {
+			name = "index.html"
+		}
+		data, err := fs.ReadFile(s.Assets, name)
+		if err != nil {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
+		return
+	}
+	http.StripPrefix(strings.TrimSuffix(r.URL.Path, path), http.FileServerFS(s.Assets)).ServeHTTP(w, r)
+}
+
+// ServeHTTP is the loopback profile. The tailnet listener uses a separate
+// immutable handler; no request header can opt this handler into that mode.
+func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	securityHeaders(h, false)
+	deny := func() { w.WriteHeader(http.StatusForbidden) }
 	path := r.URL.Path
 	mini := strings.HasPrefix(path, "/miniapp/")
-	publicOrigin, publicHost, hasPublic := canonicalHTTPSOrigin(s.PublicOrigin)
-	reqPublicHost, reqPublicHostOK := "", false
-	if hasPublic && !mini {
-		_, reqPublicHost, reqPublicHostOK = canonicalHTTPSOrigin("https://" + r.Host)
+	if s.Host == "" || r.Host != s.Host || len(r.Header.Values(loginHeader)) != 0 {
+		deny()
+		return
 	}
-	hostOK := r.Host == s.Host || (hasPublic && !mini && reqPublicHostOK && reqPublicHost == publicHost)
+	// net/http supplies the actual socket addresses on network requests.
+	// A misbound listener must not become local merely because Host matches.
+	if addr := r.Context().Value(http.LocalAddrContextKey); addr != nil {
+		local, ok := addr.(*net.TCPAddr)
+		peer, err := netip.ParseAddrPort(r.RemoteAddr)
+		if !ok || !local.IP.IsLoopback() || local.String() != s.Host || err != nil || !peer.Addr().IsLoopback() {
+			deny()
+			return
+		}
+	}
+	if path == "/api/incidents" || path == "/api/incidents/ack" {
+		s.ServeIncidents(w, r)
+		return
+	}
 	origin := r.Header.Get("Origin")
 	reqOrigin, _, reqOriginOK := canonicalHTTPSOrigin(origin)
 	miniOrigin, _, hasMiniOrigin := canonicalHTTPSOrigin(s.MiniOrigin)
-	allowed := origin == "" || origin == "http://"+s.Host || (hasPublic && !mini && reqOriginOK && reqOrigin == publicOrigin) || (mini && hasMiniOrigin && reqOriginOK && reqOrigin == miniOrigin)
+	allowed := origin == "" || origin == "http://"+s.Host || mini && hasMiniOrigin && reqOriginOK && reqOrigin == miniOrigin
 	secFetchSites := r.Header.Values("Sec-Fetch-Site")
 	crossSite := false
 	for _, v := range secFetchSites {
@@ -415,7 +479,7 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	secFetchDest := strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest"))
 	safeDest := secFetchDest == "" || strings.EqualFold(secFetchDest, "document")
 	crossSiteOK := path == "/miniapp/" || (r.Method == http.MethodGet && path == "/" && len(r.Header.Values("Sec-Fetch-Mode")) == 1 && strings.EqualFold(secFetchMode, "navigate") && len(r.Header.Values("Sec-Fetch-Dest")) <= 1 && safeDest)
-	if !hostOK || r.URL.IsAbs() || strings.Contains(path, "..") || r.URL.RawPath != "" || s.MiniOnly && !mini || len(r.Header.Values("Origin")) > 1 || len(secFetchSites) > 1 || !allowed || crossSite && !crossSiteOK {
+	if r.URL.IsAbs() || strings.Contains(path, "..") || r.URL.RawPath != "" || s.MiniOnly && !mini || len(r.Header.Values("Origin")) > 1 || len(secFetchSites) > 1 || !allowed || crossSite && !crossSiteOK {
 		deny()
 		return
 	}
@@ -431,33 +495,20 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		if !ownerAsset(path) || r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.NotFound(w, r)
 			return
 		}
-		switch path {
-		case "/manifest.webmanifest":
-			h.Set("Content-Type", "application/manifest+json; charset=utf-8")
-		case "/sw.js":
-			h.Set("Content-Type", "application/javascript; charset=utf-8")
-			h.Set("Cache-Control", "no-cache")
-		default:
-			if path != "/" && !strings.HasPrefix(path, "/assets/") && !strings.HasPrefix(path, "/icons/") {
-				http.NotFound(w, r)
-				return
-			}
-		}
-		http.StripPrefix(strings.TrimSuffix(r.URL.Path, path), http.FileServerFS(s.Assets)).ServeHTTP(w, r)
+		s.serveAsset(w, r, path, false)
 		return
 	}
-	body := http.MaxBytesReader(w, r.Body, 65536)
 	if path == "/api/sample" && r.Method == http.MethodPost {
-		if mini || !s.Write || r.Host != s.Host || origin != "" && origin != "http://"+s.Host ||
+		if mini || !s.Write || origin != "" && origin != "http://"+s.Host ||
 			len(r.Header.Values("X-Signature")) != 1 || r.URL.RawQuery != "" || r.URL.ForceQuery {
 			deny()
 			return
 		}
-		data, err := io.ReadAll(body)
+		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 65536))
 		if err != nil {
 			deny()
 			return
@@ -473,6 +524,57 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	auth := r.Header.Get("Authorization")
+	if len(r.Header.Values("Authorization")) > 1 {
+		deny()
+		return
+	}
+	authSource := ""
+	if mini {
+		if !strings.HasPrefix(auth, "tma ") || !telegram.Init(strings.TrimPrefix(auth, "tma "), s.Token, s.Owner, time.Now().Unix()) {
+			deny()
+			return
+		}
+	} else if len(s.Secret) >= 32 && hmac.Equal([]byte(auth), []byte("Bearer "+s.Secret)) {
+		// Native clients send neither browser header. When present, both
+		// must identify the local origin.
+		if r.Method == http.MethodPost && (len(r.Header.Values("Origin")) != 0 || len(secFetchSites) != 0) &&
+			(origin != "http://"+s.Host || len(secFetchSites) != 1 || secFetchSites[0] != "same-origin") {
+			deny()
+			return
+		}
+		authSource = "api_owner_key"
+	}
+	s.serveAPI(w, r, path, mini, authSource)
+}
+
+// Distinguish rejection by the owner operation from a failure to open, verify
+// or commit the Book. A failed request is never replayed by the handler.
+func ownerChange(w http.ResponseWriter, r *http.Request, db *book.Book, tick int64, apply func(*book.Tx) error) bool {
+	denied := false
+	err := db.Change(tick, "owner", func(tx *book.Tx) error {
+		if err := r.Context().Err(); err != nil {
+			return err
+		}
+		err := apply(tx)
+		denied = errors.Is(err, book.ErrDenied)
+		return err
+	})
+	if err == nil {
+		return true
+	}
+	if denied {
+		w.WriteHeader(http.StatusForbidden)
+	} else {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}
+	return false
+}
+
+func (s Server) serveAPI(w http.ResponseWriter, r *http.Request, path string, mini bool, authSource string) {
+	h := w.Header()
+	deny := func() { w.WriteHeader(http.StatusForbidden) }
+	owner := authSource != ""
 	q, parseErr := url.ParseQuery(r.URL.RawQuery)
 	if parseErr != nil || q.Has("mode") && q.Get("mode") != "live" && q.Get("mode") != "demo" {
 		deny()
@@ -514,27 +616,6 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	auth := r.Header.Get("Authorization")
-	if len(r.Header.Values("Authorization")) > 1 {
-		deny()
-		return
-	}
-	owner := false
-	authSource := ""
-	if len(s.Secret) >= 32 && hmac.Equal([]byte(auth), []byte("Bearer "+s.Secret)) {
-		owner = true
-		authSource = "api_owner_key"
-	} else if !mini && hasPublic && reqPublicHostOK && reqPublicHost == publicHost && strings.TrimSpace(s.TailscaleOwner) != "" {
-		tsVals := r.Header.Values("Tailscale-User-Login")
-		if len(tsVals) == 1 && strings.EqualFold(strings.TrimSpace(tsVals[0]), strings.TrimSpace(s.TailscaleOwner)) {
-			owner = true
-			authSource = "api_tailscale"
-		}
-	}
-	if mini && (!strings.HasPrefix(auth, "tma ") || !telegram.Init(strings.TrimPrefix(auth, "tma "), s.Token, s.Owner, time.Now().Unix())) {
-		deny()
-		return
-	}
 	demoMode := q.Get("mode") == "demo" || q.Get("mode") == "" && s.Demo != nil
 	db := s.Live
 	if demoMode {
@@ -544,16 +625,24 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		deny()
 		return
 	}
-	writable := !mini && s.Write && owner && q.Get("at") == ""
+	writable := !mini && s.Write && owner && !q.Has("at")
 	h.Set("Content-Type", "application/json")
-	if r.Method == "POST" {
-		if !writable || q.Has("at") || q.Has("from") || len(r.Header.Values("Content-Type")) != 1 || r.Header.Get("Content-Type") != "application/json" {
+	if r.Method == http.MethodPost {
+		if !writable || q.Has("from") || len(r.Header.Values("Content-Type")) != 1 || r.Header.Get("Content-Type") != "application/json" || len(r.Header.Values("Content-Encoding")) != 0 {
 			deny()
 			return
 		}
-		raw, err := io.ReadAll(body)
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 65536))
+		if err != nil {
+			deny()
+			return
+		}
+		if path == "/api/incidents/ack" && authSource == tailnetAuth {
+			s.ackIncident(w, r, raw)
+			return
+		}
 		fields, ok := strict.Object(raw)
-		if err != nil || !ok {
+		if !ok {
 			deny()
 			return
 		}
@@ -563,7 +652,7 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		switch path {
 		case "/api/decide":
-			if authSource == "" || !strictObjectFields(fields, []string{"Project", "Kind", "Ref", "Outcome", "Reason"}, []string{"CaseID", "ChoiceText", "TTL"}) {
+			if !strictObjectFields(fields, []string{"Project", "Kind", "Ref", "Outcome", "Reason"}, []string{"CaseID", "ChoiceText", "TTL"}) {
 				deny()
 				return
 			}
@@ -580,7 +669,7 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			var recorded book.Decision
-			err = db.Change(tick, "owner", func(x *book.Tx) error {
+			if !ownerChange(w, r, db, tick, func(x *book.Tx) error {
 				d := book.Decision{
 					Kind:       in.Kind,
 					Project:    in.Project,
@@ -591,25 +680,23 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					Reason:     in.Reason,
 					AuthSource: authSource,
 				}
+				if authSource == tailnetAuth && d.Kind == "spec_finding" && !actionableFinding(x.State, d) {
+					return book.ErrDenied
+				}
 				if ttlMs > 0 {
 					d.ExpiresAt = x.At + ttlMs
 				}
-				rec, rErr := x.RecordOwnerDecision(d)
-				if rErr != nil {
-					return rErr
-				}
-				recorded = rec
-				return nil
-			})
-			if err != nil {
-				deny()
+				var err error
+				recorded, err = x.RecordOwnerDecision(d)
+				return err
+			}) {
 				return
 			}
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(recorded)
 			return
 		case "/api/decide/revoke":
-			if authSource == "" || !strictObjectFields(fields, []string{"ID", "Reason"}, nil) {
+			if !strictObjectFields(fields, []string{"ID", "Reason"}, nil) {
 				deny()
 				return
 			}
@@ -620,11 +707,13 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				deny()
 				return
 			}
-			err = db.Change(tick, "owner", func(x *book.Tx) error {
+			if !ownerChange(w, r, db, tick, func(x *book.Tx) error {
+				revoked, expired, consumed := x.DecisionStatus(in.ID, x.At)
+				if revoked || expired || consumed != "" {
+					return book.ErrDenied
+				}
 				return x.RevokeOwnerDecision(in.ID, in.Reason)
-			})
-			if err != nil {
-				deny()
+			}) {
 				return
 			}
 			w.WriteHeader(http.StatusOK)
@@ -643,14 +732,13 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Project, Text, Outcome, Profile, ID, SHA, Reason string
 			Choice                                           *int
 		}
-		reqOK := (len(fields) == 3 || len(fields) == 4 && fields["Profile"] != nil) && fields["Project"] != nil && fields["Text"] != nil && fields["Outcome"] != nil && path == "/api/request"
-		ansOK := len(fields) == 4 && fields["ID"] != nil && fields["SHA"] != nil && fields["Reason"] != nil && fields["Choice"] != nil && path == "/api/answer"
-		exact := reqOK || ansOK
-		if !exact || json.Unmarshal(raw, &input) != nil {
+		reqOK := path == "/api/request" && strictObjectFields(fields, []string{"Project", "Text", "Outcome"}, []string{"Profile"})
+		ansOK := path == "/api/answer" && strictObjectFields(fields, []string{"ID", "SHA", "Reason", "Choice"}, nil)
+		if !reqOK && !ansOK || json.Unmarshal(raw, &input) != nil {
 			deny()
 			return
 		}
-		err = db.Change(tick, "owner", func(x *book.Tx) error {
+		if !ownerChange(w, r, db, tick, func(x *book.Tx) error {
 			switch path {
 			case "/api/request":
 				proj := x.Projects[input.Project]
@@ -669,9 +757,7 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			return book.ErrDenied
-		})
-		if err != nil {
-			deny()
+		}) {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -738,7 +824,7 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	state, e := db.View(at)
 	if e != nil {
-		http.Error(w, "Книга недоступна", http.StatusServiceUnavailable)
+		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 	if at == 0 {
@@ -886,6 +972,9 @@ func streamEvents(w http.ResponseWriter, r *http.Request, db *book.Book, store *
 	for {
 		n, err := db.Count()
 		if err != nil {
+			if last < 0 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
 			return
 		}
 		changed := n != last

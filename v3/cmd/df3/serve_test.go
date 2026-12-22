@@ -66,12 +66,12 @@ func TestServePublicOriginValidationAndWiring(t *testing.T) {
 		t.Fatalf("expected PUBLIC_ORIGIN fault for invalid DF3_PUBLIC_ORIGIN env, got %v", err)
 	}
 
-	// Valid DF3_PUBLIC_ORIGIN env var is wired into dfc serve and accepts reverse-proxied Host + Origin.
-	const publicHost = "worker.example.test:7313"
+	// A loopback listener never authenticates a public Host or a proxy login.
+	const publicHost = "hub.example.test"
 	const publicOrigin = "https://" + publicHost
 	ownerKey := rand.Text() + rand.Text()
 	t.Setenv("DF3_OWNER_KEY", ownerKey)
-	t.Setenv("DF3_PUBLIC_ORIGIN", publicOrigin)
+	t.Setenv("DF3_PUBLIC_ORIGIN", "")
 
 	probeLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -109,20 +109,39 @@ func TestServePublicOriginValidationAndWiring(t *testing.T) {
 		t.Fatal("dfc serve did not become ready")
 	}
 
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/api/state?mode=live", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Host = publicHost
-	req.Header.Set("Origin", publicOrigin)
-	req.Header.Set("Authorization", "Bearer "+ownerKey)
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("proxied GET /api/state?mode=live got %d, want 200", resp.StatusCode)
+	for _, tc := range []struct {
+		host, origin string
+		key, login   bool
+		want         int
+	}{
+		{publicHost, publicOrigin, true, false, http.StatusForbidden},
+		{publicHost, publicOrigin, false, true, http.StatusForbidden},
+		{addr, publicOrigin, true, false, http.StatusForbidden},
+		{addr, "", false, true, http.StatusForbidden},
+		{addr, "http://" + addr, true, false, http.StatusOK},
+	} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/api/state?mode=live", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = tc.host
+		if tc.origin != "" {
+			req.Header.Set("Origin", tc.origin)
+		}
+		if tc.key {
+			req.Header.Set("Authorization", "Bearer "+ownerKey)
+		}
+		if tc.login {
+			req.Header.Set("Tailscale-User-Login", "owner-login")
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Errorf("state host=%s key=%v login=%v: got %d, want %d", tc.host, tc.key, tc.login, resp.StatusCode, tc.want)
+		}
 	}
 }
 
@@ -260,13 +279,8 @@ func TestEnvCompatStrictAndServeCompat(t *testing.T) {
 		ownerKey := rand.Text() + rand.Text()
 		keyA := rand.Text() + rand.Text()
 		keyB := rand.Text() + rand.Text()
-		const publicHost = "canonical.example.test:7313"
-		const publicOrigin = "https://" + publicHost
 
 		t.Setenv("DF_OWNER_KEY", ownerKey)
-		t.Setenv("DF_PUBLIC_ORIGIN", publicOrigin)
-		t.Setenv("DF3_PUBLIC_ORIGIN", publicOrigin)
-		t.Setenv("DF_TAILSCALE_OWNER", "owner-login")
 		t.Setenv("DF_MACHINE_KEYS", `{"box-a":"`+keyA+`"}`)
 		t.Setenv("DF3_MACHINE_KEYS", `{"box-b":"`+keyB+`"}`)
 
@@ -331,13 +345,12 @@ func TestEnvCompatStrictAndServeCompat(t *testing.T) {
 			}
 		}
 
-		// Canonical DF_OWNER_KEY and DF_PUBLIC_ORIGIN must authorize state read and show both machines.
+		// Canonical DF_OWNER_KEY on loopback must show both authenticated machines.
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+addr+"/api/state?mode=live", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		req.Host = publicHost
-		req.Header.Set("Origin", publicOrigin)
+		req.Header.Set("Origin", "http://"+addr)
 		req.Header.Set("Authorization", "Bearer "+ownerKey)
 		resp, err := client.Do(req)
 		if err != nil {

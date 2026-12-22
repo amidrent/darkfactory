@@ -211,7 +211,9 @@ func TestIngress(t *testing.T) {
 		if v.auth {
 			r.Header.Set("Authorization", "Bearer "+app.Secret)
 		}
-		r.Header.Set("Origin", v.origin)
+		if v.origin != "" {
+			r.Header.Set("Origin", v.origin)
+		}
 		w := httptest.NewRecorder()
 		app.ServeHTTP(w, r)
 		if w.Code != v.code || !strings.Contains(w.Header().Get("Content-Security-Policy"), "script-src 'self'; style-src 'self'") {
@@ -395,7 +397,7 @@ func TestPublicOrigin(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const publicHost = "worker.example.test:7313"
+	const publicHost = testHubHost
 	const publicOrigin = "https://" + publicHost
 	secret := rand.Text() + rand.Text()
 	app := Server{
@@ -410,6 +412,7 @@ func TestPublicOrigin(t *testing.T) {
 		},
 	}
 
+	tail := testTailnet(t, app)
 	reqBody := `{"Project":"sound","Text":"Tailscale request","Outcome":"Green"}`
 	for _, tc := range []struct {
 		name     string
@@ -426,15 +429,15 @@ func TestPublicOrigin(t *testing.T) {
 	}{
 		{name: "public GET /", method: http.MethodGet, path: "/", host: publicHost, wantCode: http.StatusOK},
 		{name: "public GET /assets/app.js", method: http.MethodGet, path: "/assets/app.js", host: publicHost, site: "same-origin", wantCode: http.StatusOK},
-		{name: "public GET / cross-site navigate (empty dest)", method: http.MethodGet, path: "/", host: publicHost, site: "cross-site", mode: "navigate", wantCode: http.StatusOK},
-		{name: "public GET / cross-site navigate document", method: http.MethodGet, path: "/", host: publicHost, site: "cross-site", mode: "navigate", dest: "document", wantCode: http.StatusOK},
+		{name: "loopback GET / cross-site navigate (empty dest)", method: http.MethodGet, path: "/", host: app.Host, site: "cross-site", mode: "navigate", wantCode: http.StatusOK},
+		{name: "loopback GET / cross-site navigate document", method: http.MethodGet, path: "/", host: app.Host, site: "cross-site", mode: "navigate", dest: "document", wantCode: http.StatusOK},
 		{name: "public GET / cross-site iframe denied", method: http.MethodGet, path: "/", host: publicHost, site: "cross-site", mode: "navigate", dest: "iframe", wantCode: http.StatusForbidden},
 		{name: "public GET / cross-site non-navigate denied", method: http.MethodGet, path: "/", host: publicHost, site: "cross-site", mode: "cors", wantCode: http.StatusForbidden},
 		{name: "public GET /assets cross-site denied", method: http.MethodGet, path: "/assets/app.js", host: publicHost, site: "cross-site", mode: "navigate", wantCode: http.StatusForbidden},
-		{name: "public GET /api/state?mode=live with bearer + origin", method: http.MethodGet, path: "/api/state?mode=live", host: publicHost, origin: publicOrigin, auth: true, site: "same-origin", wantCode: http.StatusOK},
-		{name: "public GET /api/state?mode=live without bearer denied", method: http.MethodGet, path: "/api/state?mode=live", host: publicHost, origin: publicOrigin, auth: false, wantCode: http.StatusForbidden},
+		{name: "verified GET /api/state with login + origin", method: http.MethodGet, path: "/api/state?mode=live", host: publicHost, origin: publicOrigin, auth: true, site: "same-origin", wantCode: http.StatusOK},
+		{name: "verified GET /api/state without login denied", method: http.MethodGet, path: "/api/state?mode=live", host: publicHost, origin: publicOrigin, auth: false, wantCode: http.StatusForbidden},
 		{name: "public GET /api/state?mode=live cross-site denied", method: http.MethodGet, path: "/api/state?mode=live", host: publicHost, origin: publicOrigin, auth: true, site: "cross-site", mode: "navigate", wantCode: http.StatusForbidden},
-		{name: "public POST /api/request with bearer + matching origin", method: http.MethodPost, path: "/api/request?mode=live", host: publicHost, origin: publicOrigin, auth: true, site: "same-origin", body: reqBody, wantCode: http.StatusNoContent},
+		{name: "verified POST /api/request with login + matching origin", method: http.MethodPost, path: "/api/request?mode=live", host: publicHost, origin: publicOrigin, auth: true, site: "same-origin", body: reqBody, wantCode: http.StatusNoContent},
 		{name: "public POST /api/request with wrong origin denied", method: http.MethodPost, path: "/api/request?mode=live", host: publicHost, origin: "https://evil.example.test", auth: true, body: reqBody, wantCode: http.StatusForbidden},
 		{name: "public POST /api/request cross-site denied", method: http.MethodPost, path: "/api/request?mode=live", host: publicHost, origin: publicOrigin, auth: true, site: "cross-site", mode: "navigate", body: reqBody, wantCode: http.StatusForbidden},
 		{name: "wrong Host header denied", method: http.MethodGet, path: "/", host: "evil.example.test:7313", wantCode: http.StatusForbidden},
@@ -442,18 +445,19 @@ func TestPublicOrigin(t *testing.T) {
 		{name: "loopback Host still works", method: http.MethodGet, path: "/api/state?mode=live", host: app.Host, origin: "http://" + app.Host, auth: true, wantCode: http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var bodyReader *strings.Reader
-			if tc.body != "" {
-				bodyReader = strings.NewReader(tc.body)
-			} else {
-				bodyReader = strings.NewReader("")
-			}
-			r := httptest.NewRequest(tc.method, tc.path, bodyReader)
+			r := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 			r.Host = tc.host
 			if tc.origin != "" {
 				r.Header.Set("Origin", tc.origin)
 			}
-			if tc.auth {
+			var handler http.Handler = app
+			if tc.host != app.Host {
+				handler = tail
+				setTestPeer(r)
+				if tc.auth || !strings.HasPrefix(tc.path, "/api/") {
+					r.Header.Set(loginHeader, testOwner)
+				}
+			} else if tc.auth {
 				r.Header.Set("Authorization", "Bearer "+secret)
 			}
 			if tc.site != "" {
@@ -469,7 +473,7 @@ func TestPublicOrigin(t *testing.T) {
 				r.Header.Set("Content-Type", "application/json")
 			}
 			w := httptest.NewRecorder()
-			app.ServeHTTP(w, r)
+			handler.ServeHTTP(w, r)
 			if w.Code != tc.wantCode {
 				t.Fatalf("got %d, want %d (body=%q)", w.Code, tc.wantCode, w.Body.String())
 			}
@@ -497,20 +501,7 @@ func TestPublicOrigin(t *testing.T) {
 }
 
 func TestPublicOriginCanonicalization(t *testing.T) {
-	b, err := book.Open(filepath.Join(t.TempDir(), "store", "book.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer b.Close()
-	secret := rand.Text() + rand.Text()
-	baseApp := Server{
-		Host:   "127.0.0.1:7313",
-		Live:   b,
-		Write:  true,
-		Secret: secret,
-		Assets: fstest.MapFS{"index.html": {Data: []byte("<!doctype html><title>df3</title>")}},
-	}
-
+	// Port and IPv6 normalization is shared with mini; it grants no authority.
 	for _, tc := range []struct {
 		name         string
 		publicOrigin string
@@ -548,9 +539,9 @@ func TestPublicOriginCanonicalization(t *testing.T) {
 		},
 		{
 			name:         "uncompressed IPv6 with custom port matches compressed browser Host/Origin",
-			publicOrigin: "https://[FD7A:115C:A1E0:0000:0000:0000:0000:0001]:7313",
-			reqHost:      "[fd7a:115c:a1e0::1]:7313",
-			reqOrigin:    "https://[fd7a:115c:a1e0::1]:7313",
+			publicOrigin: "https://[2001:0DB8:0000:0000:0000:0000:0000:0001]:7313",
+			reqHost:      "[2001:db8::1]:7313",
+			reqOrigin:    "https://[2001:db8::1]:7313",
 			wantCode:     http.StatusOK,
 		},
 		{
@@ -576,17 +567,12 @@ func TestPublicOriginCanonicalization(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			app := baseApp
-			app.PublicOrigin = tc.publicOrigin
-			r := httptest.NewRequest(http.MethodGet, "/api/state?mode=live", nil)
-			r.Host = tc.reqHost
-			r.Header.Set("Origin", tc.reqOrigin)
-			r.Header.Set("Authorization", "Bearer "+secret)
-			r.Header.Set("Sec-Fetch-Site", "same-origin")
-			w := httptest.NewRecorder()
-			app.ServeHTTP(w, r)
-			if w.Code != tc.wantCode {
-				t.Fatalf("got %d, want %d (body=%q)", w.Code, tc.wantCode, w.Body.String())
+			origin, host, ok := canonicalHTTPSOrigin(tc.publicOrigin)
+			_, reqHost, hostOK := canonicalHTTPSOrigin("https://" + tc.reqHost)
+			reqOrigin, _, originOK := canonicalHTTPSOrigin(tc.reqOrigin)
+			match := ok && hostOK && originOK && host == reqHost && origin == reqOrigin
+			if match != (tc.wantCode == http.StatusOK) {
+				t.Fatalf("canonical match = %t", match)
 			}
 		})
 	}
@@ -598,16 +584,12 @@ func TestSecFetchSiteMultiValueAndMultiHeader(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer b.Close()
-	const publicHost = "worker.example.test:7313"
-	const publicOrigin = "https://" + publicHost
-	secret := rand.Text() + rand.Text()
 	app := Server{
-		Host:         "127.0.0.1:7313",
-		PublicOrigin: publicOrigin,
-		Live:         b,
-		Write:        true,
-		Secret:       secret,
-		Assets:       fstest.MapFS{"index.html": {Data: []byte("<!doctype html><title>df3</title>")}},
+		Host:   "127.0.0.1:7313",
+		Live:   b,
+		Write:  true,
+		Secret: rand.Text() + rand.Text(),
+		Assets: fstest.MapFS{"index.html": {Data: []byte("<!doctype html><title>df3</title>")}},
 	}
 
 	for _, tc := range []struct {
@@ -692,9 +674,9 @@ func TestSecFetchSiteMultiValueAndMultiHeader(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := httptest.NewRequest(tc.method, tc.path, nil)
-			r.Host = publicHost
-			r.Header.Set("Origin", publicOrigin)
-			r.Header.Set("Authorization", "Bearer "+secret)
+			r.Host = app.Host
+			r.Header.Set("Origin", "http://"+app.Host)
+			r.Header.Set("Authorization", "Bearer "+app.Secret)
 			for _, site := range tc.sites {
 				r.Header.Add("Sec-Fetch-Site", site)
 			}
@@ -723,59 +705,46 @@ func TestTailscaleOwnerAuthOverPublicOrigin(t *testing.T) {
 	defer live.Close()
 	srv := Server{
 		Host:           "127.0.0.1:7313",
-		PublicOrigin:   "https://worker.example.ts.net:7313",
-		TailscaleOwner: "owner@example.test",
+		PublicOrigin:   testHubOrigin,
+		TailscaleOwner: testOwner,
 		Live:           live,
 		Write:          true,
-		Secret:         "0123456789abcdef0123456789abcdef",
+		Secret:         rand.Text() + rand.Text(),
 	}
-
-	req := httptest.NewRequest(http.MethodGet, "/api/state?mode=live", nil)
-	req.Host = "worker.example.ts.net:7313"
-	req.Header.Set("Tailscale-User-Login", "Owner@Example.Test")
-	req.Header.Set("Sec-Fetch-Site", "same-origin")
-	w := httptest.NewRecorder()
-	srv.ServeHTTP(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("expected 200 with matching Tailscale-User-Login, got %d", w.Code)
-	}
-
-	reqWrong := httptest.NewRequest(http.MethodGet, "/api/state?mode=live", nil)
-	reqWrong.Host = "worker.example.ts.net:7313"
-	reqWrong.Header.Set("Tailscale-User-Login", "stranger@example.test")
-	wWrong := httptest.NewRecorder()
-	srv.ServeHTTP(wWrong, reqWrong)
-	if wWrong.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for wrong Tailscale user, got %d", wWrong.Code)
-	}
-
-	reqMulti := httptest.NewRequest(http.MethodGet, "/api/state?mode=live", nil)
-	reqMulti.Host = "worker.example.ts.net:7313"
-	reqMulti.Header.Add("Tailscale-User-Login", "owner@example.test")
-	reqMulti.Header.Add("Tailscale-User-Login", "owner@example.test")
-	wMulti := httptest.NewRecorder()
-	srv.ServeHTTP(wMulti, reqMulti)
-	if wMulti.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for multi-header Tailscale-User-Login, got %d", wMulti.Code)
-	}
-
-	reqLoop := httptest.NewRequest(http.MethodGet, "/api/state?mode=live", nil)
-	reqLoop.Host = "127.0.0.1:7313"
-	reqLoop.Header.Set("Tailscale-User-Login", "owner@example.test")
-	wLoop := httptest.NewRecorder()
-	srv.ServeHTTP(wLoop, reqLoop)
-	if wLoop.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 on loopback Host without Bearer, got %d", wLoop.Code)
-	}
-
-	reqCS := httptest.NewRequest(http.MethodGet, "/api/state?mode=live", nil)
-	reqCS.Host = "worker.example.ts.net:7313"
-	reqCS.Header.Set("Tailscale-User-Login", "owner@example.test")
-	reqCS.Header.Set("Sec-Fetch-Site", "cross-site")
-	wCS := httptest.NewRecorder()
-	srv.ServeHTTP(wCS, reqCS)
-	if wCS.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 on cross-site /api/state, got %d", wCS.Code)
+	tail := testTailnet(t, srv)
+	for _, tc := range []struct {
+		logins []string
+		site   string
+		want   int
+	}{
+		{[]string{testOwner}, "same-origin", 200},
+		{[]string{"Owner-Login"}, "same-origin", 403},
+		{[]string{"stranger"}, "", 403},
+		{[]string{testOwner, testOwner}, "", 403},
+		{[]string{testOwner}, "cross-site", 403},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/api/state?mode=live", nil)
+		r.Host = testHubHost
+		setTestPeer(r)
+		for _, login := range tc.logins {
+			r.Header.Add(loginHeader, login)
+		}
+		if tc.site != "" {
+			r.Header.Set("Sec-Fetch-Site", tc.site)
+		}
+		w := httptest.NewRecorder()
+		tail.ServeHTTP(w, r)
+		if w.Code != tc.want {
+			t.Errorf("verified login got %d, want %d", w.Code, tc.want)
+		}
+		for _, host := range []string{testHubHost, srv.Host} {
+			r.Host = host
+			w := httptest.NewRecorder()
+			srv.ServeHTTP(w, r)
+			if w.Code != http.StatusForbidden {
+				t.Errorf("loopback trusted a login on %s: %d", host, w.Code)
+			}
+		}
 	}
 }
 
@@ -797,12 +766,13 @@ func TestAPIDecideAndRevokeAuthSources(t *testing.T) {
 	k := rand.Text() + rand.Text()
 	srv := Server{
 		Host:           "127.0.0.1:7313",
-		PublicOrigin:   "https://worker.example.test:7313",
-		TailscaleOwner: "owner-login",
+		PublicOrigin:   testHubOrigin,
+		TailscaleOwner: testOwner,
 		Live:           live,
 		Write:          true,
 		Secret:         k,
 	}
+	tail := testTailnet(t, srv)
 
 	// 1. api_owner_key on loopback records spec_finding with AuthSource="api_owner_key".
 	r1 := httptest.NewRequest(http.MethodPost, "/api/decide?mode=live", strings.NewReader(`{"Project":"darkfactory","Kind":"spec_finding","CaseID":"case01","Ref":"F-01","Outcome":"selected_option","ChoiceText":"Use strict fence","Reason":"Owner decision via API key"}`))
@@ -824,13 +794,14 @@ func TestAPIDecideAndRevokeAuthSources(t *testing.T) {
 
 	// 2. api_tailscale on PublicOrigin records urgent_fast_track with default 24h TTL and AuthSource="api_tailscale".
 	r2 := httptest.NewRequest(http.MethodPost, "/api/decide?mode=live", strings.NewReader(`{"Project":"darkfactory","Kind":"urgent_fast_track","Ref":"plan-urgent-1","Outcome":"approved","Reason":"Emergency fix via Tailscale"}`))
-	r2.Host = "worker.example.test:7313"
+	r2.Host = testHubHost
+	setTestPeer(r2)
 	r2.Header.Set("Origin", srv.PublicOrigin)
 	r2.Header.Set("Content-Type", "application/json")
-	r2.Header.Set("Tailscale-User-Login", "Owner-Login")
+	r2.Header.Set(loginHeader, testOwner)
 	r2.Header.Set("Sec-Fetch-Site", "same-origin")
 	w2 := httptest.NewRecorder()
-	srv.ServeHTTP(w2, r2)
+	tail.ServeHTTP(w2, r2)
 	if w2.Code != http.StatusOK {
 		t.Fatalf("api_tailscale decide got %d, want 200 (body=%q)", w2.Code, w2.Body.String())
 	}
@@ -895,12 +866,14 @@ func TestAPIDecideAndRevokeAuthSources(t *testing.T) {
 	}
 
 	rev2 := httptest.NewRequest(http.MethodPost, "/api/decide/revoke?mode=live", strings.NewReader(`{"ID":"D2","Reason":"Revoked by Tailscale"}`))
-	rev2.Host = "worker.example.test:7313"
+	rev2.Host = testHubHost
+	setTestPeer(rev2)
 	rev2.Header.Set("Origin", srv.PublicOrigin)
 	rev2.Header.Set("Content-Type", "application/json")
-	rev2.Header.Set("Tailscale-User-Login", "owner-login")
+	rev2.Header.Set(loginHeader, testOwner)
+	rev2.Header.Set("Sec-Fetch-Site", "same-origin")
 	wRev2 := httptest.NewRecorder()
-	srv.ServeHTTP(wRev2, rev2)
+	tail.ServeHTTP(wRev2, rev2)
 	if wRev2.Code != http.StatusOK {
 		t.Fatalf("revoke D2 via Tailscale got %d, want 200", wRev2.Code)
 	}
@@ -960,20 +933,21 @@ func TestSpecReviewTailscaleResetWithoutOwnerKey(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	const host = "worker.example.test:7313"
-	srv := Server{Live: live, Write: true, PublicOrigin: "https://" + host, TailscaleOwner: "owner-login"}
+	tail := testTailnet(t, Server{Live: live, Write: true})
 	call := func(method, path, body string, result any) {
 		t.Helper()
-		r := httptest.NewRequest(method, "/api/"+path+"?mode=live", strings.NewReader(body))
-		r.Host = host
-		r.Header.Set("Origin", srv.PublicOrigin)
-		r.Header.Set("Tailscale-User-Login", srv.TailscaleOwner)
-		r.Header.Set("Content-Type", "application/json")
+		r := testOwnerRequest(method, "/api/"+path+"?mode=live", body)
 		w := httptest.NewRecorder()
-		srv.ServeHTTP(w, r)
+		tail.ServeHTTP(w, r)
 		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), result) != nil {
 			t.Fatalf("%s %s: HTTP %d or invalid JSON", method, path, w.Code)
 		}
+	}
+	for _, tc := range []struct{ ref, outcome string }{
+		{"unknown", "approved"}, {"F1", "rejected"}, {"ROUND_CAP", "rejected"}, {"ROUND_CAP", "selected_option"},
+	} {
+		body := fmt.Sprintf(`{"Project":"demo","Kind":"spec_finding","CaseID":"case-a","Ref":%q,"Outcome":%q,"ChoiceText":"B","Reason":"Owner choice"}`, tc.ref, tc.outcome)
+		checkResponse(t, tail, testOwnerRequest("POST", "/api/decide", body), 403)
 	}
 	for i, body := range []string{
 		`{"Project":"demo","Kind":"spec_finding","CaseID":"case-a","Ref":"ROUND_CAP","Outcome":"approved","Reason":"Owner approved round-cap reset via Observatory"}`,
@@ -1162,11 +1136,12 @@ func TestAPIScorecardEndpoint(t *testing.T) {
 	key := rand.Text() + rand.Text()
 	srv := Server{
 		Host:           "127.0.0.1:7313",
-		PublicOrigin:   "https://worker.example.test:7313",
-		TailscaleOwner: "owner-login",
+		PublicOrigin:   testHubOrigin,
+		TailscaleOwner: testOwner,
 		Live:           live,
 		Secret:         key,
 	}
+	tail := testTailnet(t, srv)
 
 	doReq := func(method, target, host, origin, auth, tsUser string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, target, nil)
@@ -1177,11 +1152,14 @@ func TestAPIScorecardEndpoint(t *testing.T) {
 		if auth != "" {
 			req.Header.Set("Authorization", auth)
 		}
-		if tsUser != "" {
-			req.Header.Set("Tailscale-User-Login", tsUser)
-		}
 		w := httptest.NewRecorder()
-		srv.ServeHTTP(w, req)
+		if tsUser != "" {
+			setTestPeer(req)
+			req.Header.Set(loginHeader, tsUser)
+			tail.ServeHTTP(w, req)
+		} else {
+			srv.ServeHTTP(w, req)
+		}
 		return w
 	}
 
@@ -1280,8 +1258,8 @@ func TestAPIScorecardEndpoint(t *testing.T) {
 		t.Fatalf("expected agy worker tokens=1000/300 cost_micro=0, got %+v", agyW)
 	}
 
-	// Tailscale-User-Login over PublicOrigin succeeds.
-	wTS := doReq(http.MethodGet, "/api/scorecard?mode=live&window=24h", "worker.example.test:7313", srv.PublicOrigin, "", "owner-login")
+	// Exact login over the verified relay succeeds.
+	wTS := doReq(http.MethodGet, "/api/scorecard?mode=live&window=24h", testHubHost, srv.PublicOrigin, "", testOwner)
 	if wTS.Code != http.StatusOK {
 		t.Fatalf("Tailscale GET /api/scorecard?window=24h got %d (body=%q)", wTS.Code, wTS.Body.String())
 	}
@@ -1712,8 +1690,10 @@ func TestAPIFactoryEventsGeneration(t *testing.T) {
 	}
 	const header = "X-Book-Generation"
 	gen, wrong := strings.Repeat("a", 64), strings.Repeat("b", 64)
-	srv := Server{Host: "127.0.0.1:7313", Live: b, Secret: rand.Text() + rand.Text(), Write: true}
-	ts := httptest.NewServer(srv)
+	ts := httptest.NewUnstartedServer(nil)
+	srv := Server{Host: ts.Listener.Addr().String(), Live: b, Secret: rand.Text() + rand.Text(), Write: true}
+	ts.Config.Handler = srv
+	ts.Start()
 	defer ts.Close()
 	request := func(after string, values []string, status int, generation string) notify.Response {
 		t.Helper()
@@ -1818,12 +1798,10 @@ func TestAPIFactoryEventsValidationAuthAndPagination(t *testing.T) {
 
 	key := rand.Text() + rand.Text()
 	srv := Server{
-		Host:           "127.0.0.1:7313",
-		PublicOrigin:   "https://worker.example.test:7313",
-		MiniOrigin:     "https://mini.example.test",
-		TailscaleOwner: "owner-login",
-		Live:           live,
-		Secret:         key,
+		Host:       "127.0.0.1:7313",
+		MiniOrigin: "https://mini.example.test",
+		Live:       live,
+		Secret:     key,
 	}
 
 	doReq := func(method, target, host, origin, auth, tsUser string) *httptest.ResponseRecorder {
@@ -1948,10 +1926,10 @@ func TestAPIFactoryEventsValidationAuthAndPagination(t *testing.T) {
 		}
 	}
 
-	// 4. Empty-tx head bootstrap (seq 3 has k=0 -> next_cursor="3:0", recent_events=[2:0,2:1,2:2]), also via Tailscale-User-Login.
-	wBoot := doReq(http.MethodGet, "/api/factory-events?mode=live&consumer=herdr-1.0_a&limit=500", "worker.example.test:7313", srv.PublicOrigin, "", "owner-login")
+	// 4. Empty-tx head bootstrap (seq 3 has k=0 -> next_cursor="3:0", recent_events=[2:0,2:1,2:2]) is loopback-only.
+	wBoot := doReq(http.MethodGet, "/api/factory-events?mode=live&consumer=herdr-1.0_a&limit=500", srv.Host, "", "Bearer "+key, "")
 	if wBoot.Code != http.StatusOK {
-		t.Fatalf("Tailscale bootstrap got %d: %s", wBoot.Code, wBoot.Body.String())
+		t.Fatalf("owner bootstrap got %d: %s", wBoot.Code, wBoot.Body.String())
 	}
 	var boot notify.Response
 	if err := json.Unmarshal(wBoot.Body.Bytes(), &boot); err != nil {
