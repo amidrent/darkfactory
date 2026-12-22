@@ -786,3 +786,75 @@ func TestMigrationRejectsNonAdjacentSameMillisecondConflicts(t *testing.T) {
 		})
 	}
 }
+
+func TestMigrateQuiescentOrphanRunOnTerminalTask(t *testing.T) {
+	for _, status := range []string{"stopped", "done", "failed"} {
+		t.Run("terminal/"+status, func(t *testing.T) {
+			b, path := openTestBook(t)
+			run := Run{ID: "R120", Task: "T120", Role: "check", Status: "timeout", End: 0}
+			if err := b.Change(1, "seed", func(x *Tx) error {
+				x.Put(Task{ID: "T120", Status: status})
+				x.Put(run)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !quiescent(verifyTestState(t, b)) {
+				t.Fatal("terminal task with historical End == 0 run is not quiescent")
+			}
+			b.Close()
+			o := migrationTestOptions(path, true, func(p, generation string, _ time.Time) (MigrationStore, error) {
+				return newTestTelemetryStore(p, generation), nil
+			})
+			o.CheckEquality = func(before, after State) error {
+				if !reflect.DeepEqual(before.Runs, after.Runs) || after.Runs["R120"] != run ||
+					!reflect.DeepEqual(before.Tasks, after.Tasks) {
+					return ErrDenied
+				}
+				return nil
+			}
+			res, err := Migrate(t.Context(), o)
+			if err != nil || !res.OK || !res.Quiescent {
+				t.Fatalf("write migration: ok=%v quiescent=%v err=%v", res.OK, res.Quiescent, err)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name  string
+		tasks []Task
+		lease *Lease
+	}{
+		{"running task", []Task{{ID: "T120", Status: "running"}}, nil},
+		{"waiting_owner task", []Task{{ID: "T120", Status: "waiting_owner"}}, nil},
+		{"missing task", nil, nil},
+		{"stopped task with active lease", []Task{{ID: "T120", Status: "stopped"}}, &Lease{ID: "T120", Token: rand.Text(), Until: 30001}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, path := openTestBook(t)
+			if err := b.Change(1, "seed", func(x *Tx) error {
+				for _, task := range tc.tasks {
+					x.Put(task)
+				}
+				if tc.lease != nil {
+					x.Put(*tc.lease)
+				}
+				x.Put(Run{ID: "R120", Task: "T120", Role: "check", Status: "timeout", End: 0})
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if quiescent(verifyTestState(t, b)) {
+				t.Fatal("non-quiescent state admitted")
+			}
+			b.Close()
+			o := migrationTestOptions(path, true, func(p, generation string, _ time.Time) (MigrationStore, error) {
+				return newTestTelemetryStore(p, generation), nil
+			})
+			res, err := Migrate(t.Context(), o)
+			if !errors.Is(err, ErrBookBusy) || res.OK {
+				t.Fatalf("write migration: ok=%v err=%v, want ErrBookBusy", res.OK, err)
+			}
+		})
+	}
+}

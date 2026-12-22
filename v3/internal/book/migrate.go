@@ -1474,7 +1474,14 @@ func quiescent(s State) bool {
 	}
 	for _, r := range s.Runs {
 		if r.End == 0 {
-			return false
+			// A historical pre-migration controller could stop a task while a
+			// timed-out check run still had End == 0. Never fabricate or
+			// rewrite history: admit only when the referenced task exists in a
+			// terminal state and holds no active lease.
+			t, ok := s.Tasks[r.Task]
+			if !ok || (t.Status != "stopped" && t.Status != "done" && t.Status != "failed") || s.Leases[r.Task].Token != "" {
+				return false
+			}
 		}
 	}
 	for _, r := range s.TrackRuns {
