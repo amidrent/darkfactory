@@ -1,100 +1,110 @@
 package telegram
 
 import (
-	"crypto/sha256"
 	"df3/internal/book"
-	"df3/internal/fault"
+	"df3/internal/release"
 	"fmt"
-	"maps"
-	"slices"
+	"regexp"
 	"strings"
 )
 
-func (c Config) cockpit(s book.State) Post {
-	type counts struct{ run, wait, held, intake int }
-	byProject := map[string]*counts{}
-	for id := range s.Projects {
-		if c.allows(id) {
-			byProject[id] = &counts{}
-		}
-	}
-	for _, r := range s.Requests {
-		if v := byProject[r.Project]; v != nil && r.Status == "intake" {
-			v.intake++
-		}
-	}
-	for _, t := range s.Tasks {
-		if v := byProject[t.Project]; v != nil {
-			switch t.Status {
-			case "done", "stopped", "failed":
-			case "waiting_owner", "blocked":
-				v.held++
-			case "queued", "waiting_deps", "waiting_quota", "rework":
-				v.wait++
-			default:
-				v.run++
-			}
-		}
-	}
-	var rows []string
-	for _, id := range slices.Sorted(maps.Keys(byProject)) {
-		v := byProject[id]
-		row := fmt.Sprintf("[%s] В работе %d · очередь %d · пауза %d", id, v.run, v.wait+v.intake, v.held)
-		rows = append(rows, row)
-	}
-	if len(rows) == 0 {
+const dashboard = "Откройте «Входящие» в приватной панели."
+
+var (
+	questionID = regexp.MustCompile(`^Q[1-9][0-9]{0,18}$`)
+	reviewID   = regexp.MustCompile(`^SR[1-9][0-9]{0,18}$`)
+	proofID    = regexp.MustCompile(`^P[1-9][0-9]{0,18}$`)
+)
+
+// Render only typed Book references and fixed labels. Titles, descriptions,
+// evidence, preview URLs and arbitrary option text stay in the private UI.
+func (c Config) question(s book.State, q book.Question, now int64) Post {
+	t := s.Tasks[q.Task]
+	if !questionID.MatchString(q.ID) || !c.allows(q.Project) || q.Status != "open" || len(q.Options) == 0 ||
+		t.ID != q.Task || t.Project != q.Project || t.Status != "waiting_owner" ||
+		!release.SHA.MatchString(q.SHA) || t.SHA != q.SHA || q.Auto != nil && *q.Auto <= now {
 		return Post{}
 	}
-	var queue book.Queue
-	for _, q := range s.Queues {
-		if q.At > queue.At {
-			queue = q
+	for _, child := range s.Tasks {
+		if child.Parent == t.ID && child.Role == "recovery" && child.Project == t.Project &&
+			child.Status != "stopped" && child.Status != "done" && child.Status != "failed" {
+			return Post{}
 		}
 	}
-	if queue.Killed {
-		rows = append(rows, "Диспетчер остановлен")
+	p := Post{Fact: "question:" + q.ID + ":" + q.SHA, Topic: needsYou, at: q.At, revision: q.SHA}
+	prefix := fmt.Sprintf("[%s] %s · ", q.Project, q.ID)
+	switch q.Kind {
+	case "red_stop":
+		p.Text = prefix + "Стоп-фактор. Нужна проверка владельца. " + dashboard
+	case "release_confirm":
+		p.Text = prefix + "Требуется подтверждение выпуска. " + dashboard
+	case "auth":
+		p.Text = prefix + "Требуется восстановить доступ. " + dashboard
+	case "decision":
+		p.Text = prefix + "Нужно решение владельца. " + dashboard
+	case "timer":
+		// The only reversible preference supported by book.Tx.Answer.
+		if !q.Reversible || q.Text != "Снизить приоритет до 4?" || len(q.Options) != 2 ||
+			q.Options[0].Text != "Снизить до 4" || q.Options[1].Text != "Сохранить" {
+			return Post{}
+		}
+		p.Text = prefix + "Снизить приоритет до 4?"
+		for n, o := range q.Options {
+			p.Buttons = append(p.Buttons, Button{o.Text, fmt.Sprintf("%s:%s:%d", q.ID, q.SHA, n)})
+		}
+	default:
+		return Post{}
 	}
-	if queue.Slots > 0 {
-		rows = append(rows, fmt.Sprintf("Слоты %d", queue.Slots))
-	}
-	var quota []string
-	for _, id := range slices.Sorted(maps.Keys(queue.Quota)) {
-		quota = append(quota, fmt.Sprintf("%s %d%%", id, queue.Quota[id]))
-	}
-	if len(quota) > 0 {
-		rows = append(rows, "Остаток · "+strings.Join(quota, " · "))
-	}
-	text := strings.Join(rows, "\n")
-	return Post{Fact: fmt.Sprintf("cockpit:%x", sha256.Sum256([]byte(text))), Topic: c.Cockpit, Text: text}
+	return p
 }
 
-// Only the independent check for this exact candidate can supply a preview.
-// An agent's self-reported evidence cannot become a signed-off preview link.
-func preview(s book.State, task, sha string) string {
-	var latest book.Run
-	for _, r := range s.Runs {
-		f := s.Checks[r.ID]
-		if r.Role == "check" && r.Task == task && r.SHA == sha && r.End > latest.End && r.Status == "ok" && f.Path == "L3" && f.SHA == sha && f.Passed > 0 && f.Failed == 0 && f.Exit == 0 && strings.HasPrefix(r.Error, "L3 · ") {
-			latest = r
+func (c Config) currentReview(s book.State, r book.SpecReview) bool {
+	if !c.allows(r.Project) || !reviewID.MatchString(r.ID) || (r.Status != "block" && r.Status != "revise") {
+		return false
+	}
+	for _, other := range s.SpecReviews {
+		if other.Project == r.Project && (other.CaseID == r.CaseID && other.Round > r.Round ||
+			other.SpecPath == r.SpecPath && other.CaseID != r.CaseID && other.Round == 1 && other.At >= r.At) {
+			return false
 		}
 	}
-	if msg := fault.Summary(latest.Error, 1800); msg != "" {
-		return "\n" + msg
-	}
-	return ""
+	return true
 }
-func (c Config) shipped(s book.State, p book.Proof) Post {
+
+func finding(s book.State, r book.SpecReview, i int, now int64) Post {
+	f := r.Findings[i]
+	if (f.Status != "open" && f.Status != "still_open") || f.ResolutionMarker != "User decision needed" ||
+		strings.EqualFold(strings.TrimSpace(f.ID), book.RoundCapResetRef) {
+		return Post{}
+	}
+	for _, d := range s.Decisions {
+		if d.Actor != "owner" || d.Kind != "spec_finding" || d.Project != r.Project || d.CaseID != r.CaseID || d.Ref != f.ID || d.At > now {
+			continue
+		}
+		revoked, expired, _ := s.DecisionStatus(d.ID, now)
+		if !revoked && !expired && (r.Round < book.MaxSpecReviewRounds || d.Outcome == "approved" || d.Outcome == "selected_option") {
+			return Post{}
+		}
+	}
+	// An ordinal inside an immutable review locates the finding without
+	// forwarding the critic's free-form ID or evidence.
+	return Post{Fact: fmt.Sprintf("finding:%s:%d", r.ID, i+1), Topic: needsYou, at: r.At, revision: r.ID,
+		Text: fmt.Sprintf("[%s] %s · замечание №%d требует решения владельца. %s", r.Project, r.ID, i+1, dashboard)}
+}
+
+func (c Config) shipment(s book.State, p book.Proof) Post {
 	t := s.Tasks[p.Task]
-	title := t.Title
-	if r := s.Requests[t.Request]; r.Title != "" && t.Role == "release" {
-		title = r.Title
+	if !proofID.MatchString(p.ID) || !c.allows(t.Project) || t.Status != "done" || t.Release != "verified_in_book" ||
+		t.Verified != p.SHA || !release.Verified(s, p) {
+		return Post{}
 	}
-	if title = fault.Summary(title, 145); title == "" {
-		title = p.Task
+	// A valid historical receipt is not an announcement of the current
+	// revision after a subsequent verified release of the same project.
+	for _, newer := range s.Proofs {
+		if newer.At > p.At && s.Tasks[newer.Task].Project == t.Project && release.Verified(s, newer) {
+			return Post{}
+		}
 	}
-	text := fmt.Sprintf("[%s] %s\n%s · L1 × %d · L2 принято · CI и smoke пройдены\nВыпуск подтверждён в книге", t.Project, title, p.SHA[:7], p.Files)
-	if base := c.CommitBases[t.Project]; base != "" {
-		text += "\n" + strings.TrimRight(base, "/") + "/" + p.SHA
-	}
-	return Post{Fact: "proof:" + p.ID, Topic: c.Shipped, Text: text + preview(s, p.Task, p.SHA)}
+	return Post{Fact: "proof:" + p.ID, Topic: shipped, at: p.At, revision: p.SHA,
+		Text: fmt.Sprintf("[%s] %s · L2 принято · smoke пройден · квитанция %s", t.Project, p.SHA[:7], p.ID)}
 }

@@ -5,7 +5,6 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"df3/internal/book"
-	"df3/internal/fault"
 	"df3/internal/release"
 	"df3/internal/strict"
 	"encoding/hex"
@@ -15,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 func mac(key, msg string) []byte {
@@ -66,11 +66,19 @@ type Button struct {
 	Text string `json:"text"`
 	Data string `json:"callback_data"`
 }
+
+const (
+	needsYou int64 = 5
+	shipped  int64 = 6
+)
+
 type Post struct {
-	Fact    string
-	Topic   int64
-	Text    string
-	Buttons []Button
+	Fact     string
+	Topic    int64
+	Text     string
+	Buttons  []Button
+	at       int64  // immutable Book event, used to re-project before send
+	revision string // full revision, never the abbreviated display text
 }
 type Bridge struct {
 	botID string
@@ -80,23 +88,29 @@ type Bridge struct {
 }
 
 func (c Config) Valid() bool {
+	if c.NeedsYou != needsYou || c.Shipped != shipped || c.Intake <= 0 {
+		return false
+	}
 	seen := map[int64]bool{}
 	for _, n := range []int64{c.Intake, c.NeedsYou, c.Shipped, c.Cockpit, c.Alerts} {
-		if n <= 0 || seen[n] {
+		if n == 0 { // Retired topics may be omitted, but never reused for intake.
+			continue
+		}
+		if n < 0 || seen[n] {
 			return false
 		}
 		seen[n] = true
 	}
-	valid := regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+	valid := func(id string) bool { return projectID.MatchString(id) && book.Clean(id) }
 	ids := map[string]bool{}
 	for _, p := range c.Projects {
-		if !valid.MatchString(p) || ids[p] {
+		if !valid(p) || ids[p] {
 			return false
 		}
 		ids[p] = true
 	}
 	for topic, p := range c.TopicProjects {
-		if topic <= 0 || seen[topic] || !valid.MatchString(p) {
+		if topic <= 0 || seen[topic] || !valid(p) {
 			return false
 		}
 	}
@@ -105,9 +119,10 @@ func (c Config) Valid() bool {
 			return false
 		}
 	}
-	return c.CockpitMessage >= 0 && c.Owner > 0 && c.Chat != 0 && valid.MatchString(c.Project)
+	return c.CockpitMessage >= 0 && c.Owner > 0 && c.Chat != 0 && valid(c.Project)
 }
 
+var projectID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
 var commitURL = regexp.MustCompile(`^https://[a-zA-Z0-9.-]+(?:/[a-zA-Z0-9._-]+)+/?$`)
 
 func (c Config) allows(p string) bool {
@@ -189,85 +204,59 @@ func (c Bridge) Receive(ctx context.Context, u Update) error {
 	}
 	return c.B.Change(0, "answer", func(x *book.Tx) error {
 		q := x.Questions[parts[0]]
-		if n < 0 || n >= len(q.Options) || strconv.Itoa(n) != parts[2] || !c.allows(q.Project) || x.Tasks[q.Task].Project != q.Project {
+		// Only an action still offered by the live card can be taken. Old
+		// keyboards cannot bypass a dashboard confirmation or a changed SHA.
+		card := c.question(x.State, q, x.At)
+		if n < 0 || n >= len(card.Buttons) || card.Buttons[n].Data != u.Callback {
 			return book.ErrDenied
 		}
-		return x.Answer(q.ID, parts[1], n, q.Options[n].Text, false)
+		return x.Answer(q.ID, parts[1], n, card.Buttons[n].Text, false)
 	})
 }
 
 // A negative cursor starts at the tail. Acknowledge only after delivery.
 func (c Bridge) Posts(after int64) ([]Post, int64, error) {
 	s, e := c.B.View(0)
-	if e != nil || !c.Valid() {
-		return nil, after, book.ErrDenied
+	if e != nil {
+		return nil, after, e
 	}
 	return c.posts(s, after)
 }
 func (c Bridge) posts(s book.State, after int64) ([]Post, int64, error) {
+	if !c.Valid() {
+		return nil, after, book.ErrDenied
+	}
+	if after < 0 || after >= s.Last {
+		return nil, max(after, s.Last), nil
+	}
+	return c.cards(s, after, s.Last, max(s.Last, time.Now().UnixMilli())), s.Last, nil
+}
+
+// The poller projects a time window. Delivery projects the exact same policy
+// for one Book transaction, never a cached body or a general factory event.
+func (c Bridge) cards(s book.State, after, through, now int64) []Post {
 	var out []Post
-	latest := after
-	for _, m := range s.History {
-		latest = max(latest, m.At)
-	}
-	if after < 0 || latest == after {
-		return nil, latest, nil
-	}
-	prefix := func(p string) string { return "[" + p + "] " }
-	changed := slices.ContainsFunc(s.Changes, func(v book.Transition) bool { return v.At > after && c.allows(s.Tasks[v.ID].Project) })
-	for _, r := range s.Requests {
-		changed = changed || r.Created > after && c.allows(r.Project)
-	}
-	for _, m := range s.History {
-		changed = changed || m.At > after && (m.Kind == "enroll" || m.Kind == "dispatch")
-	}
-	if changed {
-		if cockpit := c.cockpit(s); cockpit.Topic != 0 && s.Signals[c.panelKey("body")].Ref != cockpit.Fact {
-			out = append(out, cockpit)
+	add := func(p Post) {
+		if (p.Topic == needsYou || p.Topic == shipped) && c.available(s, p) {
+			out = append(out, p)
 		}
 	}
 	for _, q := range s.Questions {
-		if q.At <= after || q.Status != "open" || !c.allows(q.Project) || s.Tasks[q.Task].Project != q.Project {
-			continue
+		if q.At > after && q.At <= through {
+			add(c.question(s, q, now))
 		}
-		p := Post{Fact: "question:" + q.ID + ":" + q.SHA, Topic: c.NeedsYou, Text: prefix(q.Project) + q.ID + " · " + fault.Summary(q.Text, 950) + preview(s, q.Task, q.SHA)}
-		for n, o := range q.Options {
-			p.Buttons = append(p.Buttons, Button{o.Text, fmt.Sprintf("%s:%s:%d", q.ID, q.SHA, n)})
+	}
+	for _, review := range s.SpecReviews {
+		if review.At > after && review.At <= through && c.currentReview(s, review) {
+			for i := range review.Findings {
+				add(finding(s, review, i, now))
+			}
 		}
-		out = append(out, p)
 	}
 	for _, p := range s.Proofs {
-		project := s.Tasks[p.Task].Project
-		if p.At <= after || !c.allows(project) {
-			continue
-		}
-		if release.Verified(s, p) {
-			out = append(out, c.shipped(s, p))
-		} else if p.Failed != "" || p.Merge != "" {
-			out = append(out, Post{Fact: "proof:" + p.ID, Topic: c.Alerts, Text: prefix(project) + "Сбой выпуска · " + p.Task + " · RELEASE_" + strings.ToUpper(fault.Summary(p.Failed, 40))})
+		if p.At > after && p.At <= through {
+			add(c.shipment(s, p))
 		}
 	}
-	for _, r := range s.Runs {
-		project := s.Tasks[r.Task].Project
-		if r.End > after && c.allows(project) && (r.Limit || r.Status == "timeout" || r.Status == "fail") {
-			out = append(out, Post{Fact: "run:" + r.ID, Topic: c.Alerts, Text: prefix(project) + strings.TrimSpace(fmt.Sprintf("%s · %s · попытка %d · %s\n%s", r.Task, r.Role, r.Attempt, r.Status, fault.Summary(r.Error, 480)))})
-		}
-	}
-	for id, signal := range s.Signals {
-		if signal.At <= after {
-			continue
-		}
-		switch signal.Kind {
-		case "intake_error":
-			project := strings.TrimPrefix(id, "intake_error:")
-			if c.allows(project) {
-				out = append(out, Post{Fact: fmt.Sprintf("intake:%s:%d", project, signal.At), Topic: c.Alerts, Text: prefix(project) + fault.Summary(signal.Ref, 300)})
-			}
-		case "probe_change":
-			if signal.Ref == "QUOTA_UNAVAILABLE" {
-				out = append(out, Post{Fact: fmt.Sprintf("%s:%d", id, signal.At), Topic: c.Alerts, Text: "QUOTA_UNAVAILABLE · " + strings.TrimPrefix(id, "probe_change:") + " · Проверьте источник квоты и авторизацию подписки"})
-			}
-		}
-	}
-	return out, latest, nil
+	return out
 }

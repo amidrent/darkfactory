@@ -37,26 +37,42 @@ func TestForum(t *testing.T) {
 		t.Fatal(e)
 	}
 	c := Bridge{Config: Config{Owner: 1, Chat: -1, Intake: 2, Cockpit: 3, Alerts: 4, NeedsYou: 5, Shipped: 6, Project: "agent-catalog"}, B: b, Transcribe: func(context.Context, string) (string, error) { return "speech", nil }}
+	if e = b.Change(0, "preference", func(x *book.Tx) error {
+		return x.Ask(x.Tasks["T13"], "timer", "Снизить приоритет до 4?", false)
+	}); e != nil {
+		t.Fatal(e)
+	}
 	posts, after, e := c.Posts(0)
 	if e != nil {
 		t.Fatal(e)
 	}
-	seen := map[int64]bool{}
-	var cb string
+	seen := map[int64]int{}
+	var cb, irreversible string
 	for _, p := range posts {
-		seen[p.Topic] = true
-		if p.Topic == 5 {
-			cb = p.Buttons[0].Data
-		}
-		if p.Topic == 6 && (p.Fact != "proof:P1" || !strings.HasPrefix(p.Text, "[agent-catalog] ") || !strings.Contains(p.Text, "39acafe ·")) {
-			t.Fatal("wrong shipment", p)
+		seen[p.Topic]++
+		switch p.Topic {
+		case 5:
+			if len(p.Buttons) == 2 {
+				cb = p.Buttons[0].Data
+			} else if len(p.Buttons) == 0 && strings.Contains(p.Text, dashboard) {
+				irreversible = strings.TrimPrefix(p.Fact, "question:") + ":0"
+			}
+		case 6:
+			if p.Fact != "proof:P1" || !strings.HasPrefix(p.Text, "[agent-catalog] 39acafe ·") || !strings.Contains(p.Text, "smoke пройден · квитанция P1") || len(p.Buttons) != 0 {
+				t.Fatal("wrong shipment", p)
+			}
+		default:
+			t.Fatal("unexpected topic", p)
 		}
 	}
-	if len(seen) != 4 || !seen[6] || cb == "" {
-		t.Fatal(seen)
+	if len(seen) != 2 || seen[5] != 2 || seen[6] != 1 || cb == "" || irreversible == "" {
+		t.Fatal(posts)
 	}
-	if posts, _, _ := c.Posts(after); len(posts) > 0 {
-		t.Fatal("flood")
+	if more, _, err := c.Posts(after); err != nil || len(more) > 0 {
+		t.Fatal("flood", more, err)
+	}
+	if tail, end, err := c.Posts(-1); err != nil || len(tail) != 0 || end != after {
+		t.Fatal("startup replay", tail, err)
 	}
 	u := Update{ID: 1, Owner: 1, Chat: -1, Topic: 2, Text: "text"}
 	for range 2 {
@@ -69,6 +85,17 @@ func TestForum(t *testing.T) {
 	if e = c.Receive(t.Context(), u); e != nil {
 		t.Fatal(e)
 	}
+	for _, denied := range []Update{
+		{ID: 3, Owner: 2, Chat: -1, Topic: 5, Callback: cb},
+		{ID: 3, Owner: 1, Chat: -2, Topic: 5, Callback: cb},
+		{ID: 3, Owner: 1, Chat: -1, Topic: 6, Callback: cb},
+		{ID: 3, Owner: 1, Chat: -1, Topic: 5, Callback: irreversible},
+		{ID: 3, Owner: 1, Chat: -1, Topic: 5, Callback: strings.Replace(cb, "39acafe", "49acafe", 1)},
+	} {
+		if c.Receive(t.Context(), denied) != book.ErrDenied {
+			t.Fatal("unauthorized callback", denied)
+		}
+	}
 	u = Update{ID: 3, Owner: 1, Chat: -1, Topic: 5, Callback: cb}
 	if c.Receive(t.Context(), u) != nil || c.Receive(t.Context(), u) == nil {
 		t.Fatal("replay")
@@ -77,8 +104,10 @@ func TestForum(t *testing.T) {
 	if len(s.Requests) != 5 || len(s.Decisions) != 2 || s.Requests["R5"].Project != c.Project || s.Requests["R5"].Raw != "speech" {
 		t.Fatal("intake")
 	}
-	u.Owner = 2
-	if c.Receive(t.Context(), u) == nil {
-		t.Fatal("owner")
+	if s.Questions["Q1"].Status != "open" || s.Questions["Q2"].Status != "answered" || s.Tasks["T13"].Priority != 4 {
+		t.Fatal("wrong callback effect")
+	}
+	if more, _, err := c.Posts(after); err != nil || len(more) != 0 {
+		t.Fatal("intake or answer chatter", more, err)
 	}
 }
