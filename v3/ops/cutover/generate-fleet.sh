@@ -244,7 +244,9 @@ if slots < 1 or slot_mib < 256 or not machine:
 
 VALID_SEAT_ROLES = {"teamlead", "worker", "spec_critic", "critic", "spec_review", "arbiter"}
 SEAT_ROLE_ORDER = ["teamlead", "worker", "critic", "spec_critic", "spec_review", "arbiter"]
-SEAT_KEYS = {"provider", "family", "model", "enabled", "roles"}
+VALID_BILLING_MODES = {"subscription", "free"}
+FREE_BILLING_SEATS = {"devin/swe-2.1", "pi/deepseek-v4.1-flash-free"}
+SEAT_KEYS = {"provider", "family", "model", "enabled", "roles", "billing_mode"}
 seats = cfg.get("seats") or []
 if not isinstance(seats, list) or not seats:
     sys.exit("FATAL: seats must be non-empty")
@@ -253,6 +255,7 @@ seat_providers = set()
 seat_families = set()
 seat_keys = set()
 seat_role_merges = []
+seat_billing_modes = {}
 seen_seat_ids = set()
 for s in seats:
     if not isinstance(s, dict):
@@ -301,12 +304,28 @@ for s in seats:
             if role not in seen_roles:
                 seen_roles.add(role)
                 roles.append(role)
+    billing_mode = None
+    if "billing_mode" in s:
+        billing_mode = s["billing_mode"]
+        if not isinstance(billing_mode, str) or billing_mode not in VALID_BILLING_MODES:
+            sys.exit(
+                f"FATAL: seat {seat_id} field 'billing_mode' must be one of "
+                f"{sorted(VALID_BILLING_MODES)}, got {billing_mode!r}"
+            )
+        if billing_mode == "free" and seat_id not in FREE_BILLING_SEATS:
+            sys.exit(f"FATAL: seat {seat_id} cannot use billing_mode 'free'")
     if not enabled:
         continue
+    if billing_mode is None:
+        sys.exit(
+            f"FATAL: active seat {seat_id} requires explicit 'billing_mode' "
+            f"({sorted(VALID_BILLING_MODES)})"
+        )
     active_seats.append(s)
     seat_providers.add(prov)
     seat_families.add(fam)
     seat_keys.add(seat_id)
+    seat_billing_modes[seat_id] = billing_mode
     if roles:
         seat_role_merges.append((seat_id, roles))
 if not active_seats:
@@ -1069,6 +1088,12 @@ if output_path and not validate_only:
             if role in effective_role_providers:
                 items = ", ".join(yq(x) for x in effective_role_providers[role])
                 lines.append(f"      {role}: [{items}]")
+        if seat_billing_modes:
+            lines.append("    billing_modes:")
+            for s in active_seats:
+                sid = f"{s['provider']}/{s['model']}"
+                if sid in seat_billing_modes:
+                    lines.append(f"      {yq(sid)}: {yq(seat_billing_modes[sid])}")
         lines.extend([
             "    defaults: false",
             f"    publish: {'true' if p_publish else 'false'}",

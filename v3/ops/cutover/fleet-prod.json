@@ -26,22 +26,26 @@
       "provider": "agy",
       "family": "anthropic",
       "model": "claude-opus-5.5",
+      "billing_mode": "subscription",
       "roles": ["spec_critic", "critic"]
     },
     {
       "provider": "codex",
       "family": "openai",
-      "model": "gpt-6.3-astra"
+      "model": "gpt-6.3-astra",
+      "billing_mode": "subscription"
     },
     {
       "provider": "agy",
       "family": "google",
-      "model": "gemini-4-neon"
+      "model": "gemini-4-neon",
+      "billing_mode": "subscription"
     },
     {
       "provider": "pi",
       "family": "deepseek",
       "model": "deepseek-v4.1-flash",
+      "billing_mode": "subscription",
       "enabled": true,
       "roles": ["worker", "spec_critic", "critic", "spec_review"]
     },
@@ -49,6 +53,7 @@
       "provider": "agy",
       "family": "google",
       "model": "gemini-helium",
+      "billing_mode": "subscription",
       "enabled": true,
       "roles": ["worker", "spec_critic", "critic", "spec_review"]
     },
@@ -56,6 +61,7 @@
       "provider": "pi",
       "family": "deepseek",
       "model": "deepseek-v4-pro",
+      "billing_mode": "subscription",
       "enabled": false,
       "roles": ["worker", "critic", "spec_review"]
     },
@@ -63,6 +69,7 @@
       "provider": "devin",
       "family": "devin",
       "model": "swe-2.1",
+      "billing_mode": "free",
       "enabled": false,
       "roles": ["worker", "critic", "spec_review"]
     }
