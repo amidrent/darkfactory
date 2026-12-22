@@ -300,9 +300,10 @@ func TestQuotaTelemetryErrorClassification(t *testing.T) {
 	ctx := t.Context()
 	for _, err := range []error{
 		telemetry.ErrFull, telemetry.ErrBusy, telemetry.ErrCorrupt,
-		telemetry.ErrGeneration, telemetry.ErrInvalid, telemetry.ErrUnavailable,
-		telemetry.ErrClosed, telemetry.ErrReadOnly,
+		telemetry.ErrGeneration, telemetry.ErrDuplicate, telemetry.ErrInvalid,
+		telemetry.ErrUnavailable, telemetry.ErrClosed, telemetry.ErrReadOnly,
 		fmt.Errorf("wrapped: %w", telemetry.ErrBusy),
+		fmt.Errorf("wrapped: %w", telemetry.ErrDuplicate),
 	} {
 		if code, ok := quotaErrorCode(ctx, err); !ok || !errors.Is(err, code) {
 			t.Fatalf("%v classified as %v, ok=%v", err, code, ok)
@@ -321,6 +322,9 @@ func TestQuotaTelemetryErrorClassification(t *testing.T) {
 	}
 	if code, ok := quotaErrorCode(ctx, errors.New("book fault")); ok || code != nil {
 		t.Fatalf("book fault classified as %v, ok=%v", code, ok)
+	}
+	if code, ok := quotaErrorCode(ctx, errors.New("unsafe telemetry sidecar")); ok || code != nil {
+		t.Fatalf("untyped sidecar error classified as %v, ok=%v", code, ok)
 	}
 }
 
@@ -472,6 +476,259 @@ func TestPortfolioRunDegradesOnQuotaTelemetryOutage(t *testing.T) {
 	time.Sleep(2 * every)
 	alive("refresh recovery")
 	inFlight("refresh recovery", lease.Token)
+	// An untyped sidecar error from ReplaceQuota must degrade instead of
+	// terminating Portfolio.Run, and must remain fail-closed while the
+	// corrupted sidecar path persists.
+	walPath := storePath + "-wal"
+	if _, err := os.Stat(walPath); err != nil {
+		t.Fatalf("telemetry WAL sidecar missing: %v", err)
+	}
+	if err := os.Rename(walPath, walPath+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(walPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * every)
+	alive("untyped sidecar outage")
+	if !p.quotaDegraded.Load() {
+		t.Fatal("untyped sidecar outage did not mark quota degraded")
+	}
+	if q := e.quota(); len(q) != 0 {
+		t.Fatalf("untyped sidecar outage did not fail closed: %v", q)
+	}
+	inFlight("untyped sidecar outage", lease.Token)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("portfolio did not stop after cancel")
+	}
+	t.Run("ErrDuplicate", func(t *testing.T) {
+		dir := t.TempDir()
+		repo := filepath.Join(dir, "repo")
+		if err := os.Mkdir(repo, 0700); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"init", "-b", "main"}, {"commit", "--allow-empty", "-m", "base"}} {
+			if _, err := runtime.Git(repo, args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b, err := book.Open(filepath.Join(dir, "data", "book.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.Close()
+		dataDir, err := b.PinnedDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+		future := time.Now().Add(time.Hour)
+		store, err := telemetry.OpenStoreWithOptions(filepath.Join(dataDir, "telemetry.db"), telemetry.StoreOptions{
+			Generation: "", Now: func() time.Time { return future },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pct := 40
+		if err := store.ReplaceQuota(t.Context(), map[runtime.Seat]telemetry.QuotaObservation{
+			agentB: {AtMs: future.UnixMilli(), Remaining: &pct},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		feed := filepath.Join(dir, "agy.json")
+		if err := os.WriteFile(feed, fmt.Appendf(nil, `{"Remaining":{%q:%d}}`, key(agentB), 40), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(feed, time.Now(), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		adapter := quotaHoldAdapter{started: make(chan string, 1), returned: make(chan string, 1)}
+		e := &Engine{B: b, Adapter: adapter, Policy: Policy{
+			Project: "p", Repo: repo, Root: dir, Home: dir, Machine: "m", Defaults: true,
+			L1Cmd: "true", Seats: []runtime.Seat{agentB}, QuotaFile: filepath.Join(dir, "caps.json"),
+			Limits: scheduler.Limits{Slots: 1, SlotMiB: 1},
+		}}
+		if err := b.Change(1, "intake", func(x *book.Tx) error {
+			x.Put(book.Project{ID: "p", Slots: 1})
+			_, err := x.Intake("p", "sample", "done", "", 2)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		const every = 300 * time.Millisecond
+		p := Portfolio{B: b, Limits: e.Limits, Probes: map[string]Probe{"agy": {File: feed}}, Members: []Member{{Engine: e, Spool: t.TempDir()}}, quotaEvery: every}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- p.Run(ctx) }()
+		time.Sleep(2 * every)
+		select {
+		case err := <-done:
+			t.Fatalf("portfolio exited on ErrDuplicate: %v", err)
+		default:
+		}
+		if !p.quotaDegraded.Load() {
+			t.Fatal("ErrDuplicate did not mark quota degraded")
+		}
+		if q := e.quota(); len(q) != 0 {
+			t.Fatalf("ErrDuplicate did not fail closed: %v", q)
+		}
+		select {
+		case job := <-adapter.started:
+			t.Fatalf("ErrDuplicate admitted worker %s", job)
+		default:
+		}
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("portfolio did not stop after cancel")
+		}
+	})
+}
+
+func TestPortfolioSuppressesStaleQuotaAfterFailedRefresh(t *testing.T) {
+	dir := t.TempDir()
+	repo := filepath.Join(dir, "repo")
+	if err := os.Mkdir(repo, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"init", "-b", "main"}, {"commit", "--allow-empty", "-m", "base"}} {
+		if _, err := runtime.Git(repo, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := book.Open(filepath.Join(dir, "data", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	dataDir, err := b.PinnedDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(dataDir, "quota.key")
+	feed := filepath.Join(dir, "agy.json")
+	adapter := quotaHoldAdapter{started: make(chan string, 2), returned: make(chan string, 2)}
+	e := &Engine{B: b, Adapter: adapter, Policy: Policy{
+		Project: "p", Repo: repo, Root: dir, Home: dir, Machine: "m", Defaults: true,
+		L1Cmd: "true", Seats: []runtime.Seat{agentB}, QuotaFile: filepath.Join(dir, "caps.json"),
+		Limits: scheduler.Limits{Slots: 2, SlotMiB: 2},
+	}}
+	if err := b.Change(1, "intake", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "p", Slots: 2})
+		_, err := x.Intake("p", "first", "done", "", 2)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(feed, fmt.Appendf(nil, `{"Remaining":{%q:%d}}`, key(agentB), 40), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(feed, time.Now(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	const every = 6 * time.Second
+	p := Portfolio{B: b, Limits: e.Limits, Probes: map[string]Probe{"agy": {File: feed}}, Members: []Member{{Engine: e, Spool: t.TempDir()}}, quotaEvery: every}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- p.Run(ctx) }()
+	waitFor := func(what string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if cond() {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", what)
+	}
+	alive := func(phase string) {
+		t.Helper()
+		select {
+		case err := <-done:
+			t.Fatalf("portfolio exited during %s: %v", phase, err)
+		default:
+		}
+	}
+	waitFor("initial quota", func() bool { return e.quota()[key(agentB)] == 40 && !p.quotaDegraded.Load() })
+	var firstID string
+	select {
+	case firstID = <-adapter.started:
+	case err := <-done:
+		t.Fatalf("portfolio exited before first worker start: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatalf("first task not started: %+v", dispatchState(t, b).Leases)
+	}
+	// Fail the next refresh before quota.key rotation: the previous key and
+	// signed rows stay readable on disk.
+	if err := os.Chmod(keyPath, 0644); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("degraded after failed refresh", p.quotaDegraded.Load)
+	// Restore the key while no successful refresh has happened yet, so a
+	// direct read would recover the stale 40% observation.
+	if err := os.Chmod(keyPath, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if q := e.quota(); q[key(agentB)] != 40 {
+		t.Fatalf("stale observation not readable: %v", q)
+	}
+	if err := b.Change(0, "queue", func(x *book.Tx) error {
+		_, err := x.Intake("p", "second", "done", "", 2)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// At least one dispatch tick must observe the queued task while degraded,
+	// well before the next successful quota refresh.
+	time.Sleep(2 * time.Second)
+	alive("degraded stale quota")
+	if !p.quotaDegraded.Load() {
+		t.Fatal("quota degradation cleared without a successful refresh")
+	}
+	select {
+	case job := <-adapter.started:
+		t.Fatalf("stale quota admitted queued task %s", job)
+	default:
+	}
+	select {
+	case job := <-adapter.returned:
+		t.Fatalf("in-flight worker %s was interrupted", job)
+	default:
+	}
+	// The next successful refresh clears degradation and admits the queued task.
+	select {
+	case job := <-adapter.started:
+		if job == firstID {
+			t.Fatalf("first task started twice: %s", job)
+		}
+	case err := <-done:
+		t.Fatalf("portfolio exited before recovered dispatch: %v", err)
+	case <-time.After(8 * time.Second):
+		t.Fatalf("queued task not dispatched after recovery: quota=%v leases=%+v", e.quota(), dispatchState(t, b).Leases)
+	}
+	if p.quotaDegraded.Load() {
+		t.Fatal("degradation not cleared after successful refresh")
+	}
+	select {
+	case job := <-adapter.returned:
+		t.Fatalf("in-flight worker %s was interrupted", job)
+	default:
+	}
 	cancel()
 	select {
 	case err := <-done:

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -29,6 +30,9 @@ type Portfolio struct {
 	pulses  pulseWriter
 	// quotaEvery overrides QuotaInterval for deterministic tests.
 	quotaEvery time.Duration
+	// quotaDegraded suppresses quota admission until a complete refresh
+	// succeeds; stale pre-failure observations remain readable on disk.
+	quotaDegraded atomic.Bool
 }
 
 func stopped(path string) bool {
@@ -91,7 +95,10 @@ func (p *Portfolio) dispatch(free int, launch func(*Engine, book.Lease)) error {
 			}
 			continue
 		}
-		q := e.quota()
+		q := map[string]int{}
+		if !p.quotaDegraded.Load() {
+			q = e.quota()
+		}
 		maps.Copy(l.Quota, q)
 		ready[e.Project], quotas[e.Project] = e, q
 	}
@@ -158,10 +165,11 @@ func (p *Portfolio) pulse() error {
 // infrastructure: losing it must degrade quota capacity to empty without
 // stopping supervision, reconciliation or active workers.
 type quotaRunner struct {
-	book   *book.Book
-	probes map[string]Probe
-	seats  []runtime.Seat
-	store  *telemetry.Store
+	book          *book.Book
+	probes        map[string]Probe
+	seats         []runtime.Seat
+	store         *telemetry.Store
+	degradedState *atomic.Bool
 }
 
 func quotaErrorCode(ctx context.Context, err error) (error, bool) {
@@ -170,8 +178,8 @@ func quotaErrorCode(ctx context.Context, err error) (error, bool) {
 	}
 	for _, known := range []error{
 		telemetry.ErrFull, telemetry.ErrBusy, telemetry.ErrCorrupt,
-		telemetry.ErrGeneration, telemetry.ErrInvalid, telemetry.ErrUnavailable,
-		telemetry.ErrReadOnly,
+		telemetry.ErrGeneration, telemetry.ErrDuplicate, telemetry.ErrInvalid,
+		telemetry.ErrUnavailable, telemetry.ErrReadOnly,
 	} {
 		if errors.Is(err, known) {
 			return known, true
@@ -198,11 +206,19 @@ func (q *quotaRunner) close() {
 }
 
 func (q *quotaRunner) degraded(code error) {
+	if normalized, ok := quotaErrorCode(context.Background(), code); ok {
+		code = normalized
+	} else {
+		code = telemetry.ErrUnavailable
+	}
+	if q.degradedState != nil {
+		q.degradedState.Store(true)
+	}
 	log.Printf("%s: quota telemetry degraded; retrying on the next tick", code)
 	// Keep pending loss accounting on transient failures. Release a broken
 	// handle so a recovered store can be opened on the next tick.
 	if q.store != nil && code != telemetry.ErrFull && code != telemetry.ErrBusy &&
-		code != telemetry.ErrInvalid && !errors.Is(code, context.DeadlineExceeded) {
+		code != telemetry.ErrInvalid && code != telemetry.ErrDuplicate && !errors.Is(code, context.DeadlineExceeded) {
 		q.releaseStore()
 	}
 }
@@ -218,16 +234,12 @@ func (q *quotaRunner) refresh(ctx context.Context) error {
 		}
 		store, err := telemetry.OpenStore(path, "")
 		if err != nil {
-			code, ok := quotaErrorCode(ctx, err)
-			if !ok {
-				if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
-					return err
-				}
-				// Opening the telemetry store only touches telemetry files;
-				// any other failure is an unavailable store, not a Book fault.
-				code = telemetry.ErrUnavailable
+			if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+				return err
 			}
-			q.degraded(code)
+			// Opening the telemetry store only touches telemetry files;
+			// any other failure is an unavailable store, not a Book fault.
+			q.degraded(err)
 			return nil
 		}
 		q.store = store
@@ -238,11 +250,16 @@ func (q *quotaRunner) refresh(ctx context.Context) error {
 		if errors.As(err, &bookErr) {
 			return bookErr.err
 		}
-		code, ok := quotaErrorCode(ctx, err)
-		if !ok {
+		if errors.Is(err, context.Canceled) || (ctx.Err() != nil && errors.Is(err, context.DeadlineExceeded)) {
 			return err
 		}
-		q.degraded(code)
+		// Telemetry failures, including untyped filesystem or sidecar errors,
+		// are advisory degradation rather than fatal Portfolio.Run errors.
+		q.degraded(err)
+		return nil
+	}
+	if q.degradedState != nil {
+		q.degradedState.Store(false)
 	}
 	return nil
 }
@@ -272,7 +289,8 @@ func (p *Portfolio) Run(parent context.Context) error {
 		return err
 	}
 	ctx, cancel := context.WithCancel(parent)
-	quota := &quotaRunner{book: p.B, probes: p.Probes}
+	p.quotaDegraded.Store(false)
+	quota := &quotaRunner{book: p.B, probes: p.Probes, degradedState: &p.quotaDegraded}
 	for _, m := range p.Members {
 		quota.seats = append(quota.seats, m.Engine.Seats...)
 	}
