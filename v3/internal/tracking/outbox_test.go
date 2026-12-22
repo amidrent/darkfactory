@@ -995,3 +995,62 @@ func TestTruncatedReserveWrapperQuarantinedConsistently(t *testing.T) {
 		}
 	}
 }
+
+func TestReserveSecurityViolationsRemainUntouched(t *testing.T) {
+	for _, kind := range []string{"symlink", "hardlink", "mode"} {
+		for _, action := range []string{"flush", "finish"} {
+			t.Run(kind+"/"+action, func(t *testing.T) {
+				key, _ := writeGrant(t)
+				var requests atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					requests.Add(1)
+					w.WriteHeader(503)
+				}))
+				defer server.Close()
+				dir, id := filepath.Join(t.TempDir(), "queue"), randomID()
+				o := remote(t, dir, server.URL, key, time.Now())
+				if _, _, err := o.Submit(t.Context(), start, testProject, testStart(id)); err != ErrPending {
+					t.Fatal(err)
+				}
+				path := filepath.Join(dir, reserve, id)
+				victim := filepath.Join(t.TempDir(), "victim")
+				check(t, os.WriteFile(victim, []byte("evidence"), 0600))
+				switch kind {
+				case "symlink":
+					check(t, os.Remove(path))
+					check(t, os.Symlink(victim, path))
+				case "hardlink":
+					check(t, os.Link(path, filepath.Join(t.TempDir(), "peer")))
+				case "mode":
+					check(t, os.Chmod(path, 0644))
+				}
+				var before, after unix.Stat_t
+				check(t, unix.Lstat(path, &before))
+				var stats Stats
+				var err error
+				if action == "flush" {
+					stats, err = o.Flush(t.Context())
+				} else {
+					_, stats, err = o.Submit(t.Context(), finish, testProject, testFinish(id))
+				}
+				if err != ErrSpool || stats != (Stats{}) || requests.Load() != 1 {
+					t.Fatalf("reserve %s/%s: %+v %v calls=%d", kind, action, stats, err, requests.Load())
+				}
+				empty(t, dir, quarantine)
+				check(t, unix.Lstat(path, &after))
+				if before.Ino != after.Ino || before.Mode != after.Mode || before.Nlink != after.Nlink || before.Size != after.Size || before.Uid != after.Uid || before.Mtim != after.Mtim {
+					t.Fatal("reserve security violation was mutated")
+				}
+				if kind == "symlink" {
+					target, err := os.Readlink(path)
+					check(t, err)
+					data, err := os.ReadFile(victim)
+					check(t, err)
+					if target != victim || string(data) != "evidence" {
+						t.Fatal("symlink victim was followed or modified")
+					}
+				}
+			})
+		}
+	}
+}

@@ -759,10 +759,7 @@ func (s *spool) inspectReserve(id string) (reserveKind, pending, Record, error) 
 		if errors.Is(err, unix.ENOENT) {
 			return reserveAbsent, pending{}, Record{}, nil
 		}
-		if err := s.move(reserve, id, quarantine, randomID()); err != nil {
-			return reserveAbsent, pending{}, Record{}, err
-		}
-		return reserveAbsent, pending{}, Record{}, ErrGap
+		return reserveAbsent, pending{}, Record{}, ErrSpool
 	}
 	if p, _, ok := s.parsePending(raw, id, finish); ok {
 		return reserveFinish, p, Record{}, nil
@@ -1148,7 +1145,10 @@ func (s *spool) scan() ([]string, Stats, error) {
 			}
 			return nil, stats, ErrSpool
 		}
-		if !opaqueID.MatchString(id) || reserveSlotSecurity(st) || !reserveSlotAllocated(st) {
+		if reserveSlotSecurity(st) {
+			return nil, stats, ErrSpool
+		}
+		if !opaqueID.MatchString(id) || !reserveSlotAllocated(st) {
 			if err := s.move(reserve, id, quarantine, randomID()); err != nil {
 				return nil, stats, err
 			}
@@ -1156,10 +1156,10 @@ func (s *spool) scan() ([]string, Stats, error) {
 		}
 		raw, err := readPrivate(s.fd(reserve), id, slotSize)
 		if err != nil {
-			if err := s.move(reserve, id, quarantine, randomID()); err != nil {
-				return nil, stats, err
+			if errors.Is(err, unix.ENOENT) {
+				continue
 			}
-			continue
+			return nil, stats, ErrSpool
 		}
 		if _, _, ok := s.parsePending(raw, id, finish); ok {
 			if _, err := s.recoverReservedFinish(id); err != nil {
