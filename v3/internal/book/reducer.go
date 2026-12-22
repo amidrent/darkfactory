@@ -100,12 +100,23 @@ const (
 // prefix. Callers discard the working state on error and publish only after the
 // whole replay or SQL commit succeeds. No callback state is an input here.
 func reduceEvent(s *State, seq int, m Mark, typ string, p []byte, mode reductionMode) error {
-	if seq <= 0 || seq != s.Seq+1 || m.At <= s.Last {
-		return errors.New("broken book chain")
-	}
 	raw, patch, err := decodePatch(p)
 	if err != nil {
 		return err
+	}
+	return reduceDecoded(s, seq, m, typ, raw, patch, mode)
+}
+
+// The offline splitter needs the same decoded transaction and its predecessor.
+func reduceDecoded(s *State, seq int, m Mark, typ string, raw factMaps, patch State, mode reductionMode) error {
+	if seq <= 0 || seq != s.Seq+1 || m.At <= s.Last {
+		return errors.New("broken book chain")
+	}
+	if len(patch.MigrationReceipts) != 0 || typ == "book.MigrationReceipt" || m.Kind == "migration_receipt" {
+		r, ok := patch.MigrationReceipts[m.ID]
+		if !ok || len(raw) != 1 || typ != "book.MigrationReceipt" || m.Kind != "migration_receipt" || r.AtMs != m.At || r.KeptRows != s.Seq {
+			return ErrDenied
+		}
 	}
 	validReview := validateSpecReview
 	if mode == reduceWrite {
@@ -223,7 +234,20 @@ func (r Run) ValidUsage() bool {
 
 var decisionDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
+func (r MigrationReceipt) valid(id string) bool {
+	return r.ID == id && id == r.SourceHeadSHA256 && validBookHash(id) && validBookHash(r.BackupSHA256) &&
+		r.SourceSeq > 0 && r.KeptRows >= 0 && r.KeptRows <= r.SourceSeq && r.DroppedTelemetryRows == r.SourceSeq-r.KeptRows &&
+		r.SplitMembers >= 0 && (r.KeptRows > 0 || r.SplitMembers == 0) && r.AtMs > 0 && strings.TrimSpace(r.PolicyVersion) != ""
+}
+
 func applyPatchWithReviewValidator(s *State, patch State, validReview func(State, SpecReview) bool) error {
+	// Enforce once-only even on replay and against the real predecessor, not
+	// just the callback's mutable copy. No subsequent generation can be added.
+	for id, r := range patch.MigrationReceipts {
+		if len(s.MigrationReceipts) != 0 || len(patch.MigrationReceipts) != 1 || !r.valid(id) {
+			return ErrDenied
+		}
+	}
 	for id, r := range patch.Runs {
 		// Legacy replay predates the write fence. Never let an extended
 		// event add, replace or erase measurements on a finalized run.
@@ -252,6 +276,7 @@ func applyPatchWithReviewValidator(s *State, patch State, validReview func(State
 	mergeFacts(&s.Queues, patch.Queues, cloneQueue)
 	mergeFacts(&s.Leases, patch.Leases, cloneLease)
 	mergeFacts(&s.Proofs, patch.Proofs, nil)
+	mergeFacts(&s.MigrationReceipts, patch.MigrationReceipts, nil)
 
 	// A signal can bind a decision in this patch. Reviews see both, plus
 	// project and run facts, and must be replayed in numeric (SR9, SR10) order.

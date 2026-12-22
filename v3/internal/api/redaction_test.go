@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-func TestTrackRunsRedactedFromLiveAndMiniStateViews(t *testing.T) {
+func TestTrackRunsAndMigrationReceiptsRedactedFromLiveAndMiniStateViews(t *testing.T) {
 	b, err := book.Open(filepath.Join(t.TempDir(), "private", "book.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -50,6 +50,14 @@ func TestTrackRunsRedactedFromLiveAndMiniStateViews(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	head, backup := strings.Repeat("d", 64), strings.Repeat("e", 64)
+	if err := b.Change(30, "migration_receipt", func(x *book.Tx) error {
+		x.Put(book.MigrationReceipt{ID: head, SourceHeadSHA256: head, BackupSHA256: backup,
+			SourceSeq: 3, KeptRows: 2, DroppedTelemetryRows: 1, PolicyVersion: "private-policy", AtMs: x.At})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	const miniOrigin = "https://mini.example.test"
 	app := Server{
 		Host: "127.0.0.1:7315", Live: b,
@@ -91,7 +99,8 @@ func TestTrackRunsRedactedFromLiveAndMiniStateViews(t *testing.T) {
 		}
 		// The event-history IDs are intentionally part of the existing projection;
 		// raw TrackRun fields, phase digests and artifact digests must be absent.
-		for _, forbidden := range []string{`"TrackRuns"`, `"PhaseDigests"`, digestIn, digestOut, artifact} {
+		for _, forbidden := range []string{`"TrackRuns"`, `"PhaseDigests"`, digestIn, digestOut, artifact,
+			`"MigrationReceipts"`, `"migration_receipt"`, `"source_head_sha256"`, `"backup_sha256"`, head, backup, "private-policy"} {
 			if strings.Contains(body, forbidden) {
 				t.Fatalf("%s raw JSON leaked %q: %s", name, forbidden, body)
 			}
@@ -120,6 +129,9 @@ func TestTrackRunsRedactedFromLiveAndMiniStateViews(t *testing.T) {
 	state, err := b.View(0)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if state.MigrationReceipts[head].BackupSHA256 != backup || state.History[len(state.History)-1].ID != head {
+		t.Fatal("source receipt or history altered")
 	}
 	tr, ok := state.TrackRuns[trackID]
 	if !ok || tr.Status != book.TrackStatusOK || tr.Project != project ||

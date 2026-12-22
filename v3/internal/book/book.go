@@ -132,6 +132,20 @@ type Proof struct {
 	ReviewedSHA, RebasedFrom, RebasedReplayBase, RebaseL1, DiffSHA256                                             string `json:",omitempty"`
 	SimplifiedFrom, SimplifyFinder, SimplifyApply, SimplifyL1, SimplifyCheck, SimplifyDiffSHA256                  string `json:",omitempty"`
 }
+
+// MigrationReceipt binds the compact generation to its verified predecessor.
+// ID is the source head, not the (moving) head of the compact Book.
+type MigrationReceipt struct {
+	ID                   string
+	SourceSeq            int    `json:"source_seq"`
+	SourceHeadSHA256     string `json:"source_head_sha256"`
+	KeptRows             int    `json:"kept_rows"`
+	DroppedTelemetryRows int    `json:"dropped_telemetry_rows"`
+	SplitMembers         int    `json:"split_members"`
+	BackupSHA256         string `json:"backup_sha256"`
+	PolicyVersion        string `json:"policy_version"`
+	AtMs                 int64  `json:"at_ms"`
+}
 type Signal struct {
 	ID, Kind, Ref string
 	At            int64
@@ -165,6 +179,8 @@ type State struct {
 	Signals     map[string]Signal     `json:",omitempty"`
 	SpecReviews map[string]SpecReview `json:",omitempty"`
 	History     []Mark                `json:",omitempty"`
+
+	MigrationReceipts map[string]MigrationReceipt `json:",omitempty"`
 }
 type Book struct {
 	db   *sql.DB
@@ -262,6 +278,7 @@ func cloneState(s State) State {
 	s.Proofs = maps.Clone(s.Proofs)
 	s.Signals = maps.Clone(s.Signals)
 	s.SpecReviews = maps.Clone(s.SpecReviews)
+	s.MigrationReceipts = maps.Clone(s.MigrationReceipts)
 	s.History = slices.Clone(s.History)
 	s.Changes = slices.Clone(s.Changes)
 	for k, t := range s.Tasks {
@@ -301,6 +318,8 @@ func (x *Tx) Put(value any) {
 		x.invalid = x.invalid || x.Runs[v.ID].End != 0
 	case TrackRun:
 		x.invalid = x.invalid || !validTrackPut(x.State, v)
+	case MigrationReceipt:
+		x.invalid = x.invalid || len(x.MigrationReceipts) != 0 || len(x.patch.MigrationReceipts) != 0 || !v.valid(v.ID)
 	case Signal:
 		if isReservedDecisionSignal(v.ID, v) {
 			x.invalid = x.invalid || !validateReservedDecisionSignal(x.State, v)
@@ -354,6 +373,9 @@ func (x *Tx) Put(value any) {
 			x.id = v.ID
 		case SpecReview:
 			put(&s.SpecReviews, v.ID, cloneSpecReview(v))
+			x.id = v.ID
+		case MigrationReceipt:
+			put(&s.MigrationReceipts, v.ID, v)
 			x.id = v.ID
 		default:
 			x.invalid = true
@@ -1800,8 +1822,13 @@ func (b *Book) openProjectionWithUsageCheck(create bool) error {
 			return errBookState
 		}
 	}
-	if !validTrackContinuationGraph(b.live.TrackRuns) {
+	if !validTrackContinuationGraph(b.live.TrackRuns) || len(b.live.MigrationReceipts) > 1 {
 		return errBookState
+	}
+	for id, r := range b.live.MigrationReceipts {
+		if !r.valid(id) || r.AtMs > b.live.Last || r.KeptRows >= b.live.Seq {
+			return errBookState
+		}
 	}
 	return nil
 }

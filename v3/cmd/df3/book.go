@@ -128,7 +128,15 @@ func bookVerifyCode(err error) (string, bool, bool) {
 func bookVerifyDetail(code string) string {
 	switch code {
 	case "BOOK_COMMAND", "BOOK_FLAGS", "BOOK_REQUIRED":
-		return "Use dfc book verify --help for required paths and options"
+		return "Use dfc book --help for required paths and options"
+	case "BOOK_ALREADY_MIGRATED":
+		return "The Book already contains an immutable migration receipt"
+	case "BOOK_MIGRATION_DIFF":
+		return "The migration failed verification, durable equality or proof checks"
+	case "BOOK_MIGRATION_INCOMPLETE":
+		return "Keep writers fenced and inspect the private journal before dfc book rollback"
+	case "BOOK_MIGRATION_UNSAFE", "BOOK_MIGRATION_FAILED", "BOOK_MIGRATION_SPACE":
+		return "Check private paths, free space and closed database generations before migration"
 	case "BOOK_SCHEMA":
 		return "The Book schema, version or container is unsupported or damaged"
 	case "BOOK_CHAIN":
@@ -171,9 +179,16 @@ func checkBookProofs(state book.State) error {
 }
 
 func runBook(ctx context.Context, args []string, out io.Writer) error {
+	if len(args) != 0 && (args[0] == "migrate" || args[0] == "rollback") {
+		return runBookMigration(ctx, args, out)
+	}
 	if len(args) == 1 || len(args) == 2 && args[0] == "verify" {
 		if last := args[len(args)-1]; last == "-h" || last == "--help" {
-			_, err := fmt.Fprintln(out, bookVerifyUsage)
+			usage := bookVerifyUsage
+			if len(args) == 1 {
+				usage += "\n" + bookMigrationUsage
+			}
+			_, err := fmt.Fprintln(out, usage)
 			return err
 		}
 	}

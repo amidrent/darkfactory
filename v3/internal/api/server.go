@@ -25,6 +25,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -215,6 +216,11 @@ func Project(s book.State, at, from int64, demoMode, mini bool) Snapshot {
 	// Raw TrackRun facts (including phase digests) never travel through the
 	// embedded State projection; M1-32 alone adds a separate sanitized field.
 	s.TrackRuns = nil
+	// The receipt's event mark is also keyed by the private source head.
+	if len(s.MigrationReceipts) != 0 {
+		s.History = slices.DeleteFunc(slices.Clone(s.History), func(m book.Mark) bool { return m.Kind == "migration_receipt" })
+	}
+	s.MigrationReceipts = nil
 	s.Signals = markers
 	if mini {
 		for k, v := range s.Decisions {
