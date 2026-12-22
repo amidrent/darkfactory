@@ -146,12 +146,12 @@ function observation(sample, units, now) {
     dropIns[name] = u.dropIns;
     const row = data.show[name];
     const service = ['daemon', 'oneshot'].includes(u.kind);
-    const extra = service ? 'pid execMainStatus invocationId startedAt successAt' : 'target';
-    check(fields(row, `kind load active sub result fragmentSha256 aliases ${extra}`) && row.kind === u.kind &&
-      row.load === 'loaded' && row.result === 'success' && row.fragmentSha256 === u.fragmentSha256 &&
-      equal(row.aliases, u.aliases), 'unhealthy_unit');
+    const metadata = 'kind load active sub result fragmentSha256 aliases';
+    check(record(row) && row.kind === u.kind && row.load === 'loaded' && row.result === 'success' &&
+      row.fragmentSha256 === u.fragmentSha256 && equal(row.aliases, u.aliases), 'unhealthy_unit');
     if (service) {
-      check(row.execMainStatus === 0 && typeof row.invocationId === 'string' && /^[a-f0-9]{32}$/.test(row.invocationId) &&
+      check(fields(row, `${metadata} pid execMainStatus invocationId startedAt successAt`) &&
+        row.execMainStatus === 0 && typeof row.invocationId === 'string' && /^[a-f0-9]{32}$/.test(row.invocationId) &&
         row.invocationId !== '0'.repeat(32) && !invocations.has(row.invocationId) && positive(row.startedAt) &&
         positive(row.successAt) && row.startedAt <= row.successAt && row.successAt <= sample.show.at, 'invocation_failed');
       invocations.add(row.invocationId);
@@ -169,8 +169,8 @@ function observation(sample, units, now) {
         }
       }
     } else {
-      check(row.target === u.target && row.active === 'active' && row.sub === (u.kind === 'socket' ? 'listening' : 'waiting'),
-        'unhealthy_trigger');
+      check(fields(row, `${metadata} target`) && row.target === u.target && row.active === 'active' &&
+        row.sub === (u.kind === 'socket' ? 'listening' : 'waiting'), 'unhealthy_trigger');
     }
   }
   check(equal(data.unitFiles, files) && equal(data.enablement, enabled), 'unit_file_drift');
