@@ -181,6 +181,7 @@ type Server struct {
 	Now          func() time.Time
 	AuthProbe    func(time.Time) []telemetry.AuthWarning
 	MemProbe     func() (totalMiB, freeMiB int64)
+	track        *trackGrant
 }
 
 func (s Server) now() time.Time {
@@ -221,20 +222,18 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "origin_forbidden")
 		return
 	}
+	// Dispatch by exact path, never by a union of operator and reporter grants.
+	if r.URL.Path == "/api/track" {
+		s.handleTrack(w, r)
+		return
+	}
 	if s.Token == "" || !tokenRe.MatchString(s.Token) {
 		writeError(w, http.StatusServiceUnavailable, "bridge_unconfigured")
 		return
 	}
-	authVals := r.Header.Values("Authorization")
-	if len(authVals) != 1 || !strings.HasPrefix(authVals[0], "Bearer ") {
-		h.Set("WWW-Authenticate", "Bearer")
-		writeError(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
-	provided := authVals[0][len("Bearer "):]
-	if subtle.ConstantTimeCompare([]byte(provided), []byte(s.Token)) != 1 {
-		h.Set("WWW-Authenticate", "Bearer")
-		writeError(w, http.StatusUnauthorized, "unauthorized")
+	provided := bearer(r)
+	if subtle.ConstantTimeCompare([]byte(provided), []byte(s.Token)) != 1 || s.track != nil && s.track.reporter.Authorize(provided) {
+		unauthorized(w)
 		return
 	}
 
@@ -272,6 +271,19 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeError(w, http.StatusNotFound, "not_found")
 	}
+}
+
+func bearer(r *http.Request) string {
+	values := r.Header.Values("Authorization")
+	if len(values) != 1 || !strings.HasPrefix(values[0], "Bearer ") {
+		return ""
+	}
+	return values[0][len("Bearer "):]
+}
+
+func unauthorized(w http.ResponseWriter) {
+	w.Header().Set("WWW-Authenticate", "Bearer")
+	writeError(w, http.StatusUnauthorized, "unauthorized")
 }
 
 func (s Server) readState(ctx context.Context) (book.State, error) {
@@ -774,7 +786,7 @@ func buildStatusJSON(st book.State, writable bool, projectFilter, token string, 
 
 // ── Shared POST helpers ─────────────────────────────────────────────────────
 
-func readStrictJSON(w http.ResponseWriter, r *http.Request) ([]byte, map[string]json.RawMessage, int, string) {
+func readStrictJSON(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, map[string]json.RawMessage, int, string) {
 	if r.URL.RawQuery != "" {
 		return nil, nil, http.StatusBadRequest, "unexpected_query"
 	}
@@ -786,7 +798,7 @@ func readStrictJSON(w http.ResponseWriter, r *http.Request) ([]byte, map[string]
 	if err != nil || mediaType != "application/json" {
 		return nil, nil, http.StatusUnsupportedMediaType, "invalid_content_type"
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
 		var maxErr *http.MaxBytesError
@@ -941,7 +953,7 @@ func (s Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "read_only")
 		return
 	}
-	raw, fields, errStatus, errCode := readStrictJSON(w, r)
+	raw, fields, errStatus, errCode := readStrictJSON(w, r, MaxBodyBytes)
 	if errStatus != 0 {
 		writeError(w, errStatus, errCode)
 		return
@@ -1171,7 +1183,7 @@ func (s Server) handleOperatorAction(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "read_only")
 		return
 	}
-	raw, fields, errStatus, errCode := readStrictJSON(w, r)
+	raw, fields, errStatus, errCode := readStrictJSON(w, r, MaxBodyBytes)
 	if errStatus != 0 {
 		writeError(w, errStatus, errCode)
 		return
@@ -1869,7 +1881,7 @@ type factoryEventAckRequest struct {
 }
 
 func readFactoryAck(w http.ResponseWriter, r *http.Request) (string, notify.Cursor, int, string) {
-	raw, fields, status, code := readStrictJSON(w, r)
+	raw, fields, status, code := readStrictJSON(w, r, MaxBodyBytes)
 	if status != 0 {
 		return "", notify.Cursor{}, status, code
 	}

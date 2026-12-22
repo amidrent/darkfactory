@@ -7,7 +7,13 @@ Wants=df3-daemon.service
 Type=simple
 UMask=0077
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=%h/.local/bin/df3 bridge --write --book %h/.local/state/df3-live/book.db --addr 127.0.0.1:18741 --token-file %h/.config/df3/bridge.token
+# Optional POST /api/track: override this empty setting in a [Service] drop-in.
+# Paths only. The owner-only 0600 JSON grant contains reporter_id, projects,
+# bearer, signing_key and optional usage_key. Never reuse the operator token.
+# Environment="DF3_BRIDGE_TRACK_ARGS=--track-key-file %h/.config/df3/track-grant.json --fleet %h/.config/df3/fleet-prod.yaml"
+# Remove the override and restart to withdraw reporting; senders will spool.
+Environment=DF3_BRIDGE_TRACK_ARGS=
+ExecStart=%h/.local/bin/df3 bridge --write --book %h/.local/state/df3-live/book.db --addr 127.0.0.1:18741 --token-file %h/.config/df3/bridge.token $DF3_BRIDGE_TRACK_ARGS
 Restart=on-failure
 RestartSec=3
 KillMode=mixed

@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"df3/internal/book"
 	"df3/internal/fault"
+	"df3/internal/tracking"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -12,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -62,7 +65,121 @@ func TestBridgeCLIFlagsFailClosed(t *testing.T) {
 	}
 }
 
+func bridgeConfigFile(t *testing.T, contents string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func bridgeGrantJSON(project string) string {
+	return fmt.Sprintf(`{"reporter_id":"reporter-a","projects":[%q],"bearer":%q,"signing_key":%q,"usage_key":%q}`,
+		project, rand.Text()+rand.Text(), rand.Text()+rand.Text(), rand.Text()+rand.Text())
+}
+
+func TestBridgeTrackConfiguration(t *testing.T) {
+	db, fleet := trackFixture(t)
+	token := rand.Text() + rand.Text()
+	op := bridgeConfigFile(t, token)
+	raw := bridgeGrantJSON("demo")
+	grant := bridgeConfigFile(t, raw)
+	missing := filepath.Join(t.TempDir(), "absent", "book.db")
+	base := []string{"bridge", "--book", missing, "--token-file", op, "--addr", reserveLoopbackAddr(t)}
+	check := func(want string, args ...string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		err := run(ctx, args)
+		detail := fault.Text(err, "DENIED")
+		if err == nil || !strings.HasPrefix(detail, want+" · ") || book.Sensitive(detail) || strings.Contains(detail, token) || strings.Contains(detail, t.Name()) {
+			t.Fatalf("unexpected or unsafe diagnostic, want %s", want)
+		}
+	}
+	check("CLI_MODE", "status", "--book", db, "--json", "--track-key-file", grant)
+	for _, flags := range [][]string{
+		{"--track-key-file", grant, "--fleet", fleet}, {"--write", "--track-key-file", grant}, {"--write", "--fleet", fleet},
+		{"--write", "--track-key-file", grant, "--fleet="},
+	} {
+		check("BRIDGE_FLAGS", append(base, flags...)...)
+	}
+	check("CLI_FLAGS", append(base, "--write", "--track-key-file=", "--fleet", fleet)...)
+	check("CLI_FLAGS", append(base, "--write", "--track-key-file", grant, "--track-key-file", grant, "--fleet", fleet)...)
+	config := func(key, manifest string) []string {
+		return append(base, "--write", "--track-key-file", key, "--fleet", manifest)
+	}
+	for _, field := range []string{"bearer", "signing_key", "usage_key"} {
+		var values map[string]any
+		if err := json.Unmarshal([]byte(raw), &values); err != nil {
+			t.Fatal(err)
+		}
+		values[field] = token
+		invalid, err := json.Marshal(values)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check("BRIDGE_TRACK", config(bridgeConfigFile(t, string(invalid)), fleet)...)
+	}
+	for _, invalid := range []string{
+		"{}", bridgeGrantJSON("other"), `{"extra":1,` + raw[1:], `{"bearer":null,` + raw[1:],
+		strings.Replace(raw, `["demo"]`, `[]`, 1), strings.Replace(raw, `["demo"]`, `["demo","demo"]`, 1),
+	} {
+		check("BRIDGE_TRACK", config(bridgeConfigFile(t, invalid), fleet)...)
+	}
+	for _, invalid := range []string{"projects: []", "projects: [{project: demo}, {project: demo}]", "projects: [{project: ../demo}]"} {
+		check("BRIDGE_TRACK", config(grant, bridgeConfigFile(t, invalid))...)
+	}
+	for _, invalid := range []string{"unknown: yes", "projects: [{project: demo, policy: {project: other}}]", "projects: [{project: demo}]\n---\n{}"} {
+		check("BRIDGE_FLEET", config(grant, bridgeConfigFile(t, invalid))...)
+	}
+	for _, tc := range []struct{ path, code string }{{grant, "BRIDGE_TRACK"}, {fleet, "BRIDGE_FLEET"}} {
+		bad := func(path string) {
+			if tc.path == grant {
+				check(tc.code, config(path, fleet)...)
+			} else {
+				check(tc.code, config(grant, path)...)
+			}
+		}
+		bad(tc.path + ".missing")
+		if err := os.Chmod(tc.path, 0640); err != nil {
+			t.Fatal(err)
+		}
+		bad(tc.path)
+		if err := os.Chmod(tc.path, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(tc.path, tc.path+".link"); err != nil {
+			t.Fatal(err)
+		}
+		bad(tc.path + ".link")
+		if err := os.Link(tc.path, tc.path+".hard"); err != nil {
+			t.Fatal(err)
+		}
+		bad(tc.path)
+		if err := os.Remove(tc.path + ".hard"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check("BOOK_OPEN", config(grant, fleet)...)
+	if _, err := os.Stat(filepath.Dir(missing)); !os.IsNotExist(err) {
+		t.Fatal("reporter bridge initialized a missing Book")
+	}
+	guard, err := book.LockMaintenance(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
+	base[2] = db
+	check("BOOK_OPEN", config(grant, fleet)...)
+}
+
 func TestBridgeCLILoopbackRoundTrip(t *testing.T) {
+	t.Run("operator only", func(t *testing.T) { bridgeRoundTrip(t, false) })
+	t.Run("reporter opt-in", func(t *testing.T) { bridgeRoundTrip(t, true) })
+}
+
+func bridgeRoundTrip(t *testing.T, reporting bool) {
 	root := t.TempDir()
 	bookDir := filepath.Join(root, "private")
 	if err := os.MkdirAll(bookDir, 0700); err != nil {
@@ -88,12 +205,22 @@ func TestBridgeCLILoopbackRoundTrip(t *testing.T) {
 	}
 	addr := reserveLoopbackAddr(t)
 
+	grant := bridgeConfigFile(t, bridgeGrantJSON("darkfactory"))
+	args := []string{"bridge", "--write", "--book", dbPath, "--addr", addr, "--token-file", tokPath}
+	if reporting {
+		fleet := bridgeConfigFile(t, "projects: [{policy: {project: darkfactory}}]")
+		args = append(args, "--track-key-file", grant, "--fleet", fleet)
+	}
 	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
 	done := make(chan error, 1)
-	go func() {
-		done <- run(ctx, []string{"bridge", "--write", "--book", dbPath, "--addr", addr, "--token-file", tokPath})
-	}()
+	go func() { done <- run(ctx, args) }()
+	stop := sync.OnceFunc(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("bridge shutdown error: %v", err)
+		}
+	})
+	defer stop()
 
 	client := &http.Client{Timeout: 2 * time.Second}
 	baseURL := "http://" + addr
@@ -111,7 +238,6 @@ func TestBridgeCLILoopbackRoundTrip(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	if unauthCode != http.StatusUnauthorized {
-		cancel()
 		t.Fatalf("expected 401 on unauthorized probe, got %d", unauthCode)
 	}
 
@@ -141,12 +267,20 @@ func TestBridgeCLILoopbackRoundTrip(t *testing.T) {
 		t.Fatalf("handoff got %d, want 201", postResp.StatusCode)
 	}
 
-	// Stop bridge cleanly
-	cancel()
-	if err := <-done; err != nil {
-		t.Fatalf("bridge shutdown error: %v", err)
+	o, err := tracking.Remote(filepath.Join(root, "queue"), baseURL, grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ack, stats, err := o.Submit(t.Context(), "start", "darkfactory", []byte(strings.Replace(cliTrackStart, "demo", "darkfactory", 1)))
+	if reporting {
+		if err != nil || ack.ID != cliTrackID || ack.Status != "running" || stats != (tracking.Stats{}) {
+			t.Fatalf("bridge opt-in: %+v %+v %v", ack, stats, err)
+		}
+	} else if err != tracking.ErrPending || stats.Pending != 1 || stats.Gaps != 0 {
+		t.Fatalf("disabled reporting did not spool: %+v %v", stats, err)
 	}
 
+	stop()
 	// Verify persisted in Book via df3 status --json
 	var out bytes.Buffer
 	if err := status(t.Context(), dbPath, &out); err != nil {

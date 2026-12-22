@@ -18,6 +18,8 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"golang.org/x/sys/unix"
+	"gopkg.in/yaml.v3"
 	"io"
 	"net"
 	"net/http"
@@ -97,6 +99,38 @@ func loadEnvMachineKeys() (map[string]string, error) {
 	return mergeEnvMachineKeys(os.Getenv("DF_MACHINE_KEYS"), os.Getenv("DF3_MACHINE_KEYS"))
 }
 
+// Load the same strict fleet manifest used by the controller, without opening
+// sites, executing probes, enrolling projects or taking any authority from it.
+func bridgeTrackFleet(path string) ([]string, error) {
+	invalid := fault.New("BRIDGE_FLEET", "Supply a private 0600 fleet with unambiguous project IDs")
+	fd, err := unix.Openat2(unix.AT_FDCWD, path, &unix.OpenHow{
+		Flags: unix.O_RDONLY | unix.O_NONBLOCK | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS,
+	})
+	if err != nil {
+		return nil, invalid
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	var st unix.Stat_t
+	if unix.Fstat(fd, &st) != nil || st.Mode != unix.S_IFREG|0600 || st.Uid != uint32(os.Geteuid()) || st.Nlink != 1 {
+		return nil, invalid
+	}
+	var m manifest
+	dec := yaml.NewDecoder(f)
+	dec.KnownFields(true)
+	if dec.Decode(&m) != nil || dec.Decode(new(any)) != io.EOF {
+		return nil, invalid
+	}
+	projects := make([]string, 0, len(m.Projects))
+	for _, e := range m.Projects {
+		if e.Policy.Project != "" && e.Flat.Project != "" && e.Policy.Project != e.Flat.Project {
+			return nil, invalid
+		}
+		projects = append(projects, e.policy().Project)
+	}
+	return projects, nil
+}
+
 func main() {
 	if os.Args[0] == "/driver" {
 		var seat runtime.Seat
@@ -152,7 +186,7 @@ func runWithOut(ctx context.Context, args []string, out io.Writer) error {
   dfc track flush --write --json --spool-dir DIR (--bridge URL --track-key-file FILE | --book DB --fleet PATH)
   dfc serve [--demo] [--book DB] [--head-receipt PATH] [--addr 127.0.0.1:7313] [--write] [--meter-keys-file FILE] [--mini-only] [--mini-origin HTTPS_ORIGIN] [--public-origin HTTPS_ORIGIN]
   dfc meter [--url http://127.0.0.1:7313/api/sample] [--machine HOST] [--role ROLE] [--key-file FILE] [--interval 15s] [--once] [--spools-dir DIR] [--herdr]
-  dfc bridge --book DB [--addr 127.0.0.1:18741] --token-file FILE [--write] [--notify-webhook URL [--notify-webhook-token-file FILE]]
+  dfc bridge --book DB [--addr 127.0.0.1:18741] --token-file FILE [--write [--track-key-file FILE --fleet PATH] [--notify-webhook URL [--notify-webhook-token-file FILE]]]
   dfc import-fleet [--config FLEET] [--registry DOCS] [--board] (--dry-run | --write --book DB)
   dfc hygiene-check --repo DIR [--range BASE..HEAD] [--worktree-delta] [--full-tree --allow-baseline-file PATH] [--json]
   dfc book verify --book DB [--legacy] [--receipt PATH | --pin-receipt PATH] [--json]
@@ -207,6 +241,14 @@ From the assigned Herdr worktree
 	headReceipt := f.String("head-receipt", "", "existing off-DB receipt for serve (DF_BOOK_HEAD_RECEIPT)")
 	addr := f.String("addr", "", "loopback")
 	tokenFile := f.String("token-file", "", "0600 bearer token file")
+	var trackKeyFile string
+	f.Func("track-key-file", "0600 v1 reporter grant for bridge POST /api/track", func(path string) error {
+		if trackKeyFile != "" || strings.TrimSpace(path) == "" {
+			return fault.New("BRIDGE_FLAGS", "Supply one private reporter grant")
+		}
+		trackKeyFile = path
+		return nil
+	})
 	notifyWebhook := f.String("notify-webhook", "", "loopback webhook URL for factory event delivery")
 	notifyWebhookTokenFile := f.String("notify-webhook-token-file", "", "0600 RFC 6750 auth file for webhook delivery")
 	meterKeysFile := f.String("meter-keys-file", "", "0600 JSON/env machine HMAC keys file")
@@ -233,6 +275,9 @@ From the assigned Herdr worktree
 	}
 	if *tokenFile != "" && args[0] != "bridge" {
 		return fault.New("CLI_MODE", "Use --token-file only with dfc bridge")
+	}
+	if trackKeyFile != "" && args[0] != "bridge" {
+		return fault.New("CLI_MODE", "Use --track-key-file only with dfc bridge or dfc track")
 	}
 	if (*notifyWebhook != "" || *notifyWebhookTokenFile != "") && args[0] != "bridge" {
 		return fault.New("CLI_MODE", "Use --notify-webhook and --notify-webhook-token-file only with dfc bridge")
@@ -270,7 +315,10 @@ From the assigned Herdr worktree
 	}
 	if args[0] == "bridge" {
 		if *db == "" || *tokenFile == "" || *seed || *fleetMode || *asJSON || *mini || *dry || *board || *config != "" || *project != "" || *text != "" || *outcome != "" {
-			return fault.New("BRIDGE_FLAGS", "Use dfc bridge --book DB [--addr 127.0.0.1:18741] --token-file FILE [--write] [--notify-webhook URL [--notify-webhook-token-file FILE]]")
+			return fault.New("BRIDGE_FLAGS", "Use dfc bridge --book DB --token-file FILE; see dfc bridge --help for options")
+		}
+		if visited["fleet"] != (trackKeyFile != "") || trackKeyFile != "" && (!*write || strings.TrimSpace(*manifest) == "") {
+			return fault.New("BRIDGE_FLAGS", "Reporting requires --write --track-key-file FILE --fleet PATH together")
 		}
 		listenAddr := *addr
 		if listenAddr == "" {
@@ -288,9 +336,20 @@ From the assigned Herdr worktree
 			return err
 		}
 		app := bridge.Server{Token: tok, Host: listenAddr, Write: *write, AuthProbe: telemetry.ProbeLocalAuth, MemProbe: telemetry.Memory}
+		openBook := book.Open
+		if trackKeyFile != "" {
+			projects, err := bridgeTrackFleet(*manifest)
+			if err != nil {
+				return err
+			}
+			if err := app.EnableTracking(trackKeyFile, projects); err != nil {
+				return err
+			}
+			openBook = book.OpenExisting
+		}
 		var pump *bridge.WebhookPump
 		if *write {
-			liveBook, err := book.Open(*db)
+			liveBook, err := openBook(*db)
 			if err != nil {
 				return fault.Wrap("BOOK_OPEN", "Use a local 0700 directory and a regular 0600 database file", err)
 			}
