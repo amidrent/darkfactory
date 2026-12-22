@@ -183,6 +183,7 @@ type State struct {
 
 	MigrationReceipts map[string]MigrationReceipt `json:",omitempty"`
 	ReleaseSteps      map[string]ReleaseStep      `json:",omitempty"`
+	Milestones        map[string]Milestone        `json:",omitempty"`
 }
 type Book struct {
 	db   *sql.DB
@@ -213,6 +214,7 @@ type Book struct {
 type Tx struct {
 	State
 	At      int64
+	prior   projectionHead
 	patch   State
 	typ, id string
 	invalid bool
@@ -279,6 +281,10 @@ func cloneState(s State) State {
 	s.Leases = maps.Clone(s.Leases)
 	s.Proofs = maps.Clone(s.Proofs)
 	s.ReleaseSteps = maps.Clone(s.ReleaseSteps)
+	s.Milestones = maps.Clone(s.Milestones)
+	for id, m := range s.Milestones {
+		s.Milestones[id] = cloneMilestone(m)
+	}
 	s.Signals = maps.Clone(s.Signals)
 	s.SpecReviews = maps.Clone(s.SpecReviews)
 	s.MigrationReceipts = maps.Clone(s.MigrationReceipts)
@@ -317,6 +323,16 @@ func (x *Tx) Put(value any) {
 		x.invalid = x.invalid || x.Proofs[v.ID].ID != ""
 	case ReleaseStep:
 		x.invalid = x.invalid || len(x.patch.ReleaseSteps) != 0 || v.At != x.At || !validReleaseStep(x.State, v)
+	case Milestone:
+		if old, ok := x.Milestones[v.ID]; ok && v.SameSeal(old) {
+			return
+		}
+		if v.AtMS == 0 {
+			v.AtMS = x.At
+			value = v
+		}
+		x.invalid = x.invalid || x.typ != "" || v.AtMS != x.At || v.SourceHead != x.prior.hash ||
+			v.CheckDigest("book.verify") != x.prior.checksum || !validMilestone(x.State, v.ID, v)
 	case Check:
 		x.invalid = x.invalid || x.Checks[v.ID].ID != ""
 	case Run:
@@ -375,6 +391,9 @@ func (x *Tx) Put(value any) {
 			x.id = v.ID
 		case ReleaseStep:
 			put(&s.ReleaseSteps, v.ID, v)
+			x.id = v.ID
+		case Milestone:
+			put(&s.Milestones, v.ID, cloneMilestone(v))
 			x.id = v.ID
 		case Signal:
 			put(&s.Signals, v.ID, v)
@@ -1830,7 +1849,7 @@ func (b *Book) openProjectionWithUsageCheck(create bool) error {
 			return errBookState
 		}
 	}
-	if !validReleaseProjection(b.live) || !validReleaseProofSnapshot(b.live) || !validTrackContinuationGraph(b.live.TrackRuns) || len(b.live.MigrationReceipts) > 1 {
+	if !validMilestoneProjection(b.live) || !validReleaseProjection(b.live) || !validReleaseProofSnapshot(b.live) || !validTrackContinuationGraph(b.live.TrackRuns) || len(b.live.MigrationReceipts) > 1 {
 		return errBookState
 	}
 	for id, r := range b.live.MigrationReceipts {
@@ -2167,6 +2186,9 @@ func replayFrom(db query, s State, head string, at int64) (State, string, error)
 		if e = reduceEvent(&s, seq, m, typ, p, reduceReplay); e != nil {
 			return State{}, "", e
 		}
+		if typ == "book.Milestone" && s.Milestones[m.ID].SourceHead != prev {
+			return State{}, "", ErrDenied
+		}
 		head = hash
 	}
 	if rows.Err() != nil {
@@ -2250,7 +2272,7 @@ func (b *Book) Change(at int64, kind string, fn func(*Tx) error) error {
 		return ErrDenied
 	}
 	at = max(at, old.last+1)
-	x := &Tx{State: cloneState(snapshot.live), At: at}
+	x := &Tx{State: cloneState(snapshot.live), At: at, prior: old}
 	if err := fn(x); err != nil {
 		return err
 	}

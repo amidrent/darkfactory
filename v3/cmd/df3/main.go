@@ -192,6 +192,7 @@ func runWithOut(ctx context.Context, args []string, out io.Writer) error {
   dfc import-fleet [--config FLEET] [--registry DOCS] [--board] (--dry-run | --write --book DB)
   dfc hygiene-check --repo DIR [--range BASE..HEAD] [--worktree-delta] [--full-tree --allow-baseline-file PATH] [--json]
   dfc book verify --book DB [--legacy] [--receipt PATH | --pin-receipt PATH] [--json]
+  dfc milestone --phase M1|M2 --book DB --evidence FILE --json [--write]
   dfc snapshot (--demo | --book DB)
   dfc (run | tick | telegram | preference) --write --config CONFIG --book DB
   dfc agent --help
@@ -224,6 +225,8 @@ From the assigned Herdr worktree
 		return runSpecReview(ctx, args[1:], out)
 	case "book":
 		return runBook(ctx, args[1:], out)
+	case "milestone":
+		return runMilestone(ctx, args[1:], out)
 	case "enqueue":
 		return runEnqueue(ctx, args[1:], out)
 	case "track":

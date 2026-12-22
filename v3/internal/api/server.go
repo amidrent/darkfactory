@@ -284,12 +284,13 @@ func Project(s book.State, at, from int64, demoMode, mini bool) Snapshot {
 		v.Incidents = OwnerIncidents(s, at, demoMode, mini)
 	}
 	s.TrackRuns = nil
-	// Event marks can themselves be keyed by a private release step, signal or source head.
-	if len(s.ReleaseSteps) != 0 || len(s.MigrationReceipts) != 0 || len(s.Signals) != 0 {
+	// Event marks can themselves be keyed by private receipt digests or signals.
+	if len(s.ReleaseSteps) != 0 || len(s.MigrationReceipts) != 0 || len(s.Milestones) != 0 || len(s.Signals) != 0 {
 		s.History = slices.DeleteFunc(slices.Clone(s.History), func(m book.Mark) bool {
 			_, step := s.ReleaseSteps[m.ID]
+			_, milestone := s.Milestones[m.ID]
 			_, signal := s.Signals[m.ID]
-			return step || m.Kind == "migration_receipt" || signal
+			return step || milestone || m.Kind == "milestone" || m.Kind == "migration_receipt" || signal
 		})
 	}
 	// Failed proofs repeat the private output digest for recovery binding.
@@ -302,6 +303,7 @@ func Project(s book.State, at, from int64, demoMode, mini bool) Snapshot {
 	}
 	s.ReleaseSteps = nil
 	s.MigrationReceipts = nil
+	s.Milestones = nil
 	s.Signals = markers
 	if mini {
 		s.Decisions = maps.Clone(s.Decisions)

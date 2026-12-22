@@ -1,6 +1,7 @@
 package book
 
 import (
+	"bytes"
 	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
@@ -61,6 +62,13 @@ func decodePatch(p []byte) (factMaps, State, error) {
 	if err := jsonv2.Unmarshal(p, &patch, patchNames, jsonv2.RejectUnknownMembers(true)); err != nil {
 		return nil, State{}, ErrDenied
 	}
+	// This new, single-member fact has no legacy spelling or nullable fields.
+	if patch.Milestones != nil {
+		canonical, err := marshalPatch(patch)
+		if err != nil || len(raw) != 1 || len(patch.Milestones) != 1 || !bytes.Equal(canonical, p) {
+			return nil, State{}, ErrDenied
+		}
+	}
 	if len(patch.TrackRuns) > 0 {
 		var rawTracks rawTrackPatch
 		if err := jsonv2.Unmarshal(p, &rawTracks, patchNames); err != nil {
@@ -115,6 +123,17 @@ func reduceDecoded(s *State, seq int, m Mark, typ string, raw factMaps, patch St
 	if len(patch.MigrationReceipts) != 0 || typ == "book.MigrationReceipt" || m.Kind == "migration_receipt" {
 		r, ok := patch.MigrationReceipts[m.ID]
 		if !ok || len(raw) != 1 || typ != "book.MigrationReceipt" || m.Kind != "migration_receipt" || r.AtMs != m.At || r.KeptRows != s.Seq {
+			return ErrDenied
+		}
+	}
+	if len(patch.Milestones) != 0 || typ == "book.Milestone" || m.Kind == "milestone" {
+		seal, ok := patch.Milestones[m.ID]
+		if !ok || len(raw) != 1 || typ != "book.Milestone" || m.Kind != "milestone" || seal.AtMS != m.At {
+			return ErrDenied
+		}
+		// Reconstruct the signed commitment to the entire predecessor, including
+		// the chain head. Never take a callback's working state as evidence.
+		if !seal.bindsProjection(*s) {
 			return ErrDenied
 		}
 	}
@@ -256,6 +275,11 @@ func applyPatchWithReviewValidator(s *State, patch State, at int64, validReview 
 			return ErrDenied
 		}
 	}
+	for id, m := range patch.Milestones {
+		if len(patch.Milestones) != 1 || !validMilestone(*s, id, m) {
+			return ErrDenied
+		}
+	}
 	for id, r := range patch.Runs {
 		// Legacy replay predates the write fence. Never let an extended
 		// event add, replace or erase measurements on a finalized run.
@@ -294,6 +318,7 @@ func applyPatchWithReviewValidator(s *State, patch State, at int64, validReview 
 	mergeFacts(&s.Proofs, patch.Proofs, nil)
 	mergeFacts(&s.ReleaseSteps, patch.ReleaseSteps, nil)
 	mergeFacts(&s.MigrationReceipts, patch.MigrationReceipts, nil)
+	mergeFacts(&s.Milestones, patch.Milestones, cloneMilestone)
 
 	// A signal can bind a decision in this patch. Reviews see both, plus
 	// project and run facts, and must be replayed in numeric (SR9, SR10) order.

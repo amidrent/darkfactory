@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -78,8 +79,71 @@ func seedPrivateReleaseJournal(t *testing.T, b *book.Book, project string) (book
 	return binding, evidence
 }
 
-func TestTrackRunOwnerAllowlistAndPrivateReceiptRedaction(t *testing.T) {
-	b, err := book.Open(filepath.Join(t.TempDir(), "private", "book.db"))
+// Seed signed Book facts, not a hand-built HTTP DTO. The CLI's portfolio
+// policy is tested separately; these are the Book's structural proof joins.
+func seedPrivateMilestones(t *testing.T, b *book.Book, path string) map[string]book.Milestone {
+	t.Helper()
+	pub, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := func(label string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(label))) }
+	var proofs []string
+	if err := b.Change(410, "seed", func(x *book.Tx) error {
+		for i := range 10 {
+			project, task, id := fmt.Sprintf("project%d", i), fmt.Sprintf("task%d", i), fmt.Sprintf("P%d", i+2)
+			sha := digest(task)[:40]
+			x.Put(book.Project{ID: project})
+			x.Put(book.Task{ID: task, Project: project, Status: "done", SHA: sha})
+			x.Put(book.Proof{ID: id, Task: task, At: x.At, SHA: sha, ManifestSHA256: digest(project)})
+			proofs = append(proofs, id)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]book.Milestone{}
+	var parent string
+	for _, phase := range []string{"M1", "M2"} {
+		v, err := book.Verify(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manifest := book.MilestoneManifest{Phase: phase, SourceHead: v.HeadSHA256, BuildSHA: digest(phase)[:40],
+			ProofIDs: proofs, ObservedAtMS: v.State.Last + 1, Checks: []book.MilestoneCheck{
+				{Name: "book.verify", Passed: true, SHA256: v.StateSHA256},
+				{Name: "private.sentinel", Passed: true, SHA256: digest(phase + "sentinel")},
+			}}
+		if parent != "" {
+			manifest.Checks = append(manifest.Checks, book.MilestoneCheck{Name: "m1.seal", Passed: true, SHA256: parent})
+		}
+		for _, id := range proofs {
+			p := v.State.Proofs[id]
+			tag := phase + id
+			manifest.Artifacts = append(manifest.Artifacts, book.MilestoneArtifact{Project: v.State.Tasks[p.Task].Project,
+				ProofID: id, SHA: p.SHA, ManifestSHA256: p.ManifestSHA256, DiffSHA256: digest(tag + "diff"),
+				BeforeSHA256: digest(tag + "before"), AfterSHA256: digest(tag + "after"), Delivery: "native",
+				DeliverySHA256: digest(tag + "delivery"), RollbackSHA256: digest(tag + "rollback"), OwnerSHA256: digest(tag + "owner")})
+		}
+		for _, slot := range []string{"hub", "worker", "peer1", "peer2"} {
+			manifest.Hosts = append(manifest.Hosts, book.MilestoneHost{Slot: slot, FirstSHA256: digest(phase + slot + "first"), SecondSHA256: digest(phase + slot + "second")})
+		}
+		m, err := book.NewMilestone(manifest, fmt.Sprintf("%x", pub), fmt.Sprintf("%x", ed25519.Sign(key, manifest.SigningBytes())))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.AtMS = manifest.ObservedAtMS
+		if err := b.Change(m.AtMS, "milestone", func(x *book.Tx) error { x.Put(m); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		parent, out[m.ID] = m.ManifestSHA256, m
+	}
+	return out
+}
+
+func TestRedactionTrackRunOwnerAllowlistAndPrivateReceipts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "private", "book.db")
+	b, err := book.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,6 +355,38 @@ func TestTrackRunOwnerAllowlistAndPrivateReceiptRedaction(t *testing.T) {
 		tr.ArtifactSHA256 != artifact || tr.LogSHA256 != logDigest || tr.TariffDigest != tariff || tr.RateVersion != rate ||
 		tr.Exit == nil || *tr.Exit != 0 || tr.TokensIn != 23 || len(state.TrackRuns) != 2 || state.Runs["measured"].TariffDigest != tariff {
 		t.Fatal("projection mutated private Book facts")
+	}
+
+	seals := seedPrivateMilestones(t, b, path)
+	source, err := b.View(0)
+	if err != nil || len(source.Milestones) != 2 || !reflect.DeepEqual(source.Milestones, seals) {
+		t.Fatalf("both phases must be present before projection: %v", err)
+	}
+	for name, w := range map[string]*httptest.ResponseRecorder{
+		"owner live":         do("/api/state?mode=live", "", "Bearer "+app.Secret),
+		"authenticated mini": do("/miniapp/api/state?mode=live", miniOrigin, miniAuth),
+	} {
+		assertRedacted(name, w)
+		for _, m := range seals {
+			for _, forbidden := range []string{`"Milestones"`, `"milestone"`, m.ID, m.ManifestSHA256, m.SignerKey, m.Signature,
+				m.SourceHead, m.BuildSHA, m.Checks[0].SHA256, m.Checks[1].SHA256, m.Artifacts[0].OwnerSHA256, m.Hosts[0].FirstSHA256} {
+				if strings.Contains(w.Body.String(), forbidden) {
+					t.Fatalf("%s leaked private %s milestone data", name, m.Phase)
+				}
+			}
+		}
+		if view := Project(source, source.Last, 0, false, name == "authenticated mini"); view.State.Milestones != nil {
+			t.Fatalf("%s retained hidden milestone map", name)
+		}
+	}
+	after, err := b.View(0)
+	if err != nil || !reflect.DeepEqual(source.Milestones, seals) || !reflect.DeepEqual(after.Milestones, seals) || !reflect.DeepEqual(source.History, after.History) {
+		t.Fatalf("projection changed Book milestones or history: %v", err)
+	}
+	for _, mark := range after.History[len(after.History)-2:] {
+		if mark.Kind != "milestone" || seals[mark.ID].AtMS != mark.At {
+			t.Fatal("source milestone mark missing")
+		}
 	}
 }
 
