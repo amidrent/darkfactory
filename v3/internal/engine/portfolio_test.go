@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"df3/internal/book"
 	"df3/internal/runtime"
 	"df3/internal/scheduler"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -222,7 +224,56 @@ func TestPortfolioMultiSlotDecisions(t *testing.T) {
 	}
 }
 
-func TestProviderRefresh(t *testing.T) {
+func TestPortfolioQuotaTimerWithoutBookWake(t *testing.T) {
+	b := gcBook(t)
+	e := gcEngine(t, b, "site")
+	if err := b.Change(1, "enroll", func(x *book.Tx) error {
+		x.Put(book.Project{ID: e.Project, Slots: 1})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "agy.json")
+	p := Portfolio{B: b, Limits: e.Limits, Members: []Member{{Engine: e, Spool: t.TempDir()}}, Probes: map[string]Probe{"agy": {File: file}}}
+	synctest.Test(t, func(t *testing.T) {
+		write := func(pct int) {
+			t.Helper()
+			if err := os.WriteFile(file, fmt.Appendf(nil, `{"remaining":{%q:%d}}`, key(agentB), pct), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(file, time.Now(), time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write(40)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- p.Run(ctx) }()
+		synctest.Wait()
+		checkQuotaStore(t, b, map[runtime.Seat]int{agentB: 40})
+		first := dispatchState(t, b)
+		write(75)
+		// The pulse and quota writers tick together; allow the store's
+		// bounded busy timeout to elapse on the simulated clock.
+		synctest.Sleep(QuotaInterval + time.Second)
+		select {
+		case err := <-done:
+			t.Fatalf("portfolio exited before refresh: %v", err)
+		default:
+		}
+		checkQuotaStore(t, b, map[runtime.Seat]int{agentB: 75})
+		if s := dispatchState(t, b); s.Seq != first.Seq || s.Last != first.Last || e.quota()[key(agentB)] != 75 {
+			t.Fatal("percentage-only refresh missed or woke Book", first.Seq, s.Seq)
+		}
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestPortfolioProviderRefresh(t *testing.T) {
 	root := t.TempDir()
 	b, err := book.Open(filepath.Join(root, "data", "book.db"))
 	if err != nil {
@@ -249,6 +300,7 @@ func TestProviderRefresh(t *testing.T) {
 	if QuotaInterval != 120*time.Second || c.Refresh(t.Context()) != nil {
 		t.Fatal("refresh")
 	}
+	checkQuotaStore(t, b, map[runtime.Seat]int{agentA: 27, agentB: 79, dev: 88, oc: 69})
 	q := e.quota()
 	if q[key(agentA)] != 27 || q[key(agentB)] != 79 || q[key(dev)] != 88 || q[key(oc)] != 69 {
 		t.Fatal(q)
@@ -264,18 +316,19 @@ func TestProviderRefresh(t *testing.T) {
 	q = e.quota()
 	s, _ := b.View(0)
 	change := s.Signals["probe_change:codex"].At
-	if q[key(agentA)] != 27 || q[key(agentB)] != 42 || s.Signals["probe:codex"].Ref != "QUOTA_UNAVAILABLE" || change == 0 {
-		t.Fatal("per-source fallback", q)
+	if _, known := q[key(agentA)]; known || q[key(agentB)] != 42 || s.Signals["probe:codex"].Ref != "QUOTA_UNAVAILABLE" || change == 0 {
+		t.Fatal("stale provider still routable or healthy provider lost", q)
 	}
+	checkQuotaStore(t, b, map[runtime.Seat]int{agentA: -1, agentB: 42, dev: 88, oc: 69})
+	before := s.Seq
 	if err = c.Refresh(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	s, _ = b.View(0)
-	if s.Signals["probe_change:codex"].At != change {
-		t.Fatal("duplicate warning")
+	if s.Signals["probe_change:codex"].At != change || s.Seq != before {
+		t.Fatal("unchanged refresh wrote to Book")
 	}
-	if err = b.Change(0, "expired", func(x *book.Tx) error {
-		x.Put(book.Signal{ID: "subscription:" + key(agentA), Ref: "55", At: x.At - quotaGrace.Milliseconds() - 100})
+	if err = b.Change(0, "rate_limited", func(x *book.Tx) error {
 		x.Put(book.Signal{ID: "quota:" + key(agentB), Kind: "quota", Ref: "0", At: x.At})
 		return nil
 	}); err != nil {

@@ -8,13 +8,13 @@ import (
 	"df3/internal/fault"
 	"df3/internal/runtime"
 	"df3/internal/strict"
+	"df3/internal/telemetry"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -296,49 +296,30 @@ func SelectPanelSeats(seats []runtime.Seat, roleProviders map[string][]string, q
 	return []runtime.Seat{first, second}, false, nil
 }
 
-// ResolveBookQuota merges explicit quota overrides with live subscription/quota signals from book.State.
+const panelQuotaWindowMs = 3_600_000
+
+// ResolveBookQuotaAt joins the live panel's pinned Book read with authenticated
+// telemetry. A timestamped file is always a cap, even in a test binary.
+func (cfg Config) ResolveBookQuotaAt(ctx context.Context, s book.State, now int64) map[string]int {
+	var fixture map[string]int
+	if cfg.AllowTempStoreTest && cfg.QuotaAt == 0 {
+		fixture = cfg.Quota
+	}
+	q := telemetry.RoutingQuota(ctx, cfg.Book, s, cfg.Seats, now, panelQuotaWindowMs, fixture)
+	telemetry.ApplyQuotaCaps(q, cfg.Quota, cfg.QuotaAt, now)
+	return q
+}
+
+// ResolveBookQuota and ResolveBookQuotaAt are the state-only legacy replay
+// entry points. Live panels always use Config.ResolveBookQuotaAt instead.
 func ResolveBookQuota(s book.State, seats []runtime.Seat, override map[string]int, now int64) map[string]int {
 	return ResolveBookQuotaAt(s, seats, override, 0, now)
 }
 
-// ResolveBookQuotaAt merges explicit quota overrides observed at overrideAt (ms, or 0 for static test overrides)
-// with live subscription/quota signals from book.State, preserving newer invalidations and 5m zero cooldowns.
 func ResolveBookQuotaAt(s book.State, seats []runtime.Seat, override map[string]int, overrideAt int64, now int64) map[string]int {
-	out := map[string]int{}
-	for _, seat := range seats {
-		id := seat.Provider + "/" + seat.Model
-		var pct int
-		known := false
-		var observed int64
-		if override != nil {
-			if v, ok := override[id]; ok && v >= 0 && v <= 100 {
-				pct = v
-				known = true
-				if overrideAt > 0 {
-					observed = overrideAt
-				} else {
-					observed = now
-				}
-			}
-		}
-		if m, ok := s.Signals["subscription:"+id]; ok && m.At > now-3600_000 && (!known || m.At > observed) {
-			if v, err := strconv.Atoi(m.Ref); err == nil {
-				pct = v
-				known = true
-				observed = m.At
-			}
-		}
-		if v, ok := s.Signals["quota:"+id]; ok && (v.At > observed || v.Ref == "0") && v.At > now-300_000 {
-			if n, err := strconv.Atoi(v.Ref); err == nil {
-				pct = n
-				known = true
-			}
-		}
-		if known && pct >= 0 && pct <= 100 {
-			out[id] = pct
-		}
-	}
-	return out
+	q := telemetry.ReplayQuota(s, seats, now, panelQuotaWindowMs)
+	telemetry.ApplyQuotaCaps(q, override, overrideAt, now)
+	return q
 }
 
 // ActiveOwnerDecisionsForCase collects active (non-revoked, non-expired) owner
@@ -768,7 +749,13 @@ func Run(ctx context.Context, cfg Config, req Request) (Result, error) {
 
 	// 5. Whole-packet D-88 classification & Stage 3 reviewer seat selection.
 	securityAudit := IsSecurityAudit(pkt)
-	quota := ResolveBookQuotaAt(state, cfg.Seats, cfg.Quota, cfg.QuotaAt, now)
+	// Packet and session validation can outlast a concurrent rate-limit
+	// receipt. Read the Book again before joining fresh probe observations.
+	routingState, err := cfg.Book.View(0)
+	if err != nil {
+		return Result{}, fault.Wrap("BOOK_VIEW", "Failed to read routing receipts", err)
+	}
+	quota := cfg.ResolveBookQuotaAt(ctx, routingState, cfg.Now())
 	seats, degraded, err := SelectPanelSeats(cfg.Seats, cfg.RoleProviders, quota, authorFamilies, securityAudit, req.PanelSize)
 	if err != nil {
 		return Result{}, err

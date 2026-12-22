@@ -4,9 +4,8 @@ import (
 	"context"
 	"df3/internal/book"
 	"df3/internal/fault"
-	"df3/internal/runtime"
 	"df3/internal/specreview"
-	"df3/internal/strict"
+	"df3/internal/telemetry"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -92,7 +91,7 @@ func runSpecReview(ctx context.Context, args []string, out io.Writer) error {
 	}
 	defer b.Close()
 
-	quotaOverride, quotaAt := readFreshQuotaFile(p.QuotaFile, time.Now().UnixMilli())
+	quotaCaps, quotaAt := readFreshQuotaFile(p.QuotaFile, time.Now().UnixMilli())
 	cfg := specreview.Config{
 		Book:             b,
 		Project:          *project,
@@ -105,7 +104,7 @@ func runSpecReview(ctx context.Context, args []string, out io.Writer) error {
 		RoleProviders:    p.RoleProviders,
 		PiRunnerBin:      enrolled.PiRunnerBin,
 		PiCodexBin:       enrolled.PiCodexBin,
-		Quota:            quotaOverride,
+		Quota:            quotaCaps,
 		QuotaAt:          quotaAt,
 	}
 	res, err := specreview.Run(ctx, cfg, specreview.Request{
@@ -144,29 +143,5 @@ func runSpecReview(ctx context.Context, args []string, out io.Writer) error {
 }
 
 func readFreshQuotaFile(path string, now int64) (map[string]int, int64) {
-	if strings.TrimSpace(path) == "" {
-		return nil, 0
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil || len(raw) > 1<<20 {
-		return nil, 0
-	}
-	var src struct {
-		At        int64
-		Remaining map[string]int
-		Headers   map[string]map[string]string
-	}
-	if strict.Decode(raw, &src) != nil || src.At <= now-300_000 || src.At > now {
-		return nil, 0
-	}
-	out := map[string]int{}
-	for k, v := range src.Remaining {
-		out[k] = v
-	}
-	for id, h := range src.Headers {
-		if pct, ok := runtime.QuotaHeader(h); ok {
-			out[id] = pct
-		}
-	}
-	return out, src.At
+	return telemetry.ReadQuotaCaps(path, now)
 }

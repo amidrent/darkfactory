@@ -174,6 +174,13 @@ func (p *Portfolio) Run(parent context.Context) error {
 	if err := p.validate(); err != nil {
 		return err
 	}
+	// The pulse writer can release and reopen its own handle on degradation.
+	// Keep the collector's handle pinned until all refreshes have stopped.
+	store, err := openQuotaStore(p.B)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
 	ctx, cancel := context.WithCancel(parent)
 	defer p.pulses.close()
 	var wg sync.WaitGroup
@@ -197,7 +204,7 @@ func (p *Portfolio) Run(parent context.Context) error {
 		e.active.Store(l.Token, true)
 		wg.Go(func() { defer e.active.Delete(l.Token); notify(e.work(ctx, l)) })
 	}
-	collector := Collector{Book: p.B, Probes: p.Probes}
+	collector := Collector{Book: p.B, Telemetry: store, Probes: p.Probes}
 	for _, m := range p.Members {
 		collector.Seats = append(collector.Seats, m.Engine.Seats...)
 	}

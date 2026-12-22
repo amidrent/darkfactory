@@ -7,8 +7,10 @@ import (
 	"df3/internal/fault"
 	"df3/internal/runtime"
 	"df3/internal/strict"
+	"df3/internal/telemetry"
 	"encoding/json"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"os/exec"
@@ -148,9 +150,10 @@ type Probe struct {
 	Args          []string
 }
 type Collector struct {
-	Book   *book.Book
-	Probes map[string]Probe
-	Seats  []runtime.Seat
+	Book      *book.Book
+	Telemetry *telemetry.Store // borrowed; nil resolves the pinned Book's sibling
+	Probes    map[string]Probe
+	Seats     []runtime.Seat
 }
 
 func probeCmd(ctx context.Context, name string, args ...string) *exec.Cmd {
@@ -331,12 +334,14 @@ func (c Collector) collect(ctx context.Context, provider string) map[string]int 
 	var pct int
 	var known bool
 	var agyGroups map[string]int
-	var source struct {
+	type feed struct {
 		At        int64
+		Status    string
 		Percent   *int
 		Remaining map[string]int
 		Headers   map[string]map[string]string
 	}
+	var source feed
 	hasOpenCodeGo := false
 	if provider == "pi" {
 		for _, s := range c.Seats {
@@ -406,16 +411,11 @@ func (c Collector) collect(ctx context.Context, provider string) map[string]int 
 			known = true
 		} else if strict.Decode(raw, &source) == nil {
 			now := time.Now().UnixMilli()
-			if source.At != 0 && (source.At > now || source.At <= now-300000) {
+			if source.Status != "" && source.Status != "ok" || source.At != 0 && (source.At > now || source.At <= now-300000) {
 				if !(provider == "pi" && hasOpenCodeGo) {
 					return out
 				}
-				source = struct {
-					At        int64
-					Percent   *int
-					Remaining map[string]int
-					Headers   map[string]map[string]string
-				}{}
+				source = feed{}
 			} else if provider == "agy" {
 				agyGroups = agyGroupQuotas(raw)
 			} else {
@@ -431,16 +431,11 @@ func (c Collector) collect(ctx context.Context, provider string) map[string]int 
 			if !(provider == "pi" && hasOpenCodeGo) {
 				return out
 			}
-			source = struct {
-				At        int64
-				Percent   *int
-				Remaining map[string]int
-				Headers   map[string]map[string]string
-			}{}
+			source = feed{}
 		}
 	}
 	for _, s := range c.Seats {
-		if s.Provider != provider {
+		if s.Provider != provider || !s.Valid() {
 			continue
 		}
 		id := key(s)
@@ -469,73 +464,78 @@ func (c Collector) collect(ctx context.Context, provider string) map[string]int 
 	return out
 }
 
+func openQuotaStore(b *book.Book) (*telemetry.Store, error) {
+	path, err := telemetry.BookStorePath(b)
+	if err != nil {
+		return nil, err
+	}
+	return telemetry.OpenStore(path, "")
+}
+
 func (c Collector) Refresh(ctx context.Context) error {
 	if c.Book == nil {
 		return fault.New("QUOTA_BOOK", "Open a Book before collecting quota")
 	}
-	seen := map[string]bool{}
-	type observation struct {
-		provider string
-		values   map[string]int
-	}
-	ch := make(chan observation, len(c.Seats))
-	var wg sync.WaitGroup
-	for _, s := range c.Seats {
-		if !s.Valid() || seen[s.Provider] {
-			continue
-		}
-		seen[s.Provider] = true
-		wg.Go(func() { ch <- observation{s.Provider, c.collect(ctx, s.Provider)} })
-	}
-	go func() { wg.Wait(); close(ch) }()
-	for o := range ch {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if err := c.Book.Change(0, "subscription", func(x *book.Tx) error {
-			status := "observed"
-			if len(o.values) == 0 {
-				status = "QUOTA_UNAVAILABLE"
-			}
-			if x.Signals["probe:"+o.provider].Ref != status {
-				x.Put(book.Signal{ID: "probe_change:" + o.provider, Kind: "probe_change", At: x.At, Ref: status})
-			}
-			x.Put(book.Signal{ID: "probe:" + o.provider, Kind: "probe", At: x.At, Ref: status})
-			for id, pct := range o.values {
-				x.Put(book.Signal{ID: "subscription:" + id, Kind: "subscription", At: x.At, Ref: strconv.Itoa(pct)})
-			}
-			if o.provider == "agy" {
-				for _, s := range c.Seats {
-					if !s.Valid() || s.Provider != "agy" {
-						continue
-					}
-					id := key(s)
-					if _, ok := o.values[id]; ok {
-						continue
-					}
-					if prev, exists := x.Signals["subscription:"+id]; exists && prev.ID != "" && prev.Ref != "0" {
-						x.Put(book.Signal{ID: "subscription:" + id, Kind: "subscription", At: x.At, Ref: "0"})
-					}
-				}
-			}
-			if o.provider == "pi" {
-				for _, s := range c.Seats {
-					if !s.Valid() || !isOpenCodeGoSeat(s) {
-						continue
-					}
-					id := key(s)
-					if _, ok := o.values[id]; ok {
-						continue
-					}
-					if prev, exists := x.Signals["subscription:"+id]; exists && prev.ID != "" && prev.Ref != "0" {
-						x.Put(book.Signal{ID: "subscription:" + id, Kind: "subscription", At: x.At, Ref: "0"})
-					}
-				}
-			}
-			return nil
-		}); err != nil {
+	if c.Telemetry == nil {
+		store, err := openQuotaStore(c.Book)
+		if err != nil {
 			return err
 		}
+		defer store.Close()
+		c.Telemetry = store
 	}
-	return nil
+	if err := c.Telemetry.CheckQuotaBook(c.Book); err != nil {
+		return err
+	}
+	type probeResult struct {
+		at     int64
+		values map[string]int
+	}
+	providers := map[string]*probeResult{}
+	var wg sync.WaitGroup
+	for _, s := range c.Seats {
+		if !s.Valid() || providers[s.Provider] != nil {
+			continue
+		}
+		r := new(probeResult)
+		providers[s.Provider] = r
+		wg.Go(func() {
+			r.values = c.collect(ctx, s.Provider)
+			r.at = time.Now().UnixMilli()
+		})
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Iterate the enrollment, not the returned values: every omission
+	// invalidates the old observation, even for a partially healthy provider.
+	observations := map[runtime.Seat]telemetry.QuotaObservation{}
+	for _, seat := range c.Seats {
+		if !seat.Valid() {
+			continue
+		}
+		r := providers[seat.Provider]
+		v := telemetry.QuotaObservation{AtMs: r.at}
+		if pct, ok := r.values[key(seat)]; ok {
+			v.Remaining = &pct
+		}
+		observations[seat] = v
+	}
+	if err := c.Telemetry.ReplaceQuota(ctx, observations); err != nil {
+		return err
+	}
+	return c.Book.Change(0, "probe_change", func(x *book.Tx) error {
+		for _, provider := range slices.Sorted(maps.Keys(providers)) {
+			status := "observed"
+			if len(providers[provider].values) == 0 {
+				status = "QUOTA_UNAVAILABLE"
+			}
+			if x.Signals["probe:"+provider].Ref != status {
+				x.Put(book.Signal{ID: "probe_change:" + provider, Kind: "probe_change", At: x.At, Ref: status})
+				x.Put(book.Signal{ID: "probe:" + provider, Kind: "probe", At: x.At, Ref: status})
+			}
+		}
+		return nil
+	})
 }

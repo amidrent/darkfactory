@@ -3,11 +3,12 @@ package engine
 import (
 	"df3/internal/book"
 	"df3/internal/runtime"
-	"df3/internal/scheduler"
 	"df3/internal/specreview"
+	"df3/internal/telemetry"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -32,6 +33,140 @@ func openCollectorTestBook(t *testing.T, dir string) *book.Book {
 	}
 	t.Cleanup(b.Close)
 	return b
+}
+
+// A negative expectation means unknown, not an observed 0%. Check both
+// representations and the absence of recurring Book signals on every read.
+func checkQuotaStore(t *testing.T, b *book.Book, want map[runtime.Seat]int) int64 {
+	t.Helper()
+	for id, sig := range dispatchState(t, b).Signals {
+		if strings.HasPrefix(id, "subscription:") || sig.Kind == "subscription" {
+			t.Fatalf("subscription leaked into Book: %s", id)
+		}
+	}
+	store, err := telemetry.OpenStoreReadOnly(pulsePath(t, b), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	var revision int64
+	if err := store.Snapshot(t.Context(), func(sn *telemetry.Snapshot) error {
+		meta, err := sn.Meta()
+		if err != nil {
+			return err
+		}
+		revision = meta.Revision
+		rows, err := sn.Subscriptions()
+		if err != nil {
+			return err
+		}
+		buckets, err := sn.QuotaSnapshots()
+		if err != nil {
+			return err
+		}
+		if len(rows) != len(want) {
+			t.Fatalf("subscriptions=%d want %d", len(rows), len(want))
+		}
+		check := func(status string, remaining *int, pct int) bool {
+			if pct < 0 {
+				return status == "QUOTA_UNAVAILABLE" && remaining == nil
+			}
+			return status == "observed" && remaining != nil && *remaining == pct
+		}
+		for seat, pct := range want {
+			var latest telemetry.SubscriptionRow
+			for _, r := range rows {
+				if r.Seat == key(seat) {
+					latest = r
+				}
+			}
+			if latest.AtMs <= 0 || len(latest.MAC) != 32 || !check(latest.Status, latest.Remaining, pct) {
+				got := -1
+				if latest.Remaining != nil {
+					got = *latest.Remaining
+				}
+				t.Fatalf("%s: %s %d at %d (now %d), want %d", key(seat), latest.Status, got, latest.AtMs, time.Now().UnixMilli(), pct)
+			}
+			matches := 0
+			for _, r := range buckets {
+				if r.Seat == latest.Seat && r.BucketMs == latest.AtMs-latest.AtMs%300_000 && r.AtMs == latest.AtMs && check(r.Status, r.Remaining, pct) {
+					matches++
+				}
+			}
+			if matches != 1 {
+				t.Fatalf("%s: %d matching five-minute buckets, want one", latest.Seat, matches)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return revision
+}
+
+func TestCollectorRejectsForeignStore(t *testing.T) {
+	b := openCollectorTestBook(t, t.TempDir())
+	other := openCollectorTestBook(t, t.TempDir())
+	store, err := openQuotaStore(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	c := Collector{Book: b, Telemetry: store, Seats: []runtime.Seat{agentA}, Probes: map[string]Probe{"codex": {}}}
+	if err := c.Refresh(t.Context()); err != telemetry.ErrGeneration {
+		t.Fatalf("cross-Book collector: %v", err)
+	}
+	if revision, err := store.Revision(t.Context()); err != nil || revision != 0 || dispatchState(t, b).Seq != 0 {
+		t.Fatal("cross-Book write", revision, err)
+	}
+}
+
+func TestCollectorProbeTransitionsOnly(t *testing.T) {
+	root := t.TempDir()
+	b := openCollectorTestBook(t, root)
+	store, err := openQuotaStore(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	file := filepath.Join(root, "probe")
+	c := Collector{Book: b, Telemetry: store, Seats: []runtime.Seat{agentA, agentA}, Probes: map[string]Probe{"codex": {File: file}}}
+	var last int64
+	var rev int64
+	for _, tc := range []struct {
+		body     string
+		pct, seq int
+	}{
+		{"71", 71, 1}, {"71", 71, 1}, {"22", 22, 1}, {"{", -1, 2}, {"{}", -1, 2},
+		{`{"status":"error","percent":99}`, -1, 2}, {"0", 0, 3},
+	} {
+		if err := os.WriteFile(file, []byte(tc.body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if got := checkQuotaStore(t, b, map[runtime.Seat]int{agentA: tc.pct}); got != rev+1 {
+			t.Fatalf("revision=%d want %d", got, rev+1)
+		}
+		rev++
+		s := dispatchState(t, b)
+		watermark, err := b.Watermark()
+		if err != nil || watermark != tc.seq || s.Seq != tc.seq || len(s.Signals) != 2 {
+			t.Fatalf("body=%q seq=%d watermark=%d signals=%d err=%v", tc.body, s.Seq, watermark, len(s.Signals), err)
+		}
+		status := "observed"
+		if tc.pct < 0 {
+			status = "QUOTA_UNAVAILABLE"
+		}
+		for _, kind := range []string{"probe", "probe_change"} {
+			sig := s.Signals[kind+":codex"]
+			if sig.Kind != kind || sig.Ref != status || sig.At != s.Last || sig.At < last {
+				t.Fatalf("body=%q: bad %s transition: %+v", tc.body, kind, sig)
+			}
+		}
+		last = s.Last
+	}
 }
 
 func writeFakeBinary(t *testing.T, dir, name, script string, mode os.FileMode) string {
@@ -87,12 +222,7 @@ func TestDevinFallbackSweOnlyAndNoOpusInheritance(t *testing.T) {
 		if got := s.Signals["probe:devin"].Ref; got != "observed" {
 			t.Fatalf("probe:devin = %q, want observed", got)
 		}
-		if got := s.Signals["subscription:"+key(devinSweSeat)].Ref; got != "100" {
-			t.Fatalf("subscription swe-2.1 = %q, want 100", got)
-		}
-		if _, exists := s.Signals["subscription:"+key(devinOpusSeat)]; exists {
-			t.Fatalf("paid opus seat unexpectedly received subscription signal: %+v", s.Signals["subscription:"+key(devinOpusSeat)])
-		}
+		checkQuotaStore(t, b, map[runtime.Seat]int{devinSweSeat: 100, devinOpusSeat: -1})
 
 		eng := Engine{B: b, Policy: Policy{Seats: seats}}
 		q := eng.quota()
@@ -139,12 +269,10 @@ func TestDevinFallbackSweOnlyAndNoOpusInheritance(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if s.Signals["probe:devin"].Ref != "observed" || s.Signals["subscription:"+key(devinSweSeat)].Ref != "100" {
-			t.Fatalf("symlinked 0600 credentials failed: probe=%q swe=%q", s.Signals["probe:devin"].Ref, s.Signals["subscription:"+key(devinSweSeat)].Ref)
+		if s.Signals["probe:devin"].Ref != "observed" {
+			t.Fatal("symlinked 0600 credentials failed")
 		}
-		if _, exists := s.Signals["subscription:"+key(devinOpusSeat)]; exists {
-			t.Fatalf("paid opus seat unexpectedly granted via symlink fallback")
-		}
+		checkQuotaStore(t, b, map[runtime.Seat]int{devinSweSeat: 100, devinOpusSeat: -1})
 	})
 
 	t.Run("auth_status_exits_zero_without_credentials_file", func(t *testing.T) {
@@ -170,12 +298,10 @@ func TestDevinFallbackSweOnlyAndNoOpusInheritance(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if s.Signals["probe:devin"].Ref != "observed" || s.Signals["subscription:"+key(devinSweSeat)].Ref != "100" {
-			t.Fatalf("auth status fallback failed: probe=%q swe=%q", s.Signals["probe:devin"].Ref, s.Signals["subscription:"+key(devinSweSeat)].Ref)
+		if s.Signals["probe:devin"].Ref != "observed" {
+			t.Fatal("auth status fallback failed")
 		}
-		if _, exists := s.Signals["subscription:"+key(devinOpusSeat)]; exists {
-			t.Fatalf("paid opus seat unexpectedly granted via auth status fallback")
-		}
+		checkQuotaStore(t, b, map[runtime.Seat]int{devinSweSeat: 100, devinOpusSeat: -1})
 	})
 
 	t.Run("opus_only_seat_not_auto_granted", func(t *testing.T) {
@@ -202,9 +328,7 @@ func TestDevinFallbackSweOnlyAndNoOpusInheritance(t *testing.T) {
 		if got := s.Signals["probe:devin"].Ref; got != "QUOTA_UNAVAILABLE" {
 			t.Fatalf("probe:devin = %q, want QUOTA_UNAVAILABLE", got)
 		}
-		if _, exists := s.Signals["subscription:"+key(devinOpusSeat)]; exists {
-			t.Fatalf("paid opus seat unexpectedly auto-granted")
-		}
+		checkQuotaStore(t, b, map[runtime.Seat]int{devinOpusSeat: -1})
 	})
 }
 
@@ -324,12 +448,7 @@ func TestDevinFallbackNegativeFailClosed(t *testing.T) {
 			if got := s.Signals["probe:devin"].Ref; got != "QUOTA_UNAVAILABLE" {
 				t.Fatalf("probe:devin = %q, want QUOTA_UNAVAILABLE", got)
 			}
-			if _, ok := s.Signals["subscription:"+key(devinSweSeat)]; ok {
-				t.Fatalf("swe-2.1 unexpectedly received subscription signal")
-			}
-			if _, ok := s.Signals["subscription:"+key(devinOpusSeat)]; ok {
-				t.Fatalf("opus unexpectedly received subscription signal")
-			}
+			checkQuotaStore(t, b, map[runtime.Seat]int{devinSweSeat: -1, devinOpusSeat: -1})
 		})
 	}
 }
@@ -429,7 +548,7 @@ func TestDevinExplicitPerSeatUsageAndNoTopLevelBroadcast(t *testing.T) {
 		}
 	})
 
-	t.Run("operator_subscription_signal_preserved_for_opus", func(t *testing.T) {
+	t.Run("historical_operator_signal_replays_but_cannot_restore_omitted_opus", func(t *testing.T) {
 		root := t.TempDir()
 		binDir := filepath.Join(root, "bin")
 		homeDir := filepath.Join(root, "home")
@@ -456,8 +575,13 @@ func TestDevinExplicitPerSeatUsageAndNoTopLevelBroadcast(t *testing.T) {
 		}
 		eng := Engine{B: b, Policy: Policy{Seats: seats}}
 		q := eng.quota()
-		if q[key(devinSweSeat)] != 100 || q[key(devinOpusSeat)] != 40 {
-			t.Fatalf("got quota %v, want swe=100 opus=40", q)
+		if _, exists := q[key(devinOpusSeat)]; exists || q[key(devinSweSeat)] != 100 {
+			t.Fatalf("legacy signal restored an omitted seat: %v", q)
+		}
+		legacy := dispatchState(t, b).Signals["subscription:"+key(devinOpusSeat)]
+		history, err := b.View(legacy.At)
+		if err != nil || history.Seq != 1 || telemetry.ReplayQuota(history, seats, legacy.At, quotaGrace.Milliseconds())[key(devinOpusSeat)] != 40 {
+			t.Fatalf("historical observation lost: %v", err)
 		}
 	})
 }
@@ -643,7 +767,8 @@ func TestAgyScopedRefreshInvalidationBlocksEngineAndSpecReview(t *testing.T) {
 			t.Fatalf("pre-invalidation engine D-137 = %+v err=%v, want Opus", seat, err)
 		}
 		stPre, _ := b.View(0)
-		srQPre := specreview.ResolveBookQuota(stPre, eng.Seats, nil, time.Now().UnixMilli())
+		panel := specreview.Config{Book: b, Seats: eng.Seats}
+		srQPre := panel.ResolveBookQuotaAt(t.Context(), stPre, time.Now().UnixMilli())
 		if seat, err := specreview.SelectSeat(eng.Seats, prodRoleProviders, srQPre, []string{"google"}, true); err != nil || seat != agyOpusSeat {
 			t.Fatalf("pre-invalidation specreview D-137 = %+v err=%v, want Opus", seat, err)
 		}
@@ -660,24 +785,19 @@ func TestAgyScopedRefreshInvalidationBlocksEngineAndSpecReview(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if sig := st.Signals["subscription:"+key(agyOpusSeat)]; sig.Kind != "subscription" || sig.Ref != "0" || sig.At == 0 {
-			t.Fatalf("expected invalidated subscription:agy/claude-opus-5.5 Ref=0, got %+v", sig)
-		}
-		if sig := st.Signals["subscription:"+key(agyNeonSeat)]; sig.Ref != "25" {
-			t.Fatalf("expected updated subscription:agy/gemini-4-neon Ref=25, got %+v", sig)
-		}
+		checkQuotaStore(t, b, map[runtime.Seat]int{agyOpusSeat: -1, agyNeonSeat: 25, codexAstra: 82})
 		// Engine routing blocks immediately.
 		q := eng.quota()
-		if q[key(agyNeonSeat)] != 25 || q[key(agyOpusSeat)] != 0 {
-			t.Fatalf("post-invalidation engine quota = %v, want neon=25 opus=0", q)
+		if _, known := q[key(agyOpusSeat)]; q[key(agyNeonSeat)] != 25 || known {
+			t.Fatalf("post-invalidation engine quota = %v, want neon=25 opus=unknown", q)
 		}
 		if _, err := eng.routeReviewForTask("critic", auditTask, "", q, agyNeonSeat.Family); err != errQuota {
 			t.Fatalf("engine D-137 must immediately fail with errQuota, got %v", err)
 		}
 		// Stage 3 specreview routing blocks immediately.
-		srQ := specreview.ResolveBookQuota(st, eng.Seats, nil, time.Now().UnixMilli())
-		if srQ[key(agyOpusSeat)] != 0 || srQ[key(agyNeonSeat)] != 25 {
-			t.Fatalf("post-invalidation specreview quota = %v, want neon=25 opus=0", srQ)
+		srQ := panel.ResolveBookQuotaAt(t.Context(), st, time.Now().UnixMilli())
+		if _, known := srQ[key(agyOpusSeat)]; known || srQ[key(agyNeonSeat)] != 25 {
+			t.Fatalf("post-invalidation specreview quota = %v, want neon=25 opus=unknown", srQ)
 		}
 		if _, err := specreview.SelectSeat(eng.Seats, prodRoleProviders, srQ, []string{"google"}, true); err == nil {
 			t.Fatalf("specreview D-137 must immediately fail closed after Opus invalidation")
@@ -696,20 +816,18 @@ func TestAgyScopedRefreshInvalidationBlocksEngineAndSpecReview(t *testing.T) {
 		if st.Signals["probe:agy"].Ref != "QUOTA_UNAVAILABLE" {
 			t.Fatalf("probe:agy = %q, want QUOTA_UNAVAILABLE", st.Signals["probe:agy"].Ref)
 		}
-		if st.Signals["subscription:"+key(agyNeonSeat)].Ref != "0" || st.Signals["subscription:"+key(agyOpusSeat)].Ref != "0" {
-			t.Fatalf("expected both AGY subscriptions Ref=0, got neon=%q opus=%q", st.Signals["subscription:"+key(agyNeonSeat)].Ref, st.Signals["subscription:"+key(agyOpusSeat)].Ref)
-		}
+		checkQuotaStore(t, b, map[runtime.Seat]int{agyOpusSeat: -1, agyNeonSeat: -1, codexAstra: 82})
 		q := eng.quota()
 		if q[key(agyNeonSeat)] != 0 || q[key(agyOpusSeat)] != 0 || q[key(codexAstra)] != 82 {
 			t.Fatalf("unexpected quota after malformed AGY: %v", q)
 		}
-		srQ := specreview.ResolveBookQuota(st, eng.Seats, nil, time.Now().UnixMilli())
+		srQ := (specreview.Config{Book: b, Seats: eng.Seats}).ResolveBookQuotaAt(t.Context(), st, time.Now().UnixMilli())
 		if _, err := specreview.SelectSeat(eng.Seats, prodRoleProviders, srQ, []string{"openai"}, false); err == nil {
 			t.Fatalf("expected specreview to fail closed when both AGY seats invalidated")
 		}
 	})
 
-	t.Run("stale_agy_file_invalidates_agy_while_preserving_codex_grace", func(t *testing.T) {
+	t.Run("stale_files_invalidate_all_omitted_seats", func(t *testing.T) {
 		_, b, c, eng, agyFile, codexFile := setup(t)
 		stale := time.Now().Add(-8 * time.Minute)
 		if err := os.Chtimes(agyFile, stale, stale); err != nil {
@@ -721,15 +839,8 @@ func TestAgyScopedRefreshInvalidationBlocksEngineAndSpecReview(t *testing.T) {
 		if err := c.Refresh(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		st, _ := b.View(0)
-		if st.Signals["subscription:"+key(agyNeonSeat)].Ref != "0" || st.Signals["subscription:"+key(agyOpusSeat)].Ref != "0" {
-			t.Fatalf("stale AGY file must invalidate AGY seats to Ref=0")
-		}
-		if st.Signals["subscription:"+key(codexAstra)].Ref != "82" {
-			t.Fatalf("stale codex file must preserve grace signal 82, got %q", st.Signals["subscription:"+key(codexAstra)].Ref)
-		}
-		q := eng.quota()
-		if q[key(agyNeonSeat)] != 0 || q[key(agyOpusSeat)] != 0 || q[key(codexAstra)] != 82 {
+		checkQuotaStore(t, b, map[runtime.Seat]int{agyOpusSeat: -1, agyNeonSeat: -1, codexAstra: -1})
+		if q := eng.quota(); len(q) != 0 {
 			t.Fatalf("unexpected quota after stale files: %v", q)
 		}
 	})
@@ -743,7 +854,7 @@ func TestAgyScopedRefreshInvalidationBlocksEngineAndSpecReview(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		// Malformed refresh invalidates subscription:<id>, must NOT overwrite/delete quota:<id>.
+		// Malformed refresh invalidates the probe but must not overwrite quota:<id>.
 		if err := os.WriteFile(agyFile, []byte(`{bad`), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -765,7 +876,7 @@ func TestAgyScopedRefreshInvalidationBlocksEngineAndSpecReview(t *testing.T) {
 		if q[key(agyNeonSeat)] != 0 || q[key(agyOpusSeat)] != 68 {
 			t.Fatalf("expected neon cooldown=0 and opus=68, got %v", q)
 		}
-		srQ := specreview.ResolveBookQuota(st, eng.Seats, nil, time.Now().UnixMilli())
+		srQ := (specreview.Config{Book: b, Seats: eng.Seats}).ResolveBookQuotaAt(t.Context(), st, time.Now().UnixMilli())
 		if srQ[key(agyNeonSeat)] != 0 || srQ[key(agyOpusSeat)] != 68 {
 			t.Fatalf("expected specreview neon cooldown=0 and opus=68, got %v", srQ)
 		}
@@ -1092,11 +1203,7 @@ func TestOpenCodeGoAuthKeyWithoutFeedStaysUnknownUnroutable(t *testing.T) {
 	if got := st.Signals["probe:pi"].Ref; got != "QUOTA_UNAVAILABLE" {
 		t.Fatalf("probe:pi = %q, want QUOTA_UNAVAILABLE", got)
 	}
-	for _, s := range seats {
-		if _, exists := st.Signals["subscription:"+key(s)]; exists {
-			t.Fatalf("auth.json key presence must not fabricate subscription for %s: %+v", key(s), st.Signals["subscription:"+key(s)])
-		}
-	}
+	checkQuotaStore(t, b, map[runtime.Seat]int{piFlashSeat: -1, piProSeat: -1})
 	eng := &Engine{B: b, Policy: Policy{
 		Seats: seats,
 		RoleProviders: map[string][]string{
@@ -1146,8 +1253,13 @@ func TestOpenCodeGoRefreshInvalidationTransitionsPreservePiAstra(t *testing.T) {
 	}
 	writeFeed(openCodeFeedModernJSON(time.Now(), 12, 28, 40))
 
-	collectorSeats := []runtime.Seat{piFlashSeat, piProSeat, piAstraSeat}
+	agySrc := filepath.Join(root, "agy.json")
+	if err := os.WriteFile(agySrc, []byte(`{"remaining":{"agy/claude-opus-5.5":90}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	collectorSeats := []runtime.Seat{piFlashSeat, piProSeat, piAstraSeat, agyOpusSeat}
 	c := Collector{Book: b, Seats: collectorSeats, Probes: map[string]Probe{
+		"agy":      {File: agySrc},
 		"pi":       {File: piSrc},
 		"opencode": {File: feed},
 	}}
@@ -1160,34 +1272,19 @@ func TestOpenCodeGoRefreshInvalidationTransitionsPreservePiAstra(t *testing.T) {
 			"spec_review": {key(piFlashSeat)},
 			"arbiter":     {key(piFlashSeat)},
 		},
-		Limits: scheduler.Limits{Quota: map[string]int{key(agyOpusSeat): 90}},
 	}}
 	quick := book.Task{Profile: book.ProfileQuick}
 	feature := book.Task{Profile: book.ProfileFeature}
 
-	view := func(t *testing.T) book.State {
-		t.Helper()
-		st, err := b.View(0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return st
-	}
-	refresh := func(t *testing.T) {
+	refresh := func(paid int) {
 		t.Helper()
 		if err := c.Refresh(t.Context()); err != nil {
 			t.Fatal(err)
 		}
+		checkQuotaStore(t, b, map[runtime.Seat]int{piFlashSeat: paid, piProSeat: paid, piAstraSeat: 80, agyOpusSeat: 90})
 	}
 
-	refresh(t)
-	st := view(t)
-	if st.Signals["subscription:"+key(piFlashSeat)].Ref != "60" || st.Signals["subscription:"+key(piProSeat)].Ref != "60" || st.Signals["subscription:"+key(piAstraSeat)].Ref != "80" {
-		t.Fatalf("initial subscription signals mismatch: flash=%q pro=%q astra=%q",
-			st.Signals["subscription:"+key(piFlashSeat)].Ref,
-			st.Signals["subscription:"+key(piProSeat)].Ref,
-			st.Signals["subscription:"+key(piAstraSeat)].Ref)
-	}
+	refresh(60)
 	q := eng.quota()
 	if q[key(piFlashSeat)] != 60 || q[key(piProSeat)] != 60 || q[key(piAstraSeat)] != 80 {
 		t.Fatalf("initial engine quota = %v", q)
@@ -1204,15 +1301,7 @@ func TestOpenCodeGoRefreshInvalidationTransitionsPreservePiAstra(t *testing.T) {
 
 	// Complete -> partial (rolling-only without weekly/monthly) invalidates both paid seats immediately.
 	writeFeed(fmt.Sprintf(`{"at":%d,"usage":{"rolling":{"percent":12}}}`, time.Now().UnixMilli()))
-	refresh(t)
-	st = view(t)
-	if st.Signals["subscription:"+key(piFlashSeat)].Ref != "0" || st.Signals["subscription:"+key(piProSeat)].Ref != "0" {
-		t.Fatalf("partial feed must invalidate paid seats to 0: flash=%q pro=%q",
-			st.Signals["subscription:"+key(piFlashSeat)].Ref, st.Signals["subscription:"+key(piProSeat)].Ref)
-	}
-	if st.Signals["subscription:"+key(piAstraSeat)].Ref != "80" {
-		t.Fatalf("partial feed must not clear pi/gpt-6.3-astra: %+v", st.Signals["subscription:"+key(piAstraSeat)])
-	}
+	refresh(-1)
 	q = eng.quota()
 	if q[key(piFlashSeat)] != 0 || q[key(piProSeat)] != 0 || q[key(piAstraSeat)] != 80 {
 		t.Fatalf("engine quota after partial invalidation = %v", q)
@@ -1226,12 +1315,7 @@ func TestOpenCodeGoRefreshInvalidationTransitionsPreservePiAstra(t *testing.T) {
 
 	// Recovery with complete legacy three-window payload restores paid seats.
 	writeFeed(openCodeFeedLegacyJSON(time.Now(), 12, 28, 40))
-	refresh(t)
-	st = view(t)
-	if st.Signals["subscription:"+key(piFlashSeat)].Ref != "60" || st.Signals["subscription:"+key(piProSeat)].Ref != "60" {
-		t.Fatalf("legacy complete recovery failed: flash=%q pro=%q",
-			st.Signals["subscription:"+key(piFlashSeat)].Ref, st.Signals["subscription:"+key(piProSeat)].Ref)
-	}
+	refresh(60)
 	q = eng.quota()
 	if seat, err := eng.routeWorkerForTask(quick, q, nil); err != nil || seat != piFlashSeat {
 		t.Fatalf("quick route after recovery = %+v err=%v", seat, err)
@@ -1242,15 +1326,7 @@ func TestOpenCodeGoRefreshInvalidationTransitionsPreservePiAstra(t *testing.T) {
 
 	// Valid -> corrupt payload invalidates paid seats immediately without clearing pi/gpt-6.3-astra.
 	writeFeed(`{malformed`)
-	refresh(t)
-	st = view(t)
-	if st.Signals["subscription:"+key(piFlashSeat)].Ref != "0" || st.Signals["subscription:"+key(piProSeat)].Ref != "0" {
-		t.Fatalf("corrupt feed must invalidate paid seats: flash=%q pro=%q",
-			st.Signals["subscription:"+key(piFlashSeat)].Ref, st.Signals["subscription:"+key(piProSeat)].Ref)
-	}
-	if st.Signals["subscription:"+key(piAstraSeat)].Ref != "80" {
-		t.Fatalf("corrupt feed must not clear pi/gpt-6.3-astra: %+v", st.Signals["subscription:"+key(piAstraSeat)])
-	}
+	refresh(-1)
 	q = eng.quota()
 	if _, err := eng.routeWorkerForTask(feature, q, nil); err != errQuota {
 		t.Fatalf("feature route must fail closed on corrupt feed, got %v", err)
@@ -1261,20 +1337,12 @@ func TestOpenCodeGoRefreshInvalidationTransitionsPreservePiAstra(t *testing.T) {
 
 	// Valid -> stale file invalidates paid seats again.
 	writeFeed(openCodeFeedModernJSON(time.Now(), 12, 28, 40))
-	refresh(t)
+	refresh(60)
 	stale := time.Now().Add(-8 * time.Minute)
 	if err := os.Chtimes(feed, stale, stale); err != nil {
 		t.Fatal(err)
 	}
-	refresh(t)
-	st = view(t)
-	if st.Signals["subscription:"+key(piFlashSeat)].Ref != "0" || st.Signals["subscription:"+key(piProSeat)].Ref != "0" {
-		t.Fatalf("stale feed must invalidate paid seats: flash=%q pro=%q",
-			st.Signals["subscription:"+key(piFlashSeat)].Ref, st.Signals["subscription:"+key(piProSeat)].Ref)
-	}
-	if st.Signals["subscription:"+key(piAstraSeat)].Ref != "80" {
-		t.Fatalf("stale feed must not clear pi/gpt-6.3-astra: %+v", st.Signals["subscription:"+key(piAstraSeat)])
-	}
+	refresh(-1)
 	if q = eng.quota(); q[key(piAstraSeat)] != 80 {
 		t.Fatalf("engine quota lost pi/gpt-6.3-astra after stale refresh: %v", q)
 	}
@@ -1320,39 +1388,28 @@ func TestOpenCodeGoStructuredFieldsOverridePercentAndStatusFailsClosed(t *testin
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := b.Change(0, "seed_paid", func(x *book.Tx) error {
-				x.Put(book.Signal{ID: "subscription:" + key(piFlashSeat), Kind: "subscription", At: x.At, Ref: "60"})
-				x.Put(book.Signal{ID: "subscription:" + key(piProSeat), Kind: "subscription", At: x.At, Ref: "60"})
-				return nil
-			}); err != nil {
+			probes := map[string]Probe{"opencode": {File: feed}}
+			c := Collector{Book: b, Seats: seats, Probes: probes}
+			if err := os.WriteFile(feed, []byte("60"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Refresh(t.Context()); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.WriteFile(feed, []byte(tc.body), 0600); err != nil {
 				t.Fatal(err)
 			}
-			probes := map[string]Probe{"opencode": {File: feed}}
-			c := Collector{Book: b, Seats: seats, Probes: probes}
 			if err := c.Refresh(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			st, err := b.View(0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got := (Collector{Seats: seats, Probes: probes}).collect(t.Context(), "pi")
+			got := c.collect(t.Context(), "pi")
 			if tc.wantKnown {
-				if st.Signals["subscription:"+key(piFlashSeat)].Ref != fmt.Sprint(tc.wantPct) || st.Signals["subscription:"+key(piProSeat)].Ref != fmt.Sprint(tc.wantPct) {
-					t.Fatalf("expected subscription %d%%, got flash=%q pro=%q", tc.wantPct,
-						st.Signals["subscription:"+key(piFlashSeat)].Ref, st.Signals["subscription:"+key(piProSeat)].Ref)
-				}
+				checkQuotaStore(t, b, map[runtime.Seat]int{piFlashSeat: tc.wantPct, piProSeat: tc.wantPct})
 				if got[key(piFlashSeat)] != tc.wantPct || got[key(piProSeat)] != tc.wantPct {
 					t.Fatalf("collect = %v, want both %d", got, tc.wantPct)
 				}
 			} else {
-				if st.Signals["subscription:"+key(piFlashSeat)].Ref != "0" || st.Signals["subscription:"+key(piProSeat)].Ref != "0" {
-					t.Fatalf("expected invalidation to 0, got flash=%q pro=%q",
-						st.Signals["subscription:"+key(piFlashSeat)].Ref, st.Signals["subscription:"+key(piProSeat)].Ref)
-				}
+				checkQuotaStore(t, b, map[runtime.Seat]int{piFlashSeat: -1, piProSeat: -1})
 				if len(got) != 0 {
 					t.Fatalf("expected unknown paid quota, got %v", got)
 				}

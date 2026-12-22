@@ -7,6 +7,7 @@ import (
 	"df3/internal/engine"
 	"df3/internal/fault"
 	"df3/internal/runtime"
+	"df3/internal/telemetry"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -360,7 +361,7 @@ func TestDarkfactoryFleetPiPersistentConfigAndHardenedGuard(t *testing.T) {
 	}
 }
 
-func TestDaemonManifestOpenCodeQuotaCollectorRefresh(t *testing.T) {
+func TestPortfolioDaemonManifestOpenCodeQuotaCollectorRefresh(t *testing.T) {
 	dir := t.TempDir()
 	feedPath := filepath.Join(dir, "opencode-usage.json")
 	manifestPath := filepath.Join(dir, "fleet-prod.yaml")
@@ -404,7 +405,7 @@ func TestDaemonManifestOpenCodeQuotaCollectorRefresh(t *testing.T) {
 	completeBody := func(at time.Time) string {
 		return fmt.Sprintf(`{"at":%d,"usage":{"rolling":{"percent":12},"weekly":{"percent":28},"monthly":{"percent":40}}}`, at.UnixMilli())
 	}
-	checkSignals := func(want string) {
+	checkQuota := func(t *testing.T, available bool) {
 		t.Helper()
 		if err := c.Refresh(t.Context()); err != nil {
 			t.Fatalf("Refresh failed: %v", err)
@@ -413,20 +414,31 @@ func TestDaemonManifestOpenCodeQuotaCollectorRefresh(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		path, err := telemetry.BookStorePath(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		verified, err := telemetry.VerifiedSubscriptions(t.Context(), path, "", seats, time.Now().UnixMilli(), 900_000)
+		if err != nil {
+			t.Fatal(err)
+		}
 		for _, seat := range seats {
-			id := "subscription:" + seat.Provider + "/" + seat.Model
-			sig, exists := st.Signals[id]
-			if !exists || sig.Kind != "subscription" || sig.Ref != want {
-				t.Fatalf("%s = %+v (exists=%v), want Ref=%q", id, sig, exists, want)
+			id := seat.Provider + "/" + seat.Model
+			if _, exists := st.Signals["subscription:"+id]; exists {
+				t.Fatalf("recurring subscription in Book for %s", id)
+			}
+			v, ok := verified[id]
+			if ok != available || ok && (v.Remaining == nil || *v.Remaining != 60) {
+				t.Fatalf("%s verified=%t want available=%t with 60%%", id, ok, available)
 			}
 		}
 	}
 
 	// Complete non-100% three-window feed: min(100-12, 100-28, 100-40) = 60.
 	writeFeed(completeBody(time.Now()), time.Time{})
-	checkSignals("60")
+	checkQuota(t, true)
 
-	// Each partial/stale/corrupt feed must invalidate both paid seats to "0".
+	// Each partial/stale/corrupt feed must invalidate both paid seats.
 	for _, tc := range []struct {
 		name  string
 		write func()
@@ -447,9 +459,9 @@ func TestDaemonManifestOpenCodeQuotaCollectorRefresh(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			writeFeed(completeBody(time.Now()), time.Now())
-			checkSignals("60")
+			checkQuota(t, true)
 			tc.write()
-			checkSignals("0")
+			checkQuota(t, false)
 		})
 	}
 }

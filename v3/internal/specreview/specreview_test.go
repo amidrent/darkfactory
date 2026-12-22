@@ -5,6 +5,7 @@ import (
 	"df3/internal/book"
 	"df3/internal/fault"
 	"df3/internal/runtime"
+	"df3/internal/telemetry"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1979,13 +1980,15 @@ func TestCLISpecReviewFleetAndRepoMismatch(t *testing.T) {
 	}
 
 	bookPath := filepath.Join(filepath.Dir(f.repo), "book", "book.db")
-	// Add live quota signal to book so CLI dry-run routes a seat.
-	if err := f.book.Change(0, "quota", func(x *book.Tx) error {
-		x.Put(book.Signal{ID: "subscription:codex/gpt-6.3-astra", Kind: "subscription", Ref: "85", At: x.At})
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+	quotaFile := filepath.Join(t.TempDir(), "quota.json")
+	writeCap := func(pct int) {
+		t.Helper()
+		raw := fmt.Appendf(nil, `{"at":%d,"remaining":{"codex/gpt-6.3-astra":%d,"devin/swe-2.1":95}}`, time.Now().UnixMilli(), pct)
+		if err := os.WriteFile(quotaFile, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
+	writeCap(99)
 
 	fleetPath := filepath.Join(t.TempDir(), "fleet.yaml")
 	fleetYAML := fmt.Sprintf(`slots: 2
@@ -1995,6 +1998,7 @@ projects:
     repo: %s
     home: %s
     space: %s
+    quotafile: %s
     seats:
       - provider: codex
         family: openai
@@ -2005,7 +2009,7 @@ projects:
       - provider: agy
         family: google
         model: gemini-4-neon
-`, f.project, f.repo, filepath.Dir(f.brain), f.spaceID)
+`, f.project, f.repo, filepath.Dir(f.brain), f.spaceID, quotaFile)
 
 	// 1. Non-0600 fleet YAML fails closed with POLICY_MODE.
 	if err := os.WriteFile(fleetPath, []byte(fleetYAML), 0644); err != nil {
@@ -2071,9 +2075,34 @@ projects:
 		"--session-id", testSessionUUID,
 		"--json",
 	)
+	wantDenied := func() {
+		t.Helper()
+		if out, err := exec.Command(bin, cmdDry.Args[1:]...).CombinedOutput(); err == nil || !strings.Contains(string(out), "QUOTA_EMPTY") {
+			t.Fatalf("unsigned capacity or wrong denial: %s err=%v", out, err)
+		}
+	}
+	wantDenied() // A fresh unsigned file alone is never capacity.
+	store, err := telemetry.OpenStore(filepath.Join(filepath.Dir(bookPath), "telemetry.db"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReplaceQuota(t.Context(), map[runtime.Seat]telemetry.QuotaObservation{
+		testSeats()[0]: {AtMs: time.Now().UnixMilli(), Remaining: new(85)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	writeCap(0)
+	wantDenied() // The enrolled file can still veto a signed positive.
+	writeCap(99)
 	outDry, err := cmdDry.CombinedOutput()
 	if err != nil {
 		t.Fatalf("expected CLI dry-run to succeed, err=%v out=%s", err, string(outDry))
+	}
+	if state, err := f.book.View(0); err != nil || state.Seq != 1 || len(state.Signals) != 0 {
+		t.Fatalf("quota refresh or dry run changed Book: seq=%d signals=%d err=%v", state.Seq, len(state.Signals), err)
 	}
 	var parsed Result
 	if err := json.Unmarshal(outDry, &parsed); err != nil {
@@ -3261,6 +3290,67 @@ func TestNormalizeFamilyAndAuthorProvenanceRejectsBareAgy(t *testing.T) {
 	assertFaultCode(t, err, "AUTHOR_PROVENANCE_MISSING")
 }
 
+func TestPanelVerifiedQuotaOnly(t *testing.T) {
+	f := setupFixture(t, "", "", "")
+	cfg := f.baseConfig(nil)
+	cfg.AllowTempStoreTest = false
+	req := f.reviewRequest("A")
+	req.Write = false
+	// Static policy is not a grant, even if explicitly populated in memory.
+	if _, err := Run(t.Context(), cfg, req); err == nil {
+		t.Fatal("untrusted static grant")
+	} else {
+		assertFaultCode(t, err, "QUOTA_EMPTY")
+	}
+	cfg.QuotaAt = f.nowMs
+	path, err := telemetry.BookStorePath(f.book)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := telemetry.OpenStore(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	seat := cfg.Seats[0]
+	id := seat.Provider + "/" + seat.Model
+	obs := map[runtime.Seat]telemetry.QuotaObservation{seat: {AtMs: f.nowMs, Remaining: new(60)}}
+	if err := store.ReplaceQuota(t.Context(), obs); err != nil {
+		t.Fatal(err)
+	}
+	state, err := f.book.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		delta int64
+		want  int
+	}{
+		{-1, -1}, {0, 60}, {3_599_999, 60}, {3_600_000, -1},
+	} {
+		q := cfg.ResolveBookQuotaAt(t.Context(), state, f.nowMs+tc.delta)
+		if got, ok := q[id]; ok != (tc.want >= 0) || ok && (got != tc.want || len(q) != 1) {
+			t.Fatalf("delta=%d got %v want %d", tc.delta, q, tc.want)
+		}
+	}
+	if res, err := Run(t.Context(), cfg, req); err != nil || !res.PanelDegraded || res.PanelSize != 1 || res.SelectedSeat != seat {
+		t.Fatalf("panel expanded beyond signed subset: %+v err=%v", res.SelectedSeats, err)
+	}
+	cfg.Quota[id] = 4
+	_, err = Run(t.Context(), cfg, req)
+	assertFaultCode(t, err, "QUOTA_EMPTY")
+	cfg.Quota[id] = 100
+	obs[seat] = telemetry.QuotaObservation{AtMs: f.nowMs, Remaining: new(0)}
+	if err := store.ReplaceQuota(t.Context(), obs); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Run(t.Context(), cfg, req)
+	assertFaultCode(t, err, "QUOTA_EMPTY")
+	if len(state.Signals) != 0 || cfg.Quota[id] != 100 {
+		t.Fatal("routing mutated caller's state or cap")
+	}
+}
+
 func TestResolveBookQuotaAtRespectsNewerInvalidationAndCooldown(t *testing.T) {
 	now := int64(1_800_000_000_000)
 	opus := runtime.Seat{Provider: "agy", Family: "anthropic", Model: "claude-opus-5.5"}
@@ -3282,8 +3372,8 @@ func TestResolveBookQuotaAtRespectsNewerInvalidationAndCooldown(t *testing.T) {
 	if got["agy/claude-opus-5.5"] != 0 {
 		t.Fatalf("expected newer subscription invalidation to override QuotaFile 68 -> 0, got %d", got["agy/claude-opus-5.5"])
 	}
-	if got["agy/gemini-4-neon"] != 72 {
-		t.Fatalf("expected fresher QuotaFile 72 to beat older subscription 55, got %d", got["agy/gemini-4-neon"])
+	if got["agy/gemini-4-neon"] != 55 {
+		t.Fatalf("unsigned file raised historical quota: %v", got)
 	}
 
 	// 2. Active 5m quota:<id> Ref:"0" cooldown overrides QuotaFile even when observed at the same timestamp or static override.

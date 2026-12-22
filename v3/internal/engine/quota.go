@@ -1,12 +1,11 @@
 package engine
 
 import (
+	"context"
 	"df3/internal/book"
 	"df3/internal/runtime"
 	"df3/internal/specreview"
-	"df3/internal/strict"
-	"maps"
-	"os"
+	"df3/internal/telemetry"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -351,57 +350,28 @@ func (e *Engine) routeSimplifySeat(role string, t book.Task, fullDiff string, qu
 }
 
 func (e *Engine) quota() map[string]int {
-	now := time.Now().UnixMilli()
-	q := maps.Clone(e.Limits.Quota)
-	var stamp int64
-	if e.QuotaFile != "" {
-		var src struct {
-			At        int64
-			Remaining map[string]int
-			Headers   map[string]map[string]string
-		}
-		q = nil
-		if raw, err := os.ReadFile(e.QuotaFile); err == nil && len(raw) <= 1<<20 && strict.Decode(raw, &src) == nil && src.At > now-300000 && src.At <= now {
-			stamp = src.At
-			q = src.Remaining
-			if q == nil {
-				q = map[string]int{}
-			}
-			for id, h := range src.Headers {
-				if pct, ok := runtime.QuotaHeader(h); ok {
-					q[id] = pct
-				}
-			}
-		}
-	}
 	s, err := e.B.View(0)
 	if err != nil {
 		return nil
 	}
-	out := map[string]int{}
-	for _, seat := range e.Seats {
-		id := key(seat)
-		pct, known := q[id]
-		observed := stamp
-		m := s.Signals["subscription:"+id]
-		if m.At > now-quotaGrace.Milliseconds() && (!known || m.At > observed) {
-			pct, err = strconv.Atoi(m.Ref)
-			known = err == nil
-			observed = m.At
-		}
-		v := s.Signals["quota:"+id]
-		// A direct rate-limit receipt wins even if the authorizing client
-		// immediately echoes an older, nonzero cached subscription window.
-		if (v.At > observed || v.Ref == "0") && v.At > now-300000 {
-			pct, err = strconv.Atoi(v.Ref)
-			known = err == nil
-		}
-		if known && pct >= 0 && pct <= 100 {
-			out[id] = pct
+	now := time.Now().UnixMilli()
+	var fixture map[string]int
+	// Only isolated adapter tests can supply a static fixture. The real
+	// gateway and any file-backed policy always require a signed probe.
+	switch e.Adapter.(type) {
+	case nil, runtime.Gateway, *runtime.Gateway:
+	default:
+		if e.QuotaFile == "" {
+			fixture = e.Limits.Quota
 		}
 	}
-	return out
+	q := telemetry.RoutingQuota(context.Background(), e.B, s, e.Seats, now, quotaGrace.Milliseconds(), fixture)
+	telemetry.ApplyQuotaCaps(q, e.Limits.Quota, 0, now)
+	caps, at := telemetry.ReadQuotaCaps(e.QuotaFile, now)
+	telemetry.ApplyQuotaCaps(q, caps, at, now)
+	return q
 }
+
 func (e *Engine) reserve(x *book.Tx, t book.Task, j runtime.Job) error {
 	remaining := e.CapMicro
 	for _, r := range x.Runs {

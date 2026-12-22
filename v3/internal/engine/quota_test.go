@@ -2,12 +2,15 @@ package engine
 
 import (
 	"context"
+	"database/sql"
 	"df3/internal/book"
 	"df3/internal/release"
 	"df3/internal/runtime"
 	"df3/internal/scheduler"
 	"df3/internal/specreview"
+	"df3/internal/telemetry"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"gopkg.in/yaml.v3"
 	"maps"
@@ -20,38 +23,319 @@ import (
 	"time"
 )
 
-func TestFreshSubscription(t *testing.T) {
+func TestQuotaUnsignedFileCapsOnly(t *testing.T) {
 	dir := t.TempDir()
-	b, e := book.Open(filepath.Join(dir, "private", "b.db"))
-	if e != nil {
-		t.Fatal(e)
+	b := openCollectorTestBook(t, dir)
+	file := filepath.Join(dir, "snapshot")
+	eng := Engine{B: b, Adapter: runtime.Gateway{}, Policy: Policy{Seats: []runtime.Seat{agentB}}}
+	eng.Limits.Quota = map[string]int{key(agentB): 99}
+	if q := eng.quota(); len(q) != 0 {
+		t.Fatalf("static production policy granted capacity: %v", q)
 	}
-	defer b.Close()
-	q := filepath.Join(dir, "snapshot")
-	s := runtime.Seat{Provider: "agy", Family: "google", Model: "gemini-4-neon"}
-	eng := Engine{B: b, Policy: Policy{QuotaFile: q, Seats: []runtime.Seat{s}}}
+	eng.QuotaFile = file
 	now := time.Now().UnixMilli()
+	write := func(at int64, body string) {
+		t.Helper()
+		if err := os.WriteFile(file, fmt.Appendf(nil, `{"At":%d,%s}`, at, body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(now, `"Remaining":{"agy/gemini-4-neon":99}`)
+	if q := eng.quota(); len(q) != 0 {
+		t.Fatalf("unsigned grant without telemetry: %v", q)
+	}
+	if _, err := os.Stat(pulsePath(t, b)); !os.IsNotExist(err) {
+		t.Fatal("reader created telemetry")
+	}
+	store, err := openQuotaStore(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for _, pct := range []int{0, 55} {
+		if err := store.ReplaceQuota(t.Context(), map[runtime.Seat]telemetry.QuotaObservation{agentB: {AtMs: now, Remaining: &pct}}); err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := eng.quota()[key(agentB)]; !ok || got != pct {
+			t.Fatalf("unsigned file changed signed %d to %d (known=%t)", pct, got, ok)
+		}
+	}
 	for _, tc := range []struct {
 		at   int64
 		body string
 		want int
-	}{{now, `"minutes":99,"cpu":50`, 0}, {now - 305000, `"Remaining":{"agy/gemini-4-neon":99}`, 0}, {now, `"Remaining":{"agy/gemini-4-neon":1,"agy/gemini-4-neon":99}`, 0}, {now, `"Headers":{"agy/gemini-4-neon":{"x-remaining-7d-percent":"4"}}`, 4}, {now, `"Remaining":{"agy/gemini-4-neon":38}`, 38}} {
-		if e = os.WriteFile(q, fmt.Appendf(nil, `{"At":%d,%s}`, tc.at, tc.body), 0600); e != nil {
-			t.Fatal(e)
-		}
-		m := eng.quota()
-		if m[key(s)] != tc.want || tc.want == 0 && len(m) != 0 {
-			t.Fatal(m)
+	}{
+		{now, `"minutes":99,"cpu":50`, 55},
+		{now - 300_000, `"Remaining":{"agy/gemini-4-neon":4}`, 55},
+		{now + 60_000, `"Remaining":{"agy/gemini-4-neon":4}`, 55},
+		{now, `"Remaining":{"agy/gemini-4-neon":1,"agy/gemini-4-neon":99}`, 55},
+		{now, `"Headers":{"agy/gemini-4-neon":{"x-remaining-7d-percent":"4"}}`, 4},
+		{now, `"Remaining":{"agy/gemini-4-neon":0},"Headers":{"agy/gemini-4-neon":{"x-remaining-7d-percent":"99"}}`, 0},
+		{now, `"Remaining":{"agy/gemini-4-neon":38}`, 38},
+	} {
+		write(tc.at, tc.body)
+		if got, ok := eng.quota()[key(agentB)]; !ok || got != tc.want {
+			t.Fatalf("%s: got %d (known=%t) want %d", tc.body, got, ok, tc.want)
 		}
 	}
-	if e = b.Change(now+1, "rate_limited", func(x *book.Tx) error {
-		x.Put(book.Signal{ID: "quota:" + key(s), Kind: "quota", Ref: "0", At: x.At})
+	eng.Limits.Quota = map[string]int{key(agentB): 12}
+	if got := eng.quota()[key(agentB)]; got != 12 {
+		t.Fatal("static cap ignored", got)
+	}
+	if err := b.Change(0, "rate_limited", func(x *book.Tx) error {
+		x.Put(book.Signal{ID: "quota:" + key(agentB), Kind: "quota", Ref: "0", At: x.At})
 		return nil
-	}); e != nil {
-		t.Fatal(e)
+	}); err != nil {
+		t.Fatal(err)
 	}
-	if eng.quota()[key(s)] != 0 {
-		t.Fatal("newer 429 ignored")
+	if got, ok := eng.quota()[key(agentB)]; !ok || got != 0 {
+		t.Fatal("direct 429 ignored")
+	}
+	checkQuotaStore(t, b, map[runtime.Seat]int{agentB: 55})
+}
+
+func TestQuotaAttestationBindsRoutingFields(t *testing.T) {
+	for name, query := range map[string]string{
+		"forged":      `UPDATE subscriptions SET mac=zeroblob(32)`,
+		"seat":        `UPDATE subscriptions SET seat='agy/gemini-4-neon'`,
+		"time":        `UPDATE subscriptions SET at_ms=at_ms-1`,
+		"remaining":   `UPDATE subscriptions SET remaining=99`,
+		"status":      `UPDATE subscriptions SET status='unavailable'`,
+		"generation":  `UPDATE telemetry_meta SET generation='other'`,
+		"bucket_only": `DELETE FROM subscriptions`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			b := openCollectorTestBook(t, dir)
+			path := pulsePath(t, b)
+			store, err := openQuotaStore(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().UnixMilli()
+			seats := []runtime.Seat{agentA, agentB}
+			if err := store.ReplaceQuota(t.Context(), map[runtime.Seat]telemetry.QuotaObservation{agentA: {AtMs: now, Remaining: new(45)}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := telemetry.VerifiedSubscriptions(t.Context(), path, "wrong", seats, now, 900_000); !errors.Is(err, telemetry.ErrGeneration) {
+				t.Fatalf("wrong generation: %v", err)
+			}
+			// Neither a historical signal nor a fresh file can rescue a bad MAC.
+			if err := b.Change(0, "legacy", func(x *book.Tx) error {
+				x.Put(book.Signal{ID: "subscription:" + key(agentA), Kind: "subscription", Ref: "88", At: now})
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(dir, "quota.json")
+			if err := os.WriteFile(file, fmt.Appendf(nil, `{"at":%d,"remaining":{%q:90,%q:90}}`, now, key(agentA), key(agentB)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			e := Engine{B: b, Policy: Policy{Seats: seats, QuotaFile: file}}
+			if got := e.quota(); len(got) != 1 || got[key(agentA)] != 45 {
+				t.Fatal("initial trusted quota", got)
+			}
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(query); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			gen := ""
+			if name == "generation" {
+				gen = "other" // Even opening under the edited metadata cannot validate the old MAC.
+			}
+			if got, err := telemetry.VerifiedSubscriptions(t.Context(), path, gen, seats, now, 900_000); err != nil || len(got) != 0 {
+				t.Fatalf("tampered row: verified=%d err=%v", len(got), err)
+			}
+			if q := e.quota(); len(q) != 0 {
+				t.Fatal("engine routed tampered telemetry", q)
+			}
+			cfg := specreview.Config{Book: b, Seats: seats, Quota: map[string]int{key(agentA): 99}, QuotaAt: now}
+			if q := cfg.ResolveBookQuotaAt(t.Context(), dispatchState(t, b), now); len(q) != 0 {
+				t.Fatal("panel routed tampered telemetry", q)
+			}
+		})
+	}
+}
+
+func TestQuotaKeyIsHostPrivate(t *testing.T) {
+	for _, mode := range []string{"missing", "symlink", "hardlink", "shared", "short"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			b := openCollectorTestBook(t, root)
+			store, err := openQuotaStore(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			now := time.Now().UnixMilli()
+			obs := map[runtime.Seat]telemetry.QuotaObservation{agentA: {AtMs: now, Remaining: new(45)}}
+			if err := store.ReplaceQuota(t.Context(), obs); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(root, "private", "quota.key")
+			if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() != 32 {
+				t.Fatal("not a private 32-byte host key")
+			}
+			switch mode {
+			case "missing":
+				err = os.Remove(path)
+			case "symlink":
+				if err = os.Rename(path, path+".real"); err == nil {
+					err = os.Symlink(path+".real", path)
+				}
+			case "hardlink":
+				err = os.Link(path, path+".other")
+			case "shared":
+				err = os.Chmod(path, 0644)
+			case "short":
+				err = os.Truncate(path, 12)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := Engine{B: b, Policy: Policy{Seats: []runtime.Seat{agentA}}}
+			if len(e.quota()) != 0 {
+				t.Fatal("unsafe key granted capacity")
+			}
+			if mode == "missing" {
+				if _, err := os.Lstat(path); !os.IsNotExist(err) {
+					t.Fatal("reader recreated host key")
+				}
+			} else if err := store.ReplaceQuota(t.Context(), obs); err == nil {
+				t.Fatal("writer ignored unsafe key")
+			}
+		})
+	}
+}
+
+func TestQuotaOmittedSeatRejectsOldSignedRow(t *testing.T) {
+	b := openCollectorTestBook(t, t.TempDir())
+	store, err := openQuotaStore(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	at := time.Now().UnixMilli()
+	obs := map[runtime.Seat]telemetry.QuotaObservation{agentA: {AtMs: at, Remaining: new(75)}, agentB: {AtMs: at, Remaining: new(40)}}
+	if err := store.ReplaceQuota(t.Context(), obs); err != nil {
+		t.Fatal(err)
+	}
+	var old telemetry.SubscriptionRow
+	if err := store.Snapshot(t.Context(), func(sn *telemetry.Snapshot) error {
+		rows, err := sn.Subscriptions()
+		for _, r := range rows {
+			if r.Seat == key(agentA) {
+				old = r
+			}
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	delete(obs, agentA)
+	if err := store.ReplaceQuota(t.Context(), obs); err != nil {
+		t.Fatal(err)
+	}
+	checkQuotaStore(t, b, map[runtime.Seat]int{agentB: 40})
+	if err := store.PutSubscription(t.Context(), old.Seat, old.AtMs, old.Remaining, old.Status, old.MAC); err != nil {
+		t.Fatal(err)
+	}
+	e := Engine{B: b, Policy: Policy{Seats: []runtime.Seat{agentA, agentB}}}
+	if q := e.quota(); len(q) != 1 || q[key(agentB)] != 40 {
+		t.Fatal("replayed old grant or lost current seat", q)
+	}
+}
+
+func TestQuotaFailedRefreshRevokesPreviousSet(t *testing.T) {
+	b := openCollectorTestBook(t, t.TempDir())
+	store, err := openQuotaStore(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	at := time.Now().UnixMilli() - 1000
+	obs := map[runtime.Seat]telemetry.QuotaObservation{agentA: {AtMs: at, Remaining: new(80)}}
+	if err := store.ReplaceQuota(t.Context(), obs); err != nil {
+		t.Fatal(err)
+	}
+	e := Engine{B: b, Policy: Policy{Seats: []runtime.Seat{agentA}}}
+	if e.quota()[key(agentA)] != 80 {
+		t.Fatal("initial observation missing")
+	}
+	obs[agentA] = telemetry.QuotaObservation{AtMs: at - 1}
+	if err := store.ReplaceQuota(t.Context(), obs); !errors.Is(err, telemetry.ErrDuplicate) {
+		t.Fatalf("accepted out-of-order refresh: %v", err)
+	}
+	if rev := checkQuotaStore(t, b, map[runtime.Seat]int{agentA: 80}); rev != 1 || len(e.quota()) != 0 {
+		t.Fatal("failed refresh committed partial data or left old capacity usable")
+	}
+	obs[agentA] = telemetry.QuotaObservation{AtMs: at + 1, Remaining: new(42)}
+	if err := store.ReplaceQuota(t.Context(), obs); err != nil || e.quota()[key(agentA)] != 42 {
+		t.Fatal("fresh probe failed to recover", err)
+	}
+}
+
+func TestQuotaTrustedWindowsAndDirectZero(t *testing.T) {
+	b := openCollectorTestBook(t, t.TempDir())
+	path := pulsePath(t, b)
+	now := time.Now().UnixMilli()
+	store, err := telemetry.OpenStoreWithOptions(path, telemetry.StoreOptions{Now: func() time.Time { return time.UnixMilli(now + 60_000) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.ReplaceQuota(t.Context(), map[runtime.Seat]telemetry.QuotaObservation{
+		agentA: {AtMs: now - 900_000, Remaining: new(60)},
+		agentB: {AtMs: now + 60_000, Remaining: new(71)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e := Engine{B: b, Policy: Policy{Seats: []runtime.Seat{agentA, agentB}}}
+	if q := e.quota(); len(q) != 0 {
+		t.Fatal("engine routed expired/future probe", q)
+	}
+	cfg := specreview.Config{Book: b, Seats: e.Seats}
+	s := dispatchState(t, b)
+	if q := cfg.ResolveBookQuotaAt(t.Context(), s, now); len(q) != 1 || q[key(agentA)] != 60 {
+		t.Fatal("panel did not preserve 1h grace or rejected future incorrectly", q)
+	}
+	for _, age := range []int64{899_999, 900_000, 3_599_999, 3_600_000} {
+		asOf := now - 900_000 + age
+		q := telemetry.RoutingQuota(t.Context(), b, s, e.Seats, asOf, quotaGrace.Milliseconds(), nil)
+		panel := cfg.ResolveBookQuotaAt(t.Context(), s, asOf)
+		if (q[key(agentA)] == 60) != (age < 900_000) || (panel[key(agentA)] == 60) != (age < 3_600_000) {
+			t.Fatalf("age=%d worker=%v panel=%v", age, q, panel)
+		}
+	}
+	for _, kind := range []string{"quota", "rate_limit"} {
+		id := kind + ":" + key(agentB)
+		s.Signals = map[string]book.Signal{id: {ID: id, Kind: kind, At: now, Ref: "0"}}
+		for _, age := range []int64{299_999, 300_000} {
+			asOf := now + age
+			worker := telemetry.RoutingQuota(t.Context(), b, s, e.Seats, asOf, quotaGrace.Milliseconds(), nil)
+			panel := cfg.ResolveBookQuotaAt(t.Context(), s, asOf)
+			want := 0
+			if age == 300_000 {
+				want = 71
+			}
+			for _, q := range []map[string]int{worker, panel} {
+				if got, ok := q[key(agentB)]; !ok || got != want {
+					t.Fatalf("%s age=%d: quota=%v", kind, age, q)
+				}
+			}
+		}
+	}
+	if len(dispatchState(t, b).Signals) != 0 {
+		t.Fatal("routing overlay mutated Book")
 	}
 }
 
@@ -935,30 +1219,31 @@ func TestThreeFamilyOpusReserveRoutingAndDeadlock(t *testing.T) {
 		}
 	})
 
-	// (e) Invalidated AGY subscription:<id> Ref:"0" in Book immediately yields errQuota.
+	// (e) An attested zero immediately yields errQuota.
 	t.Run("invalidated_agy_subscription_immediate_errquota", func(t *testing.T) {
+		store, err := openQuotaStore(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
 		now := time.Now().UnixMilli()
-		if err := b.Change(now, "seed_quota", func(x *book.Tx) error {
-			x.Put(book.Signal{ID: "subscription:" + key(astra), Kind: "subscription", At: now, Ref: "80"})
-			x.Put(book.Signal{ID: "subscription:" + key(neon), Kind: "subscription", At: now, Ref: "75"})
-			x.Put(book.Signal{ID: "subscription:" + key(opus), Kind: "subscription", At: now, Ref: "68"})
-			return nil
-		}); err != nil {
+		obs := map[runtime.Seat]telemetry.QuotaObservation{
+			astra: {AtMs: now, Remaining: new(80)}, neon: {AtMs: now, Remaining: new(75)}, opus: {AtMs: now, Remaining: new(68)},
+		}
+		if err := store.ReplaceQuota(t.Context(), obs); err != nil {
 			t.Fatal(err)
 		}
 		task := book.Task{Profile: book.ProfileFeature, SecurityAudit: true, Stage3Required: true}
 		if arb, err := eng.routeReviewForTask("critic", task, "", eng.quota(), neon.Family); err != nil || arb != opus {
 			t.Fatalf("before invalidation expected Opus, got %+v err=%v", arb, err)
 		}
-		// Invalidate Opus subscription to Ref:"0".
-		if err := b.Change(now+1000, "invalidate_opus", func(x *book.Tx) error {
-			x.Put(book.Signal{ID: "subscription:" + key(opus), Kind: "subscription", At: now + 1000, Ref: "0"})
-			return nil
-		}); err != nil {
+		obs[opus] = telemetry.QuotaObservation{AtMs: time.Now().UnixMilli(), Remaining: new(0)}
+		if err := store.ReplaceQuota(t.Context(), obs); err != nil {
 			t.Fatal(err)
 		}
+		checkQuotaStore(t, b, map[runtime.Seat]int{astra: 80, neon: 75, opus: 0})
 		q := eng.quota()
-		if q[key(opus)] != 0 {
+		if got, ok := q[key(opus)]; !ok || got != 0 {
 			t.Fatalf("expected invalidated Opus quota 0, got %v", q)
 		}
 		if _, err := eng.routeReviewForTask("critic", task, "", q, neon.Family); err != errQuota {
