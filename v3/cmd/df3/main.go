@@ -142,7 +142,7 @@ func main() {
 		}
 		return
 	}
-	if len(os.Args) > 1 && (os.Args[1] == "serve" || os.Args[1] == "meter") {
+	if len(os.Args) > 1 && (os.Args[1] == "serve" || os.Args[1] == "meter" || os.Args[1] == "tailnet-relay") {
 		if os.Getenv("GOMAXPROCS") == "" {
 			if os.Args[1] == "meter" {
 				goruntime.GOMAXPROCS(1)
@@ -184,7 +184,9 @@ func runWithOut(ctx context.Context, args []string, out io.Writer) error {
   dfc enqueue --write --book DB [--fleet PATH] --project ID --plan-file PATH [--spec-review-id SR_ID | --fast-track --fast-track-reason TEXT [--urgent-decision-id D_ID]] [--request-id R_ID] [--json]
   dfc track start|finish --write --project ID --input - --json (--book DB --fleet PATH | --bridge URL --track-key-file FILE) [--spool-dir DIR]
   dfc track flush --write --json --spool-dir DIR (--bridge URL --track-key-file FILE | --book DB --fleet PATH)
-  dfc serve [--demo] [--book DB] [--head-receipt PATH] [--addr 127.0.0.1:7313] [--write] [--meter-keys-file FILE] [--mini-only] [--mini-origin HTTPS_ORIGIN] [--public-origin HTTPS_ORIGIN]
+  dfc serve [--demo] [--book DB] [--head-receipt PATH] [--addr 127.0.0.1:7313] [--write] [--meter-keys-file FILE] [--mini-only] [--mini-origin HTTPS_ORIGIN]
+  dfc serve --book DB --tailnet-config FILE [--public-origin HTTPS_ORIGIN] [--tailscale-owner LOGIN] [--write]
+  dfc tailnet-relay --config FILE
   dfc meter [--url http://127.0.0.1:7313/api/sample] [--machine HOST] [--role ROLE] [--key-file FILE] [--interval 15s] [--once] [--spools-dir DIR] [--herdr]
   dfc bridge --book DB [--addr 127.0.0.1:18741] --token-file FILE [--write [--track-key-file FILE --fleet PATH] [--notify-webhook URL [--notify-webhook-token-file FILE]]]
   dfc import-fleet [--config FLEET] [--registry DOCS] [--board] (--dry-run | --write --book DB)
@@ -193,6 +195,11 @@ func runWithOut(ctx context.Context, args []string, out io.Writer) error {
   dfc snapshot (--demo | --book DB)
   dfc (run | tick | telegram | preference) --write --config CONFIG --book DB
   dfc agent --help
+
+Tailnet (private 0600 JSON and absolute file paths outside Git)
+  Both: origin, owner_login, hub_ip, worker_addr (IP:7313), cert_file, key_file, peer_cert_files (one PEM leaf per file, exact peer IP SAN)
+  Rotation: [current, previous] peer files require overlap_until (RFC3339, at most 24h ahead)
+  Worker: asset_links_file. Hub: listen (127.0.0.1:17314), serve_uid, serve_replaces_identity (verify before enabling)
 
 From the assigned Herdr worktree
   dfc context --run ID
@@ -204,6 +211,11 @@ From the assigned Herdr worktree
 		return submission(ctx, args)
 	case "meter":
 		return runMeter(ctx, args[1:])
+	case "tailnet-relay":
+		if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
+			return runWithOut(ctx, []string{"help"}, out)
+		}
+		return runTailnetRelay(ctx, args[1:])
 	case "hygiene-check":
 		return runHygieneCheck(ctx, args[1:], out)
 	case "decide":
@@ -257,8 +269,10 @@ From the assigned Herdr worktree
 	existingOnly := f.Bool("existing-only", false, "require an already initialized Book without creating files or directories")
 	mini := f.Bool("mini-only", false, "dedicated public router")
 	miniOrigin := f.String("mini-origin", "", "public HTTPS origin for /miniapp/ only")
-	publicOrigin := f.String("public-origin", "", "public HTTPS origin for Tailscale Serve proxy")
-	tailscaleOwner := f.String("tailscale-owner", "", "trusted Tailscale-User-Login identity behind loopback Tailscale Serve")
+	var tailnet tailnetFlags
+	if args[0] == "serve" {
+		tailnet.register(f)
+	}
 	dry := f.Bool("dry-run", false, "no writes")
 	board := f.Bool("board", false, "read open Board tasks")
 	config := f.String("config", "", "enrollment file")
@@ -268,6 +282,9 @@ From the assigned Herdr worktree
 	outcome := f.String("outcome", "", "acceptance")
 	profile := f.String("profile", "", "execution profile (quick|feature|hardened|research)")
 	if e := f.Parse(args[1:]); e != nil || f.NArg() != 0 {
+		if last := args[len(args)-1]; args[0] == "serve" && e != nil && f.NArg() == 0 && (last == "--tailnet-config" || last == "-tailnet-config") {
+			return errTailnetConfig
+		}
 		return fault.New("CLI_FLAGS", "Unknown option or unexpected positional argument")
 	}
 	if (*dry || *board) && args[0] != "import-fleet" || *dry && *write {
@@ -293,7 +310,22 @@ From the assigned Herdr worktree
 	if visited["head-receipt"] && (args[0] != "serve" || strings.TrimSpace(*headReceipt) == "") {
 		return fault.New("CLI_MODE", "Use --head-receipt PATH only with dfc serve --book DB")
 	}
+	var worker *tailnetEndpoint
 	if args[0] == "serve" {
+		if !visited["addr"] {
+			*addr = "127.0.0.1:7313"
+		}
+		envMiniOrigin, err := envCompatStrict("DF_MINI_ORIGIN", "DF3_MINI_ORIGIN")
+		if err != nil {
+			return err
+		}
+		if !visited["mini-origin"] {
+			*miniOrigin = envMiniOrigin
+		}
+		worker, err = tailnet.worker(*addr, *db != "" && !*mini && *miniOrigin == "" && envMiniOrigin == "")
+		if err != nil {
+			return err
+		}
 		if configured := os.Getenv("DF_BOOK_HEAD_RECEIPT"); configured != "" {
 			if visited["head-receipt"] && *headReceipt != configured {
 				return fault.New("ENV_CONFLICT", "Conflicting --head-receipt and DF_BOOK_HEAD_RECEIPT")
@@ -525,34 +557,6 @@ From the assigned Herdr worktree
 		}
 		return htmlsnap.Render(out, s, at)
 	case "serve":
-		if *addr == "" {
-			*addr = "127.0.0.1:7313"
-		}
-		ip, _, e := net.SplitHostPort(*addr)
-		if e != nil || ip != "127.0.0.1" {
-			return fault.New("SERVE_LOOPBACK", "Use --addr 127.0.0.1:PORT")
-		}
-		envMiniOrigin, err := envCompatStrict("DF_MINI_ORIGIN", "DF3_MINI_ORIGIN")
-		if err != nil {
-			return err
-		}
-		if !visited["mini-origin"] {
-			*miniOrigin = envMiniOrigin
-		}
-		envPublicOrigin, err := envCompatStrict("DF_PUBLIC_ORIGIN", "DF3_PUBLIC_ORIGIN")
-		if err != nil {
-			return err
-		}
-		if !visited["public-origin"] {
-			*publicOrigin = envPublicOrigin
-		}
-		envTailscaleOwner, err := envCompatStrict("DF_TAILSCALE_OWNER", "DF3_TAILSCALE_OWNER")
-		if err != nil {
-			return err
-		}
-		if !visited["tailscale-owner"] {
-			*tailscaleOwner = envTailscaleOwner
-		}
 		key, err := envCompatStrict("DF_OWNER_KEY", "DF3_OWNER_KEY")
 		if err != nil {
 			return err
@@ -568,11 +572,8 @@ From the assigned Herdr worktree
 		if *miniOrigin != "" && !api.ValidMiniOrigin(*miniOrigin) {
 			return fault.New("MINI_ORIGIN", "Set --mini-origin or DF_MINI_ORIGIN to https://host with an optional port and no path")
 		}
-		if *publicOrigin != "" && !api.ValidMiniOrigin(*publicOrigin) {
-			return fault.New("PUBLIC_ORIGIN", "Set --public-origin or DF_PUBLIC_ORIGIN to https://host with an optional port and no path")
-		}
 		owner, _ := strconv.ParseInt(os.Getenv("TELEGRAM_OWNER_USER_ID"), 10, 64)
-		app := api.Server{Host: *addr, Assets: web.Assets(), Live: live, Demo: story, Write: *write, Secret: key, Token: os.Getenv("TELEGRAM_BOT_TOKEN"), Owner: owner, MiniOnly: *mini, MiniOrigin: *miniOrigin, PublicOrigin: *publicOrigin, TailscaleOwner: *tailscaleOwner}
+		app := api.Server{Host: *addr, Assets: web.Assets(), Live: live, Demo: story, Write: *write, Secret: key, Token: os.Getenv("TELEGRAM_BOT_TOKEN"), Owner: owner, MiniOnly: *mini, MiniOrigin: *miniOrigin}
 		if *write {
 			keysPath := *meterKeysFile
 			if keysPath == "" && !visited["meter-keys-file"] {
@@ -595,7 +596,14 @@ From the assigned Herdr worktree
 				}
 			}
 		}
-		srv := http.Server{Addr: *addr, Handler: &app, ReadHeaderTimeout: 4 * time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 16384}
+		local := &http.Server{
+			Addr: *addr, Handler: &app, DisableGeneralOptionsHandler: true,
+			ReadHeaderTimeout: 4 * time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 16384,
+		}
+		var srv serveListener = local
+		if worker != nil {
+			srv = worker.listeners(local, &app)
+		}
 		var reader serveReader
 		if live != nil {
 			reader = live
@@ -605,7 +613,7 @@ From the assigned Herdr worktree
 				fmt.Fprintln(os.Stderr, "dfc TELEMETRY_UNAVAILABLE · Store close failed")
 			}
 		}()
-		e = serveVerified(ctx, &srv, reader, *headReceipt, func(state book.State) {
+		e := serveVerified(ctx, srv, reader, *headReceipt, func(state book.State) {
 			// Do not create or trust a sibling before Book admission. Degraded
 			// reads remain available; meter writes will fail closed with 503.
 			path, err := telemetry.BookStorePath(live)
@@ -619,10 +627,13 @@ From the assigned Herdr worktree
 		if e == http.ErrServerClosed {
 			return nil
 		}
+		if e == errTailnetConfig {
+			return e
+		}
 		if code, _, known := bookVerifyCode(e); known {
 			return fault.New(code, "Validate the Book before serving")
 		}
-		return fault.Wrap("SERVE_LISTEN", "Check the loopback address and port availability", e)
+		return fault.Wrap("SERVE_LISTEN", "Check the configured listener addresses and port availability", e)
 	default:
 		if !*write || *seed || *config == "" {
 			return fault.New("CONTROLLER_FLAGS", "Use --write --book DB --config CONFIG for a single controller")

@@ -145,6 +145,68 @@ func TestServePublicOriginValidationAndWiring(t *testing.T) {
 	}
 }
 
+func TestServeTailnetAssertionsBeforeBinding(t *testing.T) {
+	worker, _ := tailnetFixtures(t)
+	file := writeTailnetConfig(t, worker)
+	const configFault = "SERVE_TAILNET_CONFIG"
+	const origin = "https://HUB.EXAMPLE.TEST:443"
+	const other = "https://other.example.test"
+	login := worker.OwnerLogin
+	// A missing existing-only Book is a sentinel: only a compatible private
+	// profile may reach Book admission. No test depends on a real tailnet.
+	root := t.TempDir()
+	base := []string{"serve", "--book", filepath.Join(root, "absent.db"), "--head-receipt", filepath.Join(root, "receipt")}
+	pinned := append(slices.Clone(base), "--tailnet-config", file)
+	check := func(want string, args []string, env ...string) {
+		t.Helper()
+		clearServeEnv(t)
+		t.Setenv("DF_BOOK_HEAD_RECEIPT", "")
+		for i := 0; i < len(env); i += 2 {
+			t.Setenv(env[i], env[i+1])
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		err := run(ctx, args)
+		if err == nil || !strings.HasPrefix(err.Error(), want+" · ") || strings.Contains(err.Error(), login) || strings.Contains(err.Error(), file) {
+			t.Fatalf("want %s before bind, got %v", want, err)
+		}
+	}
+	check("BOOK_OPEN", pinned)
+	check("BOOK_OPEN", append(pinned, "--public-origin", origin, "--tailscale-owner", login),
+		"DF_PUBLIC_ORIGIN", worker.Origin, "DF3_PUBLIC_ORIGIN", worker.Origin, "DF_TAILSCALE_OWNER", login, "DF3_TAILSCALE_OWNER", login)
+	check(configFault, append(base, "--public-origin", origin))
+	check(configFault, append(base, "--tailscale-owner", login))
+	check(configFault, append(base, "--tailnet-config"))
+	check(configFault, append(base, "--tailnet-config="))
+	check(configFault, append(base, "--tailnet-config", filepath.Join(root, "missing")))
+	check(configFault, []string{"serve", "--demo", "--tailnet-config", file})
+	check(configFault, []string{"serve", "--tailscale-owner", login})
+	check(configFault, append(pinned, "--mini-only"))
+	check(configFault, append(pinned, "--mini-origin", other))
+	check(configFault, pinned, "DF3_MINI_ORIGIN", other)
+	check(configFault, append(pinned, "--addr", "0.0.0.0:7313"))
+	check(configFault, append(pinned, "--addr", "127.0.0.1:0"))
+	check(configFault, append(pinned, "--tailnet-config", file))
+	check(configFault, append(pinned, "--tailscale-owner="))
+	check(configFault, append(pinned, "--tailscale-owner", "other", "--tailscale-owner", login))
+	check(configFault, append(pinned, "--public-origin", other, "--public-origin", origin))
+	check("SERVE_LOOPBACK", append(base, "--addr", "[::]:7313"))
+	check("ENV_CONFLICT", append(pinned, "--public-origin", origin), "DF_PUBLIC_ORIGIN", origin, "DF3_PUBLIC_ORIGIN", other)
+	check("ENV_CONFLICT", append(pinned, "--tailscale-owner", login), "DF_TAILSCALE_OWNER", login, "DF3_TAILSCALE_OWNER", login+" ")
+	for _, prefix := range []string{"DF_", "DF3_"} {
+		p, o := prefix+"PUBLIC_ORIGIN", prefix+"TAILSCALE_OWNER"
+		check("BOOK_OPEN", pinned, p, origin, o, login)
+		check(configFault, base, p, origin)
+		check(configFault, base, o, login)
+		check(configFault, append(pinned, "--public-origin", origin), p, other)
+		check(configFault, append(pinned, "--public-origin", other), p, origin)
+		check(configFault, append(pinned, "--tailscale-owner", login), o, login+" ")
+		check(configFault, append(pinned, "--tailscale-owner", strings.ToUpper(login)), o, login)
+		check("PUBLIC_ORIGIN", append(pinned, "--public-origin", origin), p, origin+"/")
+		check("PUBLIC_ORIGIN", append(pinned, "--public-origin", origin+"/"), p, origin)
+	}
+}
+
 func TestEnvCompatStrictAndServeCompat(t *testing.T) {
 	t.Run("envCompatStrict_matrix", func(t *testing.T) {
 		secA := rand.Text() + rand.Text()

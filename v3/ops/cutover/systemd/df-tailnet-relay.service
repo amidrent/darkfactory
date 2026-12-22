@@ -1,0 +1,17 @@
+[Unit]
+Description=Darkfactory private hub relay for Tailscale Serve
+After=network-online.target
+
+[Service]
+Type=simple
+UMask=0077
+NoNewPrivileges=true
+# Enable only after checking Serve identity replacement, device ACLs and
+# service isolation. No owner/meter environment or public listener here.
+ExecStart=%h/.local/bin/dfc tailnet-relay --config %h/.config/darkfactory/tailnet-relay.json
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target
