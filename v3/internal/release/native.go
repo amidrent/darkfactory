@@ -6,6 +6,7 @@ import (
 	"df3/internal/runtime"
 	"df3/internal/strict"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -41,10 +42,17 @@ type Pipeline struct {
 	ObserveRemote func(context.Context, string) (RemoteBinding, error) `yaml:"-" json:"-"`
 	Runner        Runner                                               `yaml:"-" json:"-"`
 	Journal       *book.Book                                           `yaml:"-" json:"-"`
-	effect        *operation
+	// RollbackL1 checks the isolated inverse before publication. The enrolled
+	// CI hook can only attest the already-pushed candidate, never the revert.
+	RollbackL1 func(ctx context.Context, dir, base, sha string) ([]byte, error) `yaml:"-" json:"-"`
+	effect     *operation
 }
 
 type remoteGit func(...string) ([]byte, error)
+
+// Only the transport can prove a push never started. A nonzero exit, even
+// followed by a read of B, does not exclude an in-flight server-side update.
+var errPushNotSent = errors.New("release push did not start")
 
 // Publication needs the selected immutable objects, never the checkout's
 // remotes, URL rewrites, credential helpers or repo-specific Git settings.
@@ -69,7 +77,11 @@ func (p Pipeline) publication(ctx context.Context, dir string) (remoteGit, error
 		cmd := exec.CommandContext(call, "/usr/bin/git", append([]string{"--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-c", "http.followRedirects=false", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "credential.helper="}, args...)...)
 		cmd.Env = []string{"GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_ASKPASS=" + p.AskPass, "PATH=/usr/bin:/bin", "GIT_OBJECT_DIRECTORY=" + objects}
 		cmd.Dir = dir
-		return BoundedOutput(call, cmd)
+		out, err := BoundedOutput(call, cmd)
+		if err != nil && len(args) > 0 && args[0] == "push" && cmd.Process == nil && call.Err() == nil {
+			return nil, errPushNotSent
+		}
+		return out, err
 	}, nil
 }
 
@@ -155,6 +167,35 @@ type operation struct {
 	result  book.ReleaseEvidence
 }
 
+func (op *operation) seal(outputDigest string) {
+	v := op.intent
+	data, _ := json.Marshal([]any{v.ID, v.CandidateSHA256, v.TargetManifestSHA256, op.result, outputDigest})
+	op.result.EvidenceSHA256 = digest(data)
+}
+
+// Both sends use the witnessed local head, never a caller-supplied refspec.
+// A nil error here allows the caller to check the effect, not to assume it:
+// even a clean exit still requires an exact independent remote observation.
+func (p Pipeline) sendPush(ctx context.Context) (string, error) {
+	op := p.effect
+	v := op.intent
+	sha := v.Expected.Local
+	candidate := v.Stage == book.ReleasePush && sha == v.SHA
+	revert := v.Stage == book.ReleaseRevertPush && v.Expected.Remote == v.SHA && sha != v.SHA && sha != op.target.Base
+	if !SHA.MatchString(sha) || !candidate && !revert || !op.guard(ctx, sha) || !op.claimed.CompareAndSwap(false, true) {
+		return "", ErrUncertain
+	}
+	_, err := op.git("push", "--no-follow-tags", "--recurse-submodules=no", p.Binding.Remote, sha+":refs/heads/"+p.Branch)
+	switch err {
+	case nil:
+		return "", nil
+	case errPushNotSent:
+		return digest([]byte("RELEASE_NOT_PUSHED")), errPushNotSent
+	default:
+		return digest([]byte("push acknowledgement missing")), nil
+	}
+}
+
 // Observe the installation and the actual branch separately. The final guard
 // is essential: a read can outlive the lease, consent or local checkout.
 func (p Pipeline) heads(ctx context.Context, local string) (book.ReleaseHeads, error) {
@@ -232,10 +273,7 @@ func (p Pipeline) Step(parent context.Context, stage, sha string) (string, error
 	defer cancel()
 	op.result = book.ReleaseEvidence{Outcome: book.ReleaseUncertain, FailureCode: "RELEASE_UNCERTAIN"}
 	var outputDigest string
-	defer func() {
-		data, _ := json.Marshal([]any{v.ID, v.CandidateSHA256, v.TargetManifestSHA256, op.result, outputDigest})
-		op.result.EvidenceSHA256 = digest(data)
-	}()
+	defer func() { op.seal(outputDigest) }()
 	before, err := p.heads(ctx, v.Expected.Local)
 	if err != nil || before != v.Expected {
 		op.result.Observed = before
@@ -246,7 +284,7 @@ func (p Pipeline) Step(parent context.Context, stage, sha string) (string, error
 	var log string
 	switch stage {
 	case book.ReleaseMerge:
-		if !noIgnoredCollision(p.Repo, before.Local, sha) || !op.guard(ctx, before.Local) {
+		if !p.canMove(ctx, before.Local, sha) {
 			op.result.Observed = before
 			return "", ErrUncertain
 		}
@@ -254,14 +292,12 @@ func (p Pipeline) Step(parent context.Context, stage, sha string) (string, error
 		_, err = runtime.Git(p.Repo, "merge", "--ff-only", "--no-overwrite-ignore", sha)
 		passed = err == nil
 	case book.ReleasePush:
-		want.Remote = sha
-		// Never accept a refspec, remote name, helper or flag from a caller.
-		// A lost acknowledgement is resolved only by observing the exact S.
-		_, sendErr := op.git("push", "--no-follow-tags", "--recurse-submodules=no", p.Binding.Remote, sha+":refs/heads/"+p.Branch)
-		if sendErr != nil {
-			outputDigest = digest([]byte("push acknowledgement missing"))
+		outputDigest, err = p.sendPush(ctx)
+		if err == errPushNotSent {
+			err = nil // require all three heads unchanged below
+		} else {
+			want.Remote, passed = sha, true
 		}
-		passed = true // only if the independent post-send read below proves S
 	case book.ReleaseCI, book.ReleaseDeploy, book.ReleaseSmoke:
 		a := Action{v.ID, stage, stage, p.Project, p.Branch, sha, v.TargetManifestSHA256}
 		if stage == book.ReleaseSmoke {
@@ -287,11 +323,19 @@ func (p Pipeline) Step(parent context.Context, stage, sha string) (string, error
 	}
 	after, observedErr := p.heads(ctx, want.Local)
 	op.result.Observed = after
+	// A definite negative receipt can arrive after activation. Only accept S
+	// when heads also verified the independent, attempt-bound activation.
+	if stage == book.ReleaseDeploy && !passed && after.Deployed == sha {
+		want.Deployed = sha
+	}
 	if err != nil || observedErr != nil || after != want {
 		return "", ErrUncertain
 	}
 	if !passed {
 		op.result.Outcome, op.result.FailureCode = book.ReleaseFailed, "RELEASE_"+strings.ToUpper(stage)
+		if stage == book.ReleasePush {
+			op.result.FailureCode = "RELEASE_NOT_PUSHED"
+		}
 		op.result.FailureDigest, op.result.LogSHA256 = outputDigest, log
 		return "", book.ErrDenied
 	}

@@ -418,12 +418,22 @@ func (pl Pipeline) execute(ctx context.Context, s book.State, p book.Proof, fenc
 	if err != nil || !plan.matches(pl, p.SHA) || plan.Base != p.Base || !pl.inspect(ctx, t, p) {
 		return p, fault.New("RELEASE_GATE", "Verify the enrolled target, base, scope, hygiene and clean checkout")
 	}
+	var baseline Target
 	guard := func(call context.Context, local string) bool {
-		if call.Err() != nil || fence() != nil || !cleanBranch(pl.Repo, p.Branch, local) {
+		if call.Err() != nil || fence() != nil {
 			return false
 		}
 		current, err := pl.Runner.Plan(p.SHA)
 		if err != nil || current != plan || call.Err() != nil {
+			return false
+		}
+		if baseline.SHA != "" {
+			pinned, err := pl.Runner.Plan(p.Base)
+			if err != nil || pinned != baseline {
+				return false
+			}
+		}
+		if !cleanBranch(pl.Repo, p.Branch, local) {
 			return false
 		}
 		state, err := pl.Journal.View(0)
@@ -448,16 +458,18 @@ func (pl Pipeline) execute(ctx context.Context, s book.State, p book.Proof, fenc
 	if err != nil {
 		return p, err
 	}
-	for _, stage := range []string{book.ReleaseMerge, book.ReleasePush, book.ReleaseCI, book.ReleaseDeploy, book.ReleaseSmoke} {
-		local := p.SHA
-		if stage == book.ReleaseMerge {
-			local = p.Main
+	// The normal and compensation branches share the same one-shot writer.
+	// A replayed intent, including one after a crash, grants no new effect.
+	run := func(stage string, rollback *compensation) error {
+		local := last.Observed.Local
+		if last.Stage == book.ReleaseAccepted {
+			local = last.Expected.Local
 		}
 		if !guard(ctx, local) {
-			return p, errReleaseTarget
+			return errReleaseTarget
 		}
 		var intent book.ReleaseStep
-		err = pl.Journal.Change(0, "release_step", func(x *book.Tx) error {
+		err := pl.Journal.Change(0, "release_step", func(x *book.Tx) error {
 			if !actor(x) || x.LastReleaseStep(pl.Project) != last {
 				return errReleaseTarget
 			}
@@ -466,11 +478,18 @@ func (pl Pipeline) execute(ctx context.Context, s book.State, p book.Proof, fenc
 			return e
 		})
 		if err != nil {
-			return p, err
+			return err
 		}
 		last = intent
 		pl.effect = &operation{intent: intent, target: plan, git: git, guard: guard}
-		got, stepErr := pl.Step(ctx, stage, p.SHA)
+		if rollback != nil {
+			pl.rollbackStep(ctx, *rollback)
+		} else {
+			got, stepErr := pl.Step(ctx, stage, p.SHA)
+			if (stepErr != nil || got != p.SHA) && pl.effect.result.Outcome == book.ReleaseOK {
+				return ErrUncertain
+			}
+		}
 		result := pl.effect.result
 		// Evidence must survive loss of authority. Never infer no effect from
 		// a timeout, a failed write or a missing acknowledgement.
@@ -481,16 +500,52 @@ func (pl Pipeline) execute(ctx context.Context, s book.State, p book.Proof, fenc
 			last = x.LastReleaseStep(pl.Project)
 			return nil
 		}) != nil || result.Outcome == book.ReleaseUncertain {
-			return p, ErrUncertain
+			return ErrUncertain
 		}
-		if stepErr != nil || got != p.SHA {
-			if result.Outcome != book.ReleaseFailed {
-				return p, ErrUncertain
-			}
+		return nil
+	}
+	for _, stage := range []string{book.ReleaseMerge, book.ReleasePush, book.ReleaseCI, book.ReleaseDeploy, book.ReleaseSmoke} {
+		if err := run(stage, nil); err != nil {
+			return p, err
+		}
+		if last.Outcome == book.ReleaseFailed {
 			break
 		}
 	}
-	if !guard(ctx, p.SHA) {
+	if last.Outcome == book.ReleaseFailed && binding.Role == "release" {
+		switch last.Stage {
+		case book.ReleasePush:
+			if last.FailureCode == "RELEASE_NOT_PUSHED" {
+				if err := run(book.ReleaseReset, &compensation{}); err != nil {
+					return p, err
+				}
+			}
+		case book.ReleaseDeploy, book.ReleaseSmoke:
+			if last.FailureCode == "RELEASE_RED_STOP" || !guard(ctx, p.SHA) {
+				return p, errReleaseTarget
+			}
+			// Plan(B) must pin the service enrollment, not just repeat the
+			// candidate manifest with a substituted revision.
+			baseline, err = pl.Runner.Plan(p.Base)
+			if err != nil || !baseline.matches(pl, p.Base) || baseline.Base != p.Base ||
+				baseline.ManifestSHA256 == plan.ManifestSHA256 || baseline.SmokeTimeout != plan.SmokeTimeout {
+				return p, errReleaseTarget
+			}
+			rb := compensation{base: baseline, scope: t.AllowedPaths}
+			for _, stage := range []string{book.ReleaseCompensate, book.ReleaseRevertFF, book.ReleaseRevertPush, book.ReleaseRestore, book.ReleaseProbe} {
+				if err := run(stage, &rb); err != nil {
+					return p, err
+				}
+				if last.Outcome != book.ReleaseOK {
+					break
+				}
+				if stage == book.ReleaseCompensate {
+					rb.commit = last.RollbackCommit
+				}
+			}
+		}
+	}
+	if !guard(ctx, last.Observed.Local) {
 		return p, errReleaseTarget
 	}
 	state, err := pl.Journal.View(0)
@@ -538,7 +593,7 @@ func executeEmbedded(ctx context.Context, s book.State, repo string, p book.Proo
 		}
 		if e != nil || got != p.SHA {
 			p.Failed = stage.name
-			if (stage.name == "deploy" || stage.name == "smoke") && atHead(p.SHA) {
+			if t.Role == "release" && (stage.name == "deploy" || stage.name == "smoke") && atHead(p.SHA) {
 				got, e = pub.Step(ctx, "rollback", p.Base)
 				if e == errReleaseTarget || e == errPrivateRelease {
 					return p, e
