@@ -740,6 +740,46 @@ func TestPortfolioSuppressesStaleQuotaAfterFailedRefresh(t *testing.T) {
 	}
 }
 
+func TestPortfolioDegradedBetweenSlotsStopsSecondLease(t *testing.T) {
+	root, base, b := setupProfileEnv(t, false)
+	e := makeProfileEngine(root, base, b, &profileHarness{}, false)
+	e.Seats = []runtime.Seat{agentB}
+	e.Limits.Slots, e.Limits.SlotMiB = 2, 10
+	e.Limits.Quota = map[string]int{key(agentB): 40}
+	p := Portfolio{B: b, Members: []Member{{Engine: &e}}, Limits: e.Limits}
+	if err := b.Change(0, "seed", func(x *book.Tx) error {
+		for _, id := range []string{"a", "b"} {
+			x.Put(book.Task{ID: id, Project: e.Project, Branch: id, Role: "teamlead", Status: "queued", Priority: 2})
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var grants []string
+	if err := p.dispatch(100, func(_ *Engine, l book.Lease) {
+		grants = append(grants, l.ID)
+		p.quotaDegraded.Store(true)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(grants, []string{"a"}) {
+		t.Fatalf("degraded mid-pass still admitted second lease: %v", grants)
+	}
+	s := dispatchState(t, b)
+	if s.Tasks["a"].Status != "running" || s.Tasks["b"].Status != "queued" {
+		t.Fatalf("unexpected task states after degradation: %+v", s.Tasks)
+	}
+	p.quotaDegraded.Store(false)
+	if err := p.dispatch(100, func(_ *Engine, l book.Lease) {
+		grants = append(grants, l.ID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(grants, []string{"a", "b"}) {
+		t.Fatalf("second lease not admitted after recovery: %v", grants)
+	}
+}
+
 func TestPortfolioProviderRefresh(t *testing.T) {
 	root := t.TempDir()
 	b, err := book.Open(filepath.Join(root, "data", "book.db"))

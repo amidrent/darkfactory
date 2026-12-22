@@ -121,6 +121,9 @@ func (p *Portfolio) dispatch(free int, launch func(*Engine, book.Lease)) error {
 		return CanExecuteCodeTask(s, t, e.Stage3CutoverAt)
 	}
 	l.QuotaReady = func(t book.Task) bool {
+		if p.quotaDegraded.Load() {
+			return false
+		}
 		e := ready[t.Project]
 		if e == nil {
 			return false
@@ -139,8 +142,12 @@ func (p *Portfolio) dispatch(free int, launch func(*Engine, book.Lease)) error {
 	for range l.Slots {
 		var lease book.Lease
 		err := p.B.Change(0, "dispatch", func(x *book.Tx) error {
+			step := l
+			if p.quotaDegraded.Load() {
+				step.Quota = map[string]int{}
+			}
 			var err error
-			lease, err = scheduler.Tick(x, l, "")
+			lease, err = scheduler.Tick(x, step, "")
 			return err
 		})
 		if err != nil {
