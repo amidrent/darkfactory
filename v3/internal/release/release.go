@@ -196,32 +196,96 @@ func (v *proofValidator) approval(w, critic book.Run, arbiter string) (int64, bo
 	return a.End, a.ArbiterTargetRunID == critic.ID || legacy
 }
 
+// Publication authority is independent of both fleet flags and Git spelling.
+// An empty rule is never a grant, even for an empty branch.
+type publicationRule struct{ branch, visibility string }
+
+func publicationPolicy(project string) publicationRule {
+	switch project {
+	case "darkfactory", "agent-catalog", "bsu-cabinet-skill", "lh-interview-coach", "hilbert-agent", "autoresearcher":
+		return publicationRule{"main", "public"}
+	case "music-restoration":
+		return publicationRule{"master", "public"}
+	case "armwrestling-world-model":
+		return publicationRule{"main", "private"}
+	default:
+		return publicationRule{}
+	}
+}
+
 func Allowed(project string) bool {
-	return regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`).MatchString(project) && project != "personal-intel" && project != "moml-course"
+	return publicationPolicy(project).branch != ""
 }
+
+func authorized(s book.State, t book.Task, branch string) bool {
+	project := s.Projects[t.Project]
+	return (t.Role == "release" || t.Role == "recovery") && project.ID == t.Project && project.Push &&
+		(t.Request == "" || s.Requests[t.Request].Project == t.Project) &&
+		(t.SpecReviewID == "" || s.SpecReviews[t.SpecReviewID].Project == t.Project) &&
+		branch != "" && publicationPolicy(t.Project).branch == branch
+}
+
 func Verified(s book.State, p book.Proof) bool {
-	t := s.Tasks[p.Task]
-	return !p.L2Skipped && p.L2 != "" && (p.Branch == "" || p.Branch == "main" || p.Branch == "master") && p.At > 0 && p.Rollback == "" && SHA.MatchString(p.Main) && SHA.MatchString(p.Base) && (t.Role == "release" || t.Role == "recovery") && Allowed(t.Project) && s.Projects[t.Project].Push && Green(s, p) && p.Failed == "" && p.Merge == p.SHA && p.Push == p.SHA && p.CI == p.SHA && p.Deploy == p.SHA && p.Smoke == p.SHA
+	// Historical main-branch receipts predate the explicit branch field.
+	return authorized(s, s.Tasks[p.Task], cmp.Or(p.Branch, "main")) &&
+		!p.L2Skipped && p.L2 != "" && p.At > 0 && p.Rollback == "" && SHA.MatchString(p.Main) && SHA.MatchString(p.Base) &&
+		Green(s, p) && p.Failed == "" && p.Merge == p.SHA && p.Push == p.SHA && p.CI == p.SHA && p.Deploy == p.SHA && p.Smoke == p.SHA
 }
+
+var (
+	errPrivateRelease = fault.New("PRIVATE_RELEASE", "Publication is permanently disabled for this project")
+	errReleaseTarget  = fault.New("RELEASE_RED_STOP", "Check the pinned repository, visibility, branch and publication action before continuing")
+)
 
 type Transport interface {
 	Step(context.Context, string, string) (string, error)
 }
 
+// A stage hook alone is not a publisher. Binding is pure; it returns a live
+// check only for the exact enrolled project, checkout and branch.
+type publisher interface {
+	Transport
+	BindPublication(project, repo, branch string) func(context.Context) bool
+}
+
 // The enrolled transport is responsible for CI completion and probe observations.
 func Execute(ctx context.Context, s book.State, repo string, p book.Proof, tr Transport, fence func() error) (book.Proof, error) {
 	t := s.Tasks[p.Task]
-	if (t.Role != "release" && t.Role != "recovery") || !Allowed(t.Project) || !s.Projects[t.Project].Push || !Green(s, p) || !SHA.MatchString(p.Base) || tr == nil || !runtime.Clean(repo, p.Main) || !runtime.Hygiene(t.Worktree, p.Main, p.SHA) {
+	if !Allowed(t.Project) {
+		return p, errPrivateRelease
+	}
+	// Freeze pointer and value transports alike. An otherwise valid pipeline
+	// for a different enrolled project must fail before even inspecting Git.
+	if ptr, ok := tr.(*Pipeline); ok {
+		if ptr == nil {
+			return p, errReleaseTarget
+		}
+		tr = *ptr
+	}
+	pub, ok := tr.(publisher)
+	if !ok || !authorized(s, t, p.Branch) || !SHA.MatchString(p.SHA) || !SHA.MatchString(p.Base) || !SHA.MatchString(p.Main) {
+		return p, errReleaseTarget
+	}
+	checkRemote := pub.BindPublication(t.Project, repo, p.Branch)
+	if checkRemote == nil {
+		return p, errReleaseTarget
+	}
+	atHead := func(sha string) bool {
+		current, err := runtime.Git(repo, "branch", "--show-current")
+		return err == nil && current == p.Branch && ctx.Err() == nil && fence() == nil && runtime.Clean(repo, sha)
+	}
+	if !Green(s, p) || fence == nil || ctx.Err() != nil || !runtime.Hygiene(t.Worktree, p.Main, p.SHA) || !atHead(p.Main) {
 		return p, fault.New("RELEASE_GATE", "Verify project publication authority, SHA-bound L1 and L2, hygiene, clean base and transport")
 	}
-	branch, e := runtime.Git(repo, "branch", "--show-current")
-	if p.Branch == "" {
-		p.Branch = "main"
+	// Observe before mutating the checkout. A remote read can outlive the
+	// lease or a local branch change, so fence the actual merge again.
+	if !checkRemote(ctx) {
+		return p, errReleaseTarget
 	}
-	if e != nil || (p.Branch != "main" && p.Branch != "master") || branch != p.Branch || fence() != nil || ctx.Err() != nil {
+	if !atHead(p.Main) {
 		return p, fault.New("RELEASE_BRANCH", "Check main or master, lease, stop file and active controller")
 	}
-	if _, e = runtime.Git(repo, "merge", "--ff-only", p.SHA); e != nil || !runtime.Clean(repo, p.SHA) {
+	if _, e := runtime.Git(repo, "merge", "--ff-only", p.SHA); e != nil || !runtime.Clean(repo, p.SHA) {
 		return p, fault.New("RELEASE_MERGE", "Fast-forward failed or checkout differs from the accepted SHA")
 	}
 	p.Merge = p.SHA
@@ -229,15 +293,21 @@ func Execute(ctx context.Context, s book.State, repo string, p book.Proof, tr Tr
 		name string
 		dest *string
 	}{{"push", &p.Push}, {"ci", &p.CI}, {"deploy", &p.Deploy}, {"smoke", &p.Smoke}} {
-		current, err := runtime.Git(repo, "branch", "--show-current")
-		if err != nil || current != p.Branch || ctx.Err() != nil || fence() != nil || !runtime.Clean(repo, p.SHA) {
+		if !atHead(p.SHA) {
 			return p, fault.New("RELEASE_"+strings.ToUpper(stage.name), "Check branch, lease, stop file and exact accepted SHA before continuing")
 		}
-		got, e := tr.Step(ctx, stage.name, p.SHA)
+		got, e := pub.Step(ctx, stage.name, p.SHA)
+		if e == errReleaseTarget || e == errPrivateRelease {
+			return p, e
+		}
 		if e != nil || got != p.SHA {
 			p.Failed = stage.name
-			if (stage.name == "deploy" || stage.name == "smoke") && fence() == nil {
-				if got, e = tr.Step(ctx, "rollback", p.Base); e == nil && got == p.Base {
+			if (stage.name == "deploy" || stage.name == "smoke") && atHead(p.SHA) {
+				got, e = pub.Step(ctx, "rollback", p.Base)
+				if e == errReleaseTarget || e == errPrivateRelease {
+					return p, e
+				}
+				if e == nil && got == p.Base {
 					p.Rollback = got
 				}
 			}
@@ -245,8 +315,7 @@ func Execute(ctx context.Context, s book.State, repo string, p book.Proof, tr Tr
 		}
 		*stage.dest = got
 	}
-	current, err := runtime.Git(repo, "branch", "--show-current")
-	if err != nil || current != p.Branch || ctx.Err() != nil || fence() != nil || !runtime.Clean(repo, p.SHA) {
+	if !atHead(p.SHA) {
 		return p, fault.New("RELEASE_FINAL", "The final checkout or lease does not match the proof")
 	}
 	return p, nil

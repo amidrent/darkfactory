@@ -23,17 +23,30 @@ type Native struct {
 	Remote, AskPass, CloudProject, Trigger, Probe string
 	HealthURL                                     string `yaml:"health_url"`
 }
+
+// RemoteBinding comes from trusted per-project enrollment, not the Native
+// YAML, checkout config or a claimed visibility flag. Remote is the canonical
+// HTTPS clone URL (including .git). The observer must not follow redirects.
+type RemoteBinding struct {
+	Remote, Visibility string
+}
+
 type Pipeline struct {
 	Branch string
 	Native
 	Project, Repo string
 	Fallback      Transport
+	Binding       RemoteBinding                                        `yaml:"-" json:"-"`
+	ObserveRemote func(context.Context, string) (RemoteBinding, error) `yaml:"-" json:"-"`
 }
 
 // Publication needs the selected immutable objects, never the checkout's
 // remotes, URL rewrites, credential helpers or repo-specific Git settings.
 // A disposable bare repository shares objects without copying a source tree.
 func (p Pipeline) publication(ctx context.Context, dir string) (func(...string) ([]byte, error), error) {
+	if !p.Valid() || ctx.Err() != nil {
+		return nil, errReleaseTarget
+	}
 	objects, err := runtime.Git(p.Repo, "rev-parse", "--path-format=absolute", "--git-path", "objects")
 	if err != nil || !filepath.IsAbs(objects) {
 		return nil, book.ErrDenied
@@ -52,23 +65,46 @@ func (p Pipeline) publication(ctx context.Context, dir string) (func(...string) 
 	}, nil
 }
 
-func validSlug(name string) bool {
-	slug := strings.TrimSuffix(name, ".git")
-	return regexp.MustCompile("^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$").MatchString(slug) && !strings.Contains(slug, "..") && !strings.HasSuffix(slug, ".") && !strings.EqualFold(slug, "personal-intel") && !strings.EqualFold(slug, "moml-course")
+var (
+	githubOwner = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+	cloudID     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+)
+
+func (p Pipeline) validDestination() bool {
+	rule := publicationPolicy(p.Project)
+	if rule.branch == "" || p.Branch != rule.branch || p.Binding.Visibility != rule.visibility || p.ObserveRemote == nil {
+		return false
+	}
+	// Compare bytes, not parsed/cleaned paths. Only a single optional .git
+	// suffix is equivalent; never decode, case-fold or trim the supplied URL.
+	path, ok := strings.CutPrefix(p.Binding.Remote, "https://github.com/")
+	owner, repo, _ := strings.Cut(path, "/")
+	return ok && len(owner) <= 39 && githubOwner.MatchString(owner) && repo == p.Project+".git" &&
+		(p.Remote == p.Binding.Remote || p.Remote == strings.TrimSuffix(p.Binding.Remote, ".git"))
 }
+
+// BindPublication refuses to substitute another valid pipeline for this task.
+func (p Pipeline) BindPublication(project, repo, branch string) func(context.Context) bool {
+	if p.Project != project || p.Repo != repo || !filepath.IsAbs(repo) || filepath.Clean(repo) != repo || p.Branch != branch || !p.Valid() {
+		return nil
+	}
+	return p.remoteMatches
+}
+
+func (p Pipeline) remoteMatches(ctx context.Context) bool {
+	if !p.Valid() || ctx.Err() != nil {
+		return false
+	}
+	observed, err := p.ObserveRemote(ctx, p.Binding.Remote)
+	return err == nil && observed == p.Binding && ctx.Err() == nil
+}
+
 func (p Pipeline) Valid() bool {
-	if p.Branch != "" && p.Branch != "main" && p.Branch != "master" {
+	if !p.validDestination() {
 		return false
 	}
-	u, e := url.Parse(p.Remote)
-	if e != nil || !Allowed(p.Project) || u.Scheme != "https" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" || u.Host != "github.com" && u.Host != "gitlab.com" {
-		return false
-	}
-	parts := strings.Split(u.Path, "/")
-	if len(parts) != 3 || !regexp.MustCompile(`^[a-zA-Z0-9_-]+$`).MatchString(parts[1]) || !validSlug(parts[2]) {
-		return false
-	}
-	if p.CloudProject != "" && (!Allowed(p.CloudProject) || !Allowed(p.Trigger)) {
+	// Cloud Build identifiers select an existing observation, not a repo.
+	if (p.CloudProject != "" || p.Trigger != "") && (!cloudID.MatchString(p.CloudProject) || !cloudID.MatchString(p.Trigger)) {
 		return false
 	}
 	if p.HealthURL != "" && p.Probe != "" {
@@ -88,20 +124,39 @@ func (p Pipeline) Valid() bool {
 	port, e := strconv.Atoi(v.Port())
 	return e == nil && port > 0 && port <= 65535
 }
-func (p Pipeline) Step(parent context.Context, stage, sha string) (string, error) {
-	if !p.Valid() || !SHA.MatchString(sha) || parent.Err() != nil {
+
+// The transport never takes a user-supplied refspec, remote alias or options.
+func (p Pipeline) push(ctx context.Context, sha string, git func(...string) ([]byte, error)) (string, error) {
+	if !SHA.MatchString(sha) || !p.remoteMatches(ctx) {
+		return "", errReleaseTarget
+	}
+	ref := "refs/heads/" + p.Branch
+	if _, err := git("push", "--no-follow-tags", "--recurse-submodules=no", p.Binding.Remote, sha+":"+ref); err != nil {
 		return "", book.ErrDenied
+	}
+	b, err := git("ls-remote", "--exit-code", p.Binding.Remote, ref)
+	if err != nil || string(b) != sha+"\t"+ref+"\n" {
+		return "", book.ErrDenied
+	}
+	return sha, nil
+}
+
+func (p Pipeline) Step(parent context.Context, stage, sha string) (string, error) {
+	if !Allowed(p.Project) {
+		return "", errPrivateRelease
+	}
+	if !p.Valid() || !SHA.MatchString(sha) || parent.Err() != nil {
+		return "", errReleaseTarget
 	}
 	ctx, cancel := context.WithTimeout(parent, 15*time.Minute)
 	defer cancel()
-	if p.Branch == "" {
-		p.Branch = "main"
-	}
-	ref := "refs/heads/" + p.Branch
 	switch stage {
 	case "push":
+		if !filepath.IsAbs(p.Repo) || filepath.Clean(p.Repo) != p.Repo {
+			return "", errReleaseTarget
+		}
 		branch, err := runtime.Git(p.Repo, "symbolic-ref", "HEAD")
-		if err != nil || branch != ref || !runtime.Clean(p.Repo, sha) {
+		if err != nil || branch != "refs/heads/"+p.Branch || !runtime.Clean(p.Repo, sha) {
 			return "", book.ErrDenied
 		}
 		dir, err := os.MkdirTemp("", "df3-publish-*")
@@ -113,13 +168,15 @@ func (p Pipeline) Step(parent context.Context, stage, sha string) (string, error
 		if err != nil {
 			return "", err
 		}
-		if _, e := git("push", "--no-follow-tags", "--recurse-submodules=no", p.Remote, sha+":"+ref); e != nil {
-			return "", book.ErrDenied
+		return p.push(ctx, sha, git)
+	case "ci", "deploy", "smoke", "rollback":
+		if !p.remoteMatches(ctx) {
+			return "", errReleaseTarget
 		}
-		b, e := git("ls-remote", "--exit-code", p.Remote, ref)
-		if e != nil || strings.TrimSpace(string(b)) != sha+"\t"+ref {
-			return "", book.ErrDenied
-		}
+	default:
+		return "", errReleaseTarget
+	}
+	switch stage {
 	case "ci":
 		if p.CloudProject == "" {
 			if p.Fallback == nil {
@@ -160,40 +217,44 @@ func (p Pipeline) Step(parent context.Context, stage, sha string) (string, error
 		if p.Probe == "" && p.HealthURL == "" {
 			return p.Fallback.Step(ctx, stage, sha)
 		}
-		target := p.Probe
-		if p.HealthURL != "" {
-			target = p.HealthURL
-		}
-		cl := http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return book.ErrDenied }}
-		req, e := http.NewRequestWithContext(ctx, "GET", target, nil)
-		if e != nil {
-			return "", e
-		}
-		res, e := cl.Do(req)
-		if e != nil {
-			return "", e
-		}
-		defer res.Body.Close()
-		if p.HealthURL != "" {
-			if res.StatusCode != http.StatusOK {
-				return "", book.ErrDenied
-			}
-			return sha, nil
-		}
-		data, e := io.ReadAll(io.LimitReader(res.Body, 4097))
-		var probe struct {
-			SHA     string
-			Healthy bool
-		}
-		if e != nil || len(data) > 4096 || res.StatusCode != 200 || strict.Decode(data, &probe) != nil || !probe.Healthy || probe.SHA != sha {
-			return "", book.ErrDenied
-		}
+		return p.probe(ctx, sha, &http.Transport{DisableKeepAlives: true})
 	case "deploy", "rollback":
 		if p.Fallback == nil {
 			return "", book.ErrDenied
 		}
 		return p.Fallback.Step(ctx, stage, sha)
 	default:
+		return "", errReleaseTarget
+	}
+}
+
+func (p Pipeline) probe(ctx context.Context, sha string, transport http.RoundTripper) (string, error) {
+	target := p.Probe
+	if p.HealthURL != "" {
+		target = p.HealthURL
+	}
+	cl := http.Client{Timeout: 10 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return book.ErrDenied }}
+	req, err := http.NewRequestWithContext(ctx, "GET", target, nil)
+	if err != nil {
+		return "", err
+	}
+	res, err := cl.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return "", book.ErrDenied
+	}
+	if p.HealthURL != "" {
+		return sha, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(res.Body, 4097))
+	var probe struct {
+		SHA     string
+		Healthy bool
+	}
+	if err != nil || len(data) > 4096 || strict.Decode(data, &probe) != nil || !probe.Healthy || probe.SHA != sha {
 		return "", book.ErrDenied
 	}
 	return sha, nil

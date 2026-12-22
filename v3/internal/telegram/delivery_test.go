@@ -19,14 +19,23 @@ func testForum(t *testing.T) Bridge {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { b.Close() })
-	cfg := Config{Owner: 2, Chat: -3, Intake: 4, NeedsYou: 5, Cockpit: 6, Shipped: 7, Alerts: 8, Project: "index", TopicProjects: map[int64]string{11: "beta"}, CommitBases: map[string]string{"index": "https://git.example.org/group/project/commit/"}}
+	// The polling fixture uses index for local intake only, without a commit link.
+	cfg := Config{Owner: 2, Chat: -3, Intake: 4, NeedsYou: 5, Cockpit: 6, Shipped: 7, Alerts: 8, Project: "index", TopicProjects: map[int64]string{11: "beta"}}
 	return Bridge{botID: "1", Config: cfg, B: b}
 }
 
-func TestPanelRestart(t *testing.T) {
+func deliveryForum(t *testing.T) Bridge {
+	t.Helper()
 	c := testForum(t)
+	c.Project = "agent-catalog"
+	c.CommitBases = map[string]string{c.Project: "https://git.example.org/group/agent-catalog/commit/"}
+	return c
+}
+
+func TestPanelRestart(t *testing.T) {
+	c := deliveryForum(t)
 	if err := c.B.Change(1, "enroll", func(x *book.Tx) error {
-		x.Put(book.Project{ID: "index"})
+		x.Put(book.Project{ID: c.Project})
 		x.Put(book.Project{ID: "beta"})
 		return nil
 	}); err != nil {
@@ -41,7 +50,7 @@ func TestPanelRestart(t *testing.T) {
 		}
 		switch m {
 		case "sendMessage":
-			if payload["message_thread_id"] != c.Cockpit || !strings.Contains(payload["text"].(string), "[beta]") || !strings.Contains(payload["text"].(string), "[index]") {
+			if payload["message_thread_id"] != c.Cockpit || !strings.Contains(payload["text"].(string), "[beta]") || !strings.Contains(payload["text"].(string), "[agent-catalog]") {
 				t.Fatal("expected one combined panel")
 			}
 			return json.RawMessage(`{"message_id":23}`), nil
@@ -98,13 +107,21 @@ func TestPanelRestart(t *testing.T) {
 }
 
 func TestTopicAndLinkPolicy(t *testing.T) {
-	c := testForum(t)
+	c := deliveryForum(t)
 	if !c.Valid() {
 		t.Fatal("valid")
 	}
+	for _, project := range []string{"demo", "lab", "index", "personal-intel", "optimization", "moml-course", "unlisted"} {
+		bad := c
+		bad.Project = project
+		bad.CommitBases = map[string]string{project: c.CommitBases[c.Project]}
+		if bad.Valid() {
+			t.Fatalf("commit link for %q", project)
+		}
+	}
 	for _, base := range []string{"http://host/path", "https://user@host/path", "https://host/../path", "https://host/path?auth=abc", "https://host/path#fragment"} {
 		bad := c
-		bad.CommitBases = map[string]string{"index": base}
+		bad.CommitBases = map[string]string{c.Project: base}
 		if bad.Valid() {
 			t.Fatal("unsafe link")
 		}
@@ -117,7 +134,7 @@ func TestTopicAndLinkPolicy(t *testing.T) {
 		}
 	}
 	if err := c.B.Change(1, "enroll", func(x *book.Tx) error {
-		for _, id := range []string{"index", "beta"} {
+		for _, id := range []string{c.Project, "beta"} {
 			x.Put(book.Project{ID: id})
 		}
 		return nil
@@ -125,7 +142,7 @@ func TestTopicAndLinkPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, u := range []Update{
-		{Chat: c.Chat, Owner: c.Owner, ID: 1, Topic: 11, Text: "[index] change route"},
+		{Chat: c.Chat, Owner: c.Owner, ID: 1, Topic: 11, Text: "[agent-catalog] change route"},
 		{Chat: c.Chat, Owner: 3, ID: 1, Topic: 11, Text: "forged"},
 		{Chat: c.Chat, Owner: c.Owner, ID: 1, Topic: 12, Text: "unknown"},
 	} {
@@ -144,7 +161,7 @@ func TestTopicAndLinkPolicy(t *testing.T) {
 }
 
 func TestShippedAndPreviews(t *testing.T) {
-	c := testForum(t)
+	c := deliveryForum(t)
 	if err := demo.Seed(c.B); err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +175,7 @@ func TestShippedAndPreviews(t *testing.T) {
 			continue
 		}
 		found = true
-		for _, part := range []string{"[index]", "39acafe ·", "L2", "smoke", "https://git.example.org/group/project/commit/39acafe"} {
+		for _, part := range []string{"[agent-catalog]", "39acafe ·", "L2", "smoke", "https://git.example.org/group/agent-catalog/commit/39acafe"} {
 			if !strings.Contains(p.Text, part) {
 				t.Fatalf("missing %s", part)
 			}

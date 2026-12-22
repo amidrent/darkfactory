@@ -1,49 +1,75 @@
-package release_test
+package release
 
 import (
-	"context"
-	"df3/internal/release"
+	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 )
 
-type smokeHook struct{ calls int }
-
-func (h *smokeHook) Step(_ context.Context, stage, sha string) (string, error) {
-	if stage == "smoke" {
-		h.calls++
-	}
-	return sha, nil
+// Exercise the HTTP client and response checks without opening any sockets.
+type probeResponse struct {
+	t    *testing.T
+	url  string
+	code int
+	body string
 }
+
+func (r probeResponse) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method != http.MethodGet || req.URL.String() != r.url {
+		r.t.Fatalf("unexpected probe: %s %s", req.Method, req.URL)
+	}
+	h := make(http.Header)
+	if r.code == http.StatusFound {
+		h.Set("Location", "https://redirect.invalid/")
+	}
+	return &http.Response{StatusCode: r.code, Header: h, Body: io.NopCloser(strings.NewReader(r.body))}, nil
+}
+
+func TestLocksAndProbe(t *testing.T) {
+	p, _ := testPipeline(t, publishingProject, "main", "public")
+	p.Fallback = nil
+	p.Probe = "http://127.0.0.1:8080/version"
+	if !p.Valid() {
+		t.Fatal("enrolled version probe")
+	}
+	sha := strings.Repeat("a", 40)
+	for _, healthy := range []string{`"healthy":true`, `"healthy":false,"HEALTHY":true`, `"healthy":true,"healthy":true`} {
+		body := `{"sha":"` + sha + `",` + healthy + `}`
+		got, err := p.probe(t.Context(), sha, probeResponse{t, p.Probe, http.StatusOK, body})
+		if (got == sha && err == nil) != (healthy == `"healthy":true`) {
+			t.Fatal("smoke", healthy, err)
+		}
+	}
+	p.Probe = "http://invalid/version"
+	if p.Valid() {
+		t.Fatal("unsafe origin")
+	}
+}
+
 func TestExplicitRepoAndHealth(t *testing.T) {
+	p, spy := testPipeline(t, publishingProject, "main", "public")
+	p.Fallback = nil
+	p.HealthURL = "http://127.0.0.1:8080/health/ready"
+	if !p.Valid() {
+		t.Fatal("enrolled health probe")
+	}
+	sha := strings.Repeat("b", 40)
 	for _, code := range []int{http.StatusOK, http.StatusNoContent, http.StatusFound, http.StatusBadGateway} {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(code) }))
-		p := release.Pipeline{Project: "lab", Native: release.Native{Remote: "https://github.com/example/research-platform.git", HealthURL: srv.URL + "/health/ready"}}
-		sha := strings.Repeat("b", 40)
-		got, e := p.Step(t.Context(), "smoke", sha)
-		srv.Close()
-		if (got == sha && e == nil) != (code == 200) {
-			t.Fatal(code)
+		got, err := p.probe(t.Context(), sha, probeResponse{t, p.HealthURL, code, ""})
+		if (got == sha && err == nil) != (code == http.StatusOK) {
+			t.Fatal(code, err)
 		}
-		for _, bad := range []string{"http://localhost:80", "http://127.0.0.1:80/../private", "https://example.invalid", "http://127.0.0.1:80/x?foo", "http://[::1]:80"} {
-			p.HealthURL = bad
-			if p.Valid() {
-				t.Fatal(bad)
-			}
+	}
+	for _, bad := range []string{"http://localhost:80", "http://127.0.0.1:80/../private", "https://example.invalid", "http://127.0.0.1:80/x?foo", "http://[::1]:80"} {
+		p.HealthURL = bad
+		if p.Valid() {
+			t.Fatal(bad)
 		}
-		p.HealthURL = ""
-		h := &smokeHook{}
-		p.Fallback = h
-		if got, err := p.Step(t.Context(), "smoke", sha); got != sha || err != nil || h.calls != 1 {
-			t.Fatal("smoke hook")
-		}
-		for _, slug := range []string{"personal-intel", "MOML-course", "..", "a/b", "untrusted?branch=main"} {
-			p.Remote = "https://github.com/example/" + slug + ".git"
-			if p.Valid() {
-				t.Fatal(slug)
-			}
-		}
+	}
+	p.HealthURL = ""
+	p.Fallback = spy
+	if got, err := p.Step(t.Context(), "smoke", sha); got != sha || err != nil || len(spy.stages) != 1 || spy.stages[0] != "smoke" {
+		t.Fatal("smoke hook", spy.stages, err)
 	}
 }

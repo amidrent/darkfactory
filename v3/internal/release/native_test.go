@@ -4,37 +4,24 @@ import (
 	"df3/internal/book"
 	"df3/internal/demo"
 	"df3/internal/release"
-	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func TestLocksAndProbe(t *testing.T) {
-	for _, v := range []string{"personal-intel", "moml-course", "Personal-intel", "../public", "moml-course/"} {
-		if release.Allowed(v) {
-			t.Fatal("private alias")
+func TestPublicationIDsAreExact(t *testing.T) {
+	for _, id := range []string{"darkfactory", "agent-catalog", "bsu-cabinet-skill", "lh-interview-coach", "hilbert-agent", "music-restoration", "autoresearcher", "armwrestling-world-model"} {
+		if !release.Allowed(id) {
+			t.Fatalf("missing enrollment %q", id)
 		}
-	}
-	sha := strings.Repeat("a", 40)
-	for _, healthy := range []string{`"healthy":true`, `"healthy":false,"HEALTHY":true`, `"healthy":true,"healthy":true`} {
-		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"sha":"` + sha + `",` + healthy + `}`)) }))
-		p := release.Pipeline{Project: "lab", Native: release.Native{Remote: "https://github.com/sample/lab.git", Probe: s.URL + "/version"}}
-		got, e := p.Step(t.Context(), "smoke", sha)
-		s.Close()
-		if (got == sha && e == nil) != (healthy == `"healthy":true`) {
-			t.Fatal("smoke")
-		}
-		if _, e = p.Step(t.Context(), "force", sha); e == nil {
-			t.Fatal("unsafe action")
-		}
-		p.Probe = "http://invalid/version"
-		if p.Valid() {
-			t.Fatal("unsafe origin")
+		for _, alias := range []string{strings.ToUpper(id), " " + id, id + "\n", id + ".git", id + "/", "../" + id, id + "-fork"} {
+			if release.Allowed(alias) {
+				t.Fatalf("accepted alias %q", alias)
+			}
 		}
 	}
 }
+
 func TestEvidence(t *testing.T) {
 	b, e := book.Open(filepath.Join(t.TempDir(), "data", "book.db"))
 	if e != nil {
@@ -44,11 +31,26 @@ func TestEvidence(t *testing.T) {
 	if e = demo.Seed(b); e != nil {
 		t.Fatal(e)
 	}
-	s, _ := b.View(0)
+	s, err := b.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	p := s.Proofs["P1"]
-	if !release.Verified(s, p) {
+	task := s.Tasks[p.Task]
+	if task.Project != "agent-catalog" || !release.Verified(s, p) {
 		t.Fatal("positive control")
 	}
+	request := s.Requests[task.Request]
+	for _, id := range []string{"demo", "lab", "index", "sound", "atlas", "personal-intel", "Personal-intel", "optimization", "moml-course", "moml-course/", "../public", "unlisted"} {
+		other, intake := task, request
+		other.Project, intake.Project = id, id
+		s.Tasks[p.Task], s.Requests[task.Request] = other, intake
+		s.Projects[id] = book.Project{ID: id, Push: true}
+		if release.Allowed(id) || !release.Green(s, p) || release.Verified(s, p) {
+			t.Fatalf("local proof must not publish %q", id)
+		}
+	}
+	s.Tasks[p.Task], s.Requests[task.Request] = task, request
 	q := s.Runs[p.L2]
 	q.Family = s.Runs[p.Worker].Family
 	s.Runs[p.L2] = q

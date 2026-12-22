@@ -36,7 +36,7 @@ func TestForum(t *testing.T) {
 	if e = demo.Seed(b); e != nil {
 		t.Fatal(e)
 	}
-	c := Bridge{Config: Config{Owner: 1, Chat: -1, Intake: 2, Cockpit: 3, Alerts: 4, NeedsYou: 5, Shipped: 6, Project: "index"}, B: b, Transcribe: func(context.Context, string) (string, error) { return "speech", nil }}
+	c := Bridge{Config: Config{Owner: 1, Chat: -1, Intake: 2, Cockpit: 3, Alerts: 4, NeedsYou: 5, Shipped: 6, Project: "agent-catalog"}, B: b, Transcribe: func(context.Context, string) (string, error) { return "speech", nil }}
 	posts, after, e := c.Posts(0)
 	if e != nil {
 		t.Fatal(e)
@@ -48,11 +48,11 @@ func TestForum(t *testing.T) {
 		if p.Topic == 5 {
 			cb = p.Buttons[0].Data
 		}
-		if p.Topic == 6 && !strings.Contains(p.Text, "39acafe ·") {
-			t.Fatal("short proof")
+		if p.Topic == 6 && (p.Fact != "proof:P1" || !strings.HasPrefix(p.Text, "[agent-catalog] ") || !strings.Contains(p.Text, "39acafe ·")) {
+			t.Fatal("wrong shipment", p)
 		}
 	}
-	if len(seen) != 4 || cb == "" {
+	if len(seen) != 4 || !seen[6] || cb == "" {
 		t.Fatal(seen)
 	}
 	if posts, _, _ := c.Posts(after); len(posts) > 0 {
@@ -74,7 +74,7 @@ func TestForum(t *testing.T) {
 		t.Fatal("replay")
 	}
 	s, _ := b.View(0)
-	if len(s.Requests) != 5 || len(s.Decisions) != 2 || s.Requests["R5"].Raw != "speech" {
+	if len(s.Requests) != 5 || len(s.Decisions) != 2 || s.Requests["R5"].Project != c.Project || s.Requests["R5"].Raw != "speech" {
 		t.Fatal("intake")
 	}
 	u.Owner = 2

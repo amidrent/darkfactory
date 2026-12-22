@@ -33,6 +33,33 @@ type profileHarness struct {
 	trace           []string
 }
 
+// All M1-10 publishers use the same disposable, file-only bare remote. Bind
+// the two fixture enrollments explicitly; a generic Step hook cannot publish.
+func (b *bareRemoteTransport) BindPublication(project, repo, branch string) func(context.Context) bool {
+	if b == nil || b.repo != repo || b.branch != branch || !filepath.IsAbs(b.bareRemote) {
+		return nil
+	}
+	if !(project == enrolledProject && branch == "main" || project == "music-restoration" && branch == "master") {
+		return nil
+	}
+	return func(ctx context.Context) bool {
+		ref, err := localBareGit(b.bareRemote, "symbolic-ref", "HEAD")
+		return ctx.Err() == nil && err == nil && ref == "refs/heads/"+branch
+	}
+}
+
+func (h *profileHarness) BindPublication(project, repo, branch string) func(context.Context) bool {
+	return h.remote.BindPublication(project, repo, branch)
+}
+
+func (l *lab) BindPublication(project, repo, branch string) func(context.Context) bool {
+	return l.remote.BindPublication(project, repo, branch)
+}
+
+func (m *mergeRig) BindPublication(project, repo, branch string) func(context.Context) bool {
+	return m.remote.BindPublication(project, repo, branch)
+}
+
 func (h *profileHarness) Step(_ context.Context, stage, sha string) (string, error) {
 	h.Lock()
 	defer h.Unlock()
@@ -399,6 +426,29 @@ func TestCriticJobRedactedAfterReworkFeedback(t *testing.T) {
 	}
 }
 
+func TestProfilePublicationAuthority(t *testing.T) {
+	root, base, b := setupProfileEnv(t, true)
+	h := &profileHarness{}
+	e := makeProfileEngine(root, base, b, h, true)
+	if err := e.Validate(); err != nil || e.Project != "agent-catalog" || !release.Allowed(e.Project) {
+		t.Fatalf("publishing profile %q: %v", e.Project, err)
+	}
+	for _, project := range []string{"demo", "lab", "index", "personal-intel", "optimization", "moml-course", "unlisted"} {
+		e.Project = project
+		e.Publish, e.LocalMerge = true, false
+		if err := e.Validate(); !strings.HasPrefix(fault.Text(err, ""), "PROJECT_PUBLISH · ") {
+			t.Fatalf("publication policy for %q: %v", project, err)
+		}
+		e.Publish, e.LocalMerge = false, true
+		if err := e.Validate(); !strings.HasPrefix(fault.Text(err, ""), "PROJECT_LOCAL_MERGE · ") {
+			t.Fatalf("local merge policy for %q: %v", project, err)
+		}
+	}
+	if len(h.trace) != 0 {
+		t.Fatalf("validation invoked transport: %v", h.trace)
+	}
+}
+
 func TestProfileHardenedMandatoryOwnerConfirmAndStrictScope(t *testing.T) {
 	root, base, b := setupProfileEnv(t, true)
 	h := &profileHarness{editFile: "src/secure.go"}
@@ -455,8 +505,12 @@ func TestProfileHardenedMandatoryOwnerConfirmAndStrictScope(t *testing.T) {
 	if !slices.Equal(h.trace, []string{"push", "ci", "deploy", "smoke"}) {
 		t.Fatalf("expected full release after confirmation, got %v", h.trace)
 	}
-	if s.Requests["R1"].Status != "done" || !release.Verified(s, s.Proofs["P1"]) {
-		t.Fatalf("hardened release not verified in book: req=%+v proof=%+v", s.Requests["R1"], s.Proofs["P1"])
+	proof := s.Proofs["P1"]
+	if s.Requests["R1"].Status != "done" || proof.Task != q.Task || proof.SHA != q.SHA || !release.Verified(s, proof) {
+		t.Fatalf("hardened release not verified in book: req=%+v proof=%+v", s.Requests["R1"], proof)
+	}
+	if head, err := localBareGit(h.remote.bareRemote, "rev-parse", "refs/heads/main"); err != nil || head != proof.SHA {
+		t.Fatalf("remote after confirmation: head=%q want=%q err=%v", head, proof.SHA, err)
 	}
 }
 
@@ -798,6 +852,9 @@ func TestPostCutoverRecoveryTaskNotDeadlocked(t *testing.T) {
 		t.Fatalf("work(T01) failed: %v", err)
 	}
 	s, _ := b.View(0)
+	if e.Project != enrolledProject || !s.Projects[e.Project].Push || s.SpecReviews["SR1"].Project != e.Project || s.Requests["R1"].Project != e.Project || s.Tasks["T01"].Project != e.Project {
+		t.Fatal("recovery parent lost its enrolled project binding")
+	}
 	t02 := s.Tasks["T02"]
 	if t02.ID != "T02" || t02.Project != enrolledProject || t02.Role != "recovery" || t02.Parent != "T01" || t02.Status != "queued" {
 		t.Fatalf("expected queued recovery task T02 for failed T01, got %+v", t02)
