@@ -38,11 +38,20 @@ func BookStorePath(b *book.Book) (string, error) {
 // CheckQuotaBook rejects a borrowed writer from another Book directory or
 // migration, even if the caller enrolled exactly the same seats there.
 func (s *Store) CheckQuotaBook(b *book.Book) error {
-	path, err := BookStorePath(b)
+	if b == nil {
+		return book.ErrDenied
+	}
+	state, err := b.View(0)
 	if err != nil {
 		return err
 	}
-	state, err := b.View(0)
+	return s.CheckQuotaBookState(b, state)
+}
+
+// CheckQuotaBookState verifies the same identity and generation against an
+// already verified Book snapshot, without a second Book read.
+func (s *Store) CheckQuotaBookState(b *book.Book, state book.State) error {
+	path, err := BookStorePath(b)
 	if err != nil {
 		return err
 	}

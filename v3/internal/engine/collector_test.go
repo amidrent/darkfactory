@@ -1625,6 +1625,93 @@ func TestQuotaRunnerRefreshMigratedGeneration(t *testing.T) {
 		}
 	})
 
+	t.Run("book_maintenance_journal_fatal", func(t *testing.T) {
+		root := t.TempDir()
+		b := openCollectorTestBook(t, root)
+		addValidMigrationReceipt(t, b, strings.Repeat("a", 64))
+		file := filepath.Join(root, "probe")
+		if err := os.WriteFile(file, []byte("58"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		q := &quotaRunner{book: b, probes: map[string]Probe{"codex": {File: file}}, seats: []runtime.Seat{agentA}, degradedState: new(atomic.Bool)}
+		if err := q.refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		q.close()
+		bookPath := filepath.Join(root, "private", "book.db")
+		if err := os.WriteFile(bookPath+".migration", []byte(`{"phase":"maintenance"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := book.Open(bookPath); !errors.Is(err, book.ErrMaintenance) {
+			t.Fatalf("migration journal did not fence Book open: %v", err)
+		}
+		b.Close()
+		if err := q.refresh(t.Context()); err == nil {
+			t.Fatal("durable Book maintenance error was swallowed as advisory degradation")
+		}
+		if q.degradedState.Load() {
+			t.Fatal("durable Book maintenance error marked quota telemetry degraded")
+		}
+	})
+
+	t.Run("generation_change_fails_closed_and_handover", func(t *testing.T) {
+		root := t.TempDir()
+		b := openCollectorTestBook(t, root)
+		file := filepath.Join(root, "probe")
+		if err := os.WriteFile(file, []byte("44"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		q := &quotaRunner{book: b, probes: map[string]Probe{"codex": {File: file}}, seats: []runtime.Seat{agentA}, degradedState: new(atomic.Bool)}
+		if err := q.refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if q.store == nil {
+			t.Fatal("quotaRunner did not open the pre-migration store")
+		}
+		path, err := telemetry.BookStorePath(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		generation := strings.Repeat("a", 64)
+		addValidMigrationReceipt(t, b, generation)
+		afterReceipt := dispatchState(t, b)
+		if err := q.refresh(t.Context()); err != nil {
+			t.Fatalf("generation mismatch should degrade to empty quota, got %v", err)
+		}
+		if q.store != nil {
+			t.Fatal("stale-generation quota store remained open")
+		}
+		if !q.degradedState.Load() {
+			t.Fatal("generation change did not fail closed")
+		}
+		if state := dispatchState(t, b); state.Seq != afterReceipt.Seq || state.Last != afterReceipt.Last {
+			t.Fatal("stale-generation refresh wrote Book")
+		}
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			if err := os.Remove(path + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(file, []byte("63"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := q.refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer q.close()
+		if q.store == nil {
+			t.Fatal("quota store did not reopen after generation handover")
+		}
+		state := dispatchState(t, b)
+		if q.store.ForBook(state) == nil {
+			t.Fatal("handover quota store is not pinned to the migrated generation")
+		}
+		if q.degradedState.Load() {
+			t.Fatal("quota telemetry remained degraded after generation handover")
+		}
+		checkQuotaStore(t, b, map[runtime.Seat]int{agentA: 63})
+	})
+
 	t.Run("telemetry_error_advisory", func(t *testing.T) {
 		root := t.TempDir()
 		b := openCollectorTestBook(t, root)

@@ -105,6 +105,109 @@ func TestRoutingQuotaMigratedGeneration(t *testing.T) {
 			}
 		})
 	}
+	t.Run("cross_generation_mac_replay_rejected", func(t *testing.T) {
+		root := t.TempDir()
+		b := migratedQuotaBook(t, root, generation)
+		path, err := BookStorePath(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store, err := OpenStore(path, generation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pct := 47
+		if err := store.ReplaceQuota(t.Context(), map[runtime.Seat]QuotaObservation{
+			seat: {AtMs: now, Remaining: &pct},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		key, err := quotaKey(filepath.Dir(path), false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clear(key)
+		// A valid row under the empty generation cannot be replayed into a
+		// migrated store because the generation is bound into the MAC.
+		row := SubscriptionRow{Seat: id, AtMs: now, Remaining: &pct, Status: "observed"}
+		replay := quotaMAC(key, "", seat, row)
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`UPDATE subscriptions SET mac=? WHERE seat=?`, replay, id); err != nil {
+			db.Close()
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		state, err := b.View(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := RoutingQuota(t.Context(), b, state, []runtime.Seat{seat}, now, 900_000, nil); len(got) != 0 {
+			t.Fatalf("routing accepted cross-generation MAC replay: %v", got)
+		}
+	})
+
+}
+
+func TestCheckQuotaBookStateGeneration(t *testing.T) {
+	generation := strings.Repeat("a", 64)
+	t.Run("stale_store_rejected", func(t *testing.T) {
+		root := t.TempDir()
+		b := migratedQuotaBook(t, root, generation)
+		path, err := BookStorePath(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store, err := OpenStore(path, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		state, err := b.View(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CheckQuotaBook(b); !errors.Is(err, ErrGeneration) {
+			t.Fatalf("CheckQuotaBook accepted stale generation: %v", err)
+		}
+		if err := store.CheckQuotaBookState(b, state); !errors.Is(err, ErrGeneration) {
+			t.Fatalf("CheckQuotaBookState accepted stale generation: %v", err)
+		}
+	})
+	t.Run("pinned_store_uses_supplied_state", func(t *testing.T) {
+		root := t.TempDir()
+		b := migratedQuotaBook(t, root, generation)
+		path, err := BookStorePath(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store, err := OpenStore(path, generation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		state, err := b.View(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CheckQuotaBook(b); err != nil {
+			t.Fatalf("CheckQuotaBook rejected pinned generation: %v", err)
+		}
+		if err := store.CheckQuotaBookState(b, state); err != nil {
+			t.Fatalf("CheckQuotaBookState rejected pinned generation: %v", err)
+		}
+		// The supplied state, not a second b.View(0), decides the generation.
+		if err := store.CheckQuotaBookState(b, book.State{}); !errors.Is(err, ErrGeneration) {
+			t.Fatalf("CheckQuotaBookState ignored supplied state: %v", err)
+		}
+	})
 }
 
 func TestRoutingQuotaUnmigratedGeneration(t *testing.T) {

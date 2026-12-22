@@ -505,7 +505,7 @@ func (c Collector) Refresh(ctx context.Context) error {
 		}
 		return telemetry.ErrGeneration
 	}
-	if err := c.Telemetry.CheckQuotaBook(c.Book); err != nil {
+	if err := c.Telemetry.CheckQuotaBookState(c.Book, state); err != nil {
 		if _, pathErr := telemetry.BookStorePath(c.Book); pathErr != nil {
 			return &quotaRefreshBookError{pathErr}
 		}
