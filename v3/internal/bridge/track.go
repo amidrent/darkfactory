@@ -2,12 +2,18 @@ package bridge
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 
 	"df3/internal/book"
 	"df3/internal/fault"
@@ -18,9 +24,11 @@ import (
 // One immutable v1 host grant per bridge. Only the intersection of the private
 // grant and the controller's fleet is eligible for admission to the live Book.
 type trackGrant struct {
-	reporter *tracking.Reporter
-	projects map[string]bool
-	writer   chan struct{}
+	reporter      *tracking.Reporter
+	reporterID    string
+	verifyCircuit func([]byte, string) bool
+	projects      map[string]bool
+	writer        chan struct{}
 }
 
 // EnableTracking must be called before serving. LoadReporter owns the private
@@ -38,8 +46,8 @@ func (s *Server) EnableTracking(keyFile string, fleet []string) error {
 	}
 	f := os.NewFile(uintptr(fd), keyFile)
 	defer f.Close()
-	reporter := loadTrackReporter(f, s.Token)
-	if reporter == nil {
+	grant := loadTrackReporter(f, s.Token)
+	if grant == nil {
 		return invalid
 	}
 	projects := make(map[string]bool, len(fleet))
@@ -48,20 +56,22 @@ func (s *Server) EnableTracking(keyFile string, fleet []string) error {
 		if _, seen := projects[id]; seen || !projectIDRe.MatchString(id) {
 			return invalid
 		}
-		projects[id] = reporter.Allows(id)
+		projects[id] = grant.reporter.Allows(id)
 		overlap = overlap || projects[id]
 	}
 	if !overlap {
 		return invalid
 	}
-	s.track = &trackGrant{reporter: reporter, projects: projects, writer: make(chan struct{}, 1)}
+	grant.projects, grant.writer = projects, make(chan struct{}, 1)
+	s.track = grant
 	return nil
 }
 
 // Reporter exposes transport authorization but not its two host secrets.
 // Pin the private file across LoadReporter and the additional operator-key
-// separation check. Refuse concurrent rotation; never keep a second key copy.
-func loadTrackReporter(f *os.File, operator string) *tracking.Reporter {
+// separation check. Bind the circuit verifier to that same snapshot: the
+// start/finish verifier intentionally accepts no other phases.
+func loadTrackReporter(f *os.File, operator string) *trackGrant {
 	var st unix.Stat_t
 	if unix.Fstat(int(f.Fd()), &st) != nil || st.Mode != unix.S_IFREG|0600 || st.Nlink != 1 || st.Uid != uint32(os.Geteuid()) || st.Size < 1 || st.Size > tracking.MaxInput {
 		return nil
@@ -77,6 +87,7 @@ func loadTrackReporter(f *os.File, operator string) *tracking.Reporter {
 		return nil
 	}
 	var keys struct {
+		ID        string `json:"reporter_id"`
 		Transport string `json:"bearer"`
 		Signing   string `json:"signing_key"`
 		Usage     string `json:"usage_key"`
@@ -85,7 +96,103 @@ func loadTrackReporter(f *os.File, operator string) *tracking.Reporter {
 		subtle.ConstantTimeCompare([]byte(operator), []byte(keys.Signing)) == 1 || subtle.ConstantTimeCompare([]byte(operator), []byte(keys.Usage)) == 1 {
 		return nil
 	}
-	return reporter
+	// Capture only the signing material, never the transport/usage keys.
+	// Keep the verifier opaque even to diagnostic formatting of trackGrant.
+	signing := []byte(keys.Signing)
+	return &trackGrant{reporter: reporter, reporterID: keys.ID, verifyCircuit: func(unsigned []byte, signature string) bool {
+		mac := hmac.New(sha256.New, signing)
+		mac.Write(unsigned)
+		return hmac.Equal([]byte(signature), []byte(hex.EncodeToString(mac.Sum(nil))))
+	}}
+}
+
+type trackMutation interface {
+	Project() string
+	Phase() string
+	Apply(*book.Tx) (tracking.Ack, error)
+}
+
+const circuitThreshold = 3
+
+var opaqueID = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+type circuitRecord struct {
+	ID        string `json:"id"`
+	ProjectID string `json:"project"`
+	TrackID   string `json:"track_id"`
+	Attempts  int    `json:"attempts"`
+}
+
+func (c circuitRecord) Project() string { return c.ProjectID }
+func (c circuitRecord) Phase() string   { return "circuit" }
+
+// readStrictJSON has rejected duplicate fields at all levels. v2 rejects
+// unknown and case-aliased fields; every field is required and nonzero.
+func (g *trackGrant) verify(raw, phase []byte) (trackMutation, error) {
+	var name string
+	if json.Unmarshal(phase, &name) != nil || name != "circuit" {
+		return g.reporter.Verify(raw)
+	}
+	var e struct {
+		Version     int           `json:"version"`
+		Phase       string        `json:"phase"`
+		ReporterID  string        `json:"reporter_id"`
+		Record      circuitRecord `json:"record"`
+		Attestation string        `json:"attestation,omitempty"`
+	}
+	if jsonv2.Unmarshal(raw, &e, jsonv2.RejectUnknownMembers(true)) != nil || e.Version != 1 || e.Phase != name ||
+		e.ReporterID != g.reporterID || !g.reporter.Allows(e.Record.ProjectID) || e.Record.Attempts != circuitThreshold ||
+		!opaqueID.MatchString(e.Record.ID) || !opaqueID.MatchString(e.Record.TrackID) {
+		return nil, book.ErrTrackInvalid
+	}
+	sig := e.Attestation
+	e.Attestation = ""
+	unsigned, err := json.Marshal(e)
+	if err != nil || (*jsontext.Value)(&unsigned).Canonicalize(jsontext.CanonicalizeRawInts(false)) != nil {
+		return nil, book.ErrTrackInvalid
+	}
+	if !g.verifyCircuit(unsigned, sig) {
+		return nil, book.ErrTrackInvalid
+	}
+	return e.Record, nil
+}
+
+// Attempts is not evidence. Walk the immutable parent links in the same
+// transaction as the signal. Neither a caller's item ID nor a task/decision
+// enters the Book. Missing outbox predecessors can be retried in order.
+func (c circuitRecord) Apply(tx *book.Tx) (tracking.Ack, error) {
+	id := "circuit:" + c.ID
+	ack := tracking.Ack{ID: c.ID, Phase: c.Phase(), Status: "reported"}
+	prior, exists := tx.Signals[id]
+	if exists && (prior.ID != id || prior.Kind != "circuit" || prior.Ref != c.TrackID || tx.TrackRuns[c.TrackID].Project != c.ProjectID) {
+		return tracking.Ack{}, book.ErrTrackConflict
+	}
+	leaf := c.TrackID
+	var childStart int64
+	for range circuitThreshold {
+		if leaf == "" {
+			return tracking.Ack{}, book.ErrTrackInvalid
+		}
+		run, ok := tx.TrackRuns[leaf]
+		if !ok || run.Project == c.ProjectID && run.Status == book.TrackStatusRunning {
+			return tracking.Ack{}, book.ErrTrackOrder
+		}
+		if run.Project != c.ProjectID || run.Status != book.TrackStatusInfraFailed || childStart != 0 && run.End > childStart {
+			return tracking.Ack{}, book.ErrTrackInvalid
+		}
+		childStart, leaf = run.Start, run.ParentID
+	}
+	if exists {
+		ack.Duplicate = true
+		return ack, nil
+	}
+	for _, sig := range tx.Signals {
+		if sig.Kind == "circuit" && sig.Ref == c.TrackID {
+			return tracking.Ack{}, book.ErrTrackConflict
+		}
+	}
+	tx.Put(book.Signal{ID: id, Kind: "circuit", Ref: c.TrackID, At: tx.At})
+	return ack, nil
 }
 
 func (s Server) handleTrack(w http.ResponseWriter, r *http.Request) {
@@ -120,7 +227,7 @@ func (s Server) handleTrack(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, book.ErrTrackInvalid.Error())
 		return
 	}
-	record, err := s.track.reporter.Verify(raw)
+	record, err := s.track.verify(raw, fields["phase"])
 	if err != nil {
 		// Verify intentionally collapses invalid signatures, measurements and
 		// schema errors. A declared out-of-scope project is a grant denial.
@@ -160,7 +267,7 @@ func (s Server) handleTrack(w http.ResponseWriter, r *http.Request) {
 // Change has no context parameter. Bound the HTTP wait and allow at most one
 // blocked writer per grant. Recheck cancellation and the maintenance fence
 // inside the writer lock; a lost post-commit ack is safe to replay.
-func (s Server) commitTrack(parent context.Context, record tracking.Record) (tracking.Ack, error) {
+func (s Server) commitTrack(parent context.Context, record trackMutation) (tracking.Ack, error) {
 	ctx, cancel := context.WithTimeout(parent, tracking.Timeout)
 	defer cancel()
 	select {

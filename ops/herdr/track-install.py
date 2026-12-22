@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import stat
 import subprocess
 import sys
@@ -25,7 +26,7 @@ PINS = {
 # Bind reviewed adapter bytes too, including when Git materializes the source
 # worktree with a group-writable umask. Refresh with each reviewed adapter change.
 ADAPTERS = {
-    'track-hook.py': 'f61ad5e63748b6128ab3be988088fc859ecba2dbf96a712af53cad11d33f3e01',
+    'track-hook.py': '4acff1821d1d13774ebfe6a4caacafe975bdbb2224a7ccfc60fe6d0ec5c030eb',
     'track-run.sh': '6166cf906431904b2b54bd121d20fbd54f6b3fd2cce25dec66048e0341298aac',
 }
 
@@ -42,13 +43,125 @@ def patch(text, edits):
     return text
 
 
-def launcher(text):
+def circuits(text):
+    # Remove the obsolete transport (including its injected test runner), not
+    # just its default path. The pinned upstream still owns the threshold,
+    # retry counting, pending file and both locks.
+    for start, end, replacement in [
+        ('def _parse_df_items_error(', '@contextlib.contextmanager\ndef escalations_lock(', ''),
+        ('def flush_pending_escalations(', 'def find_worker_record(',
+         'def flush_pending_escalations(state_dir=None):\n    return tracker.flush(worker_state_dir(state_dir))\n\n\n'),
+        ('        # 4. Circuit breaker trips', '        for idx in (2, 3):',
+         '        # Preserve legacy pending entries even without a track mapping.\n'),
+        ('            finalize_worker_launch(state_dir, wid_i,', '        # 4th launch MUST',
+         '            finalize_worker_launch(state_dir, wid_i, success=False)\n'),
+        ('        # Flush #1: version_conflict', '        # Reset circuit via worker abandon',
+         '''        for _ in range(2):
+            summary = flush_pending_escalations(state_dir)
+            assert summary["pending"] == 1 and summary["delivered"] == 0
+            entry = load_pending_escalations(state_dir)["escalations"]["esc:w_fail_3"]
+            assert entry["status"] == "pending" and entry["item_id"] == 99
+'''),
+    ]:
+        check(text.count(start) == text.count(end) == 1)
+        i = text.index(start)
+        text = text[:i] + replacement + text[text.index(end, i):]
+    for old, count in [('    df_items_runner: Callable[[list[str]], tuple[int, str, str]] | None = None,\n', 3),
+                       (', df_items_runner=df_items_runner', 3)]:
+        check(text.count(old) == count)
+        text = text.replace(old, '')
     return patch(text, [
+        ('DF_ITEMS_BIN = str(HOME / ".local/bin/df-items")\n', ''),
+        ('remote df-items SSH', 'reporter delivery'),
+        ('    if item_id is None:\n        return False\n    wid = rec["worker_id"]',
+         '    if item_id is None and "track" not in rec:\n        return False\n    wid = rec["worker_id"]'),
+        ('"item_id": int(item_id),', '"item_id": int(item_id) if item_id is not None else None,'),
+        ('    if new_count >= CIRCUIT_RETRY_THRESHOLD:',
+         '    tracker.failure(chain, rec)\n    if new_count >= CIRCUIT_RETRY_THRESHOLD:'),
+    ])
+
+
+def turns(text):
+    return patch(text, [
+        ('    if len(fields) <= 19:', '    if len(fields) <= 19 or fields[0] == "Z":'),
+        ('    if reg_rec.get("keep_open"):', '''    if "track" in reg_rec and not tracker.bound(reg_rec, term_info, read_proc_starttime_ticks):
+        return True, "unverifiable"
+    if reg_rec.get("keep_open"):'''),
+        ('return (True, terms if isinstance(terms, list) else [])',
+         'return (True, terms) if isinstance(terms, list) else (False, [])'),
+        ('    ls_ok, ls_terms = hc.ls_all()', '''    ls_ok, ls_terms = hc.ls_all()
+    if not all(isinstance(t, dict) and t.get("address") for t in ls_terms):
+        ls_ok, ls_terms = False, []'''),
+        ('    if rec.get("process_liveness") == "exited_confirmed" and rec.get("session_state") == "closed":',
+         '    if rec.get("process_liveness") == "exited_confirmed" and ("track" in rec or rec.get("session_state") == "closed"):'),
+        ('    rec["process_liveness"] = "exited_confirmed"\n    rec["session_state"]',
+         '    tracker.exited(rec, exit_code, sig)\n    rec["process_liveness"] = "exited_confirmed"\n    rec["session_state"]'),
+        ('        exit_code == 0\n        and sig is None', '        "track" not in rec\n        and exit_code == 0\n        and sig is None'),
+        ('            rec["process_liveness"] = "live"\n            rec["updated_utc"] = now\n        return json.dumps(rec,',
+         '            rec["process_liveness"] = "unverifiable" if "track" in rec else "live"\n            rec["updated_utc"] = now\n        return json.dumps(rec,'),
+        ('        info_turn = info.get("turn")', '''        if not tracker.live_turn(rec, info):
+            return json.dumps(rec, sort_keys=True) != before, False
+        info_turn = info.get("turn")'''),
+        ('        # P1-8: Never overwrite', '''        action = tracker.settle(rec, turn, outcome)
+        if action == "late":
+            save_worker_registry(sd, reg)
+            return 0, dict(rec)
+        if action != "normal":
+            return 2, {"error": action, "worker_id": rec["worker_id"]}
+        # P1-8: Never overwrite'''),
+        ('        rec["settled_turn"] = turn\n        rec["eligible_settle_turn"] = None',
+         '        rec["settled_turn"] = turn\n        rec["eligible_settle_turn"] = None\n        tracker.observe(rec)'),
+        ('        rec["abandon_reason"] = reason.strip()', '        rec["abandon_reason"] = reason.strip()\n        tracker.observe(rec)'),
+        ('json.loads(lines[-1]) if lines and lines[-1].startswith("{") else {"started": True}',
+         'json.loads(lines[-1]) if lines and lines[-1].startswith("{") else {}'),
+        ('        sent_ok, send_res = client.send(addr, message)\n        if not sent_ok:', '''        if not tracker.continuable(rec, info, starttime_reader):
+            return 2, {"error": "stale_turn", "worker_id": rec["worker_id"]}
+        sent_ok, send_res = client.send(addr, message)
+        if not sent_ok or ("track" in rec and send_res.get("started") is not True):'''),
+        ('        rec["current_turn"] = max(int(rec.get("current_turn") or 0), pre_continue_turn) + 1',
+         '''        next_turn = max(int(rec.get("current_turn") or 0), pre_continue_turn) + 1
+        if type(send_res.get("turn")) is int:
+            next_turn = max(next_turn, send_res["turn"])
+        rec["current_turn"] = tracker.advance(rec, next_turn)'''),
+        ('    wait_exit_sec: float = 3.0,', '    wait_exit_sec: float = 3.0,\n    expected_rec: dict | None = None,'),
+        ('    # 1. Disable keep first', '''    if expected_rec and not tracker.bound(expected_rec, info, starttime_reader):
+        return False, "unverifiable", info
+    # 1. Disable keep first'''),
+        ('        if not hc.kill(addr):', '''        if expected_rec and "track" in expected_rec:
+            ok, current = hc.get(addr)
+            if not ok or not tracker.bound(expected_rec, current, starttime_reader) or current.get("state") != "live":
+                return False, "unverifiable", None
+        if not hc.kill(addr):'''),
+        ('    # 3. Remove finished terminal', '''    if expected_rec and "track" in expected_rec:
+        ok, final = hc.get(addr)
+        if not ok or (final is not None and (final.get("state") != "finished" or
+                                             not tracker.bound(expected_rec, final, starttime_reader))):
+            return False, "unverifiable", None
+        if final is None:
+            return True, "already_removed", info
+    # 3. Remove finished terminal'''),
+        ('        if addr:\n            ok, reason, info = teardown_registered_terminal(', '''        if "track" in rec and (rec["task_outcome"] == "launching" or rec["process_liveness"] == "unverifiable"):
+            return 1, {"error": "release_unverifiable", "worker_id": rec["worker_id"]}
+        if addr:
+            ok, reason, info = teardown_registered_terminal('''),
+        ('                client,\n                starttime_reader=starttime_reader,',
+         '                client,\n                expected_rec=rec, starttime_reader=starttime_reader,'),
+        ('        info["first_message"] = {', '''        if track_plan:
+            tracker.first_message(sd, wid, nonce, send_info)
+        info["first_message"] = {'''),
+        ('    if len(sys.argv) >= 2 and sys.argv[1] == "--self-test":',
+         '    if sys.argv[1:] == ["--track-reconcile"]:\n        sys.exit(tracker.reconcile())\n    if len(sys.argv) >= 2 and sys.argv[1] == "--self-test":'),
+    ])
+
+
+def launcher(text):
+    return patch(turns(circuits(text)), [
         ('#!/usr/bin/env python3', '#!/usr/bin/env -S python3 -IB'),
         ('RUNNER_BIN = str(HOME / ".local/bin/hc-space-run")',
          'RUNNER_BIN = str(pathlib.Path(__file__).with_name("hc-space-run"))'),
         ('        "  Parameterized (preferred,',
          '        "  Tracking: [--track-project ID] [--track-kind research|colab|benchmark|experiment|shell] before --\\n"\n'
+         '        "  Reconcile turns, wrapper intents and pending circuits: hc-space --track-reconcile\\n"\n'
          '        "  Parameterized (preferred,'),
         ('    args = sys.argv[2:]\n    hc_opts:',
          '    args = sys.argv[2:]\n    track_flags = {}\n    hc_opts:'),
@@ -73,21 +186,25 @@ def launcher(text):
         ('    keep_open: bool = False,\n    now_ts:',
          '    keep_open: bool = False,\n    track_plan: dict | None = None,\n    now_ts:'),
         ('                reg["workers"][wid] = rec',
-         '                tracker.register(rec, track_plan)\n                reg["workers"][wid] = rec'),
+         '                tracker.register(rec, track_plan, chain)\n                reg["workers"][wid] = rec'),
         ('                if isinstance(lbls, dict) and lbls.get("hc.nonce") == nonce:',
          '''                if tracker.matches(rec, lbls):
                     if not tracker.observable(rec, a, info, starttime_reader):
                         had_get_error = True
                         continue'''),
         ('            if isinstance(lbls, dict) and lbls.get("hc.nonce") == rec.get("launch_nonce"):',
-         '            if tracker.matches(rec, lbls):'),
+         '            if tracker.matches(rec, lbls) and tracker.bound(rec, got, starttime_reader):'),
         ('        if mut:\n            changed = True',
-         '        tracker.observe(rec)\n        if mut:\n            changed = True'),
+         '        if tracker.observe(rec) or mut:\n            changed = True'),
         ('    success: bool,\n    herdr_addr:',
          '    success: bool,\n    expected_binding: tuple | None = None,\n    herdr_addr:'),
         ('        if success:\n            rec["herdr_addr"] = herdr_addr', '''        if expected_binding:
-            if (rec["launch_nonce"], starttime_reader(pid)) != expected_binding:
+            if (rec["launch_nonce"], starttime_reader(pid)) != expected_binding[:2]:
                 raise ValueError()
+            if expected_binding[3]:
+                rec["track"]["boot_turn"] = expected_binding[2]
+            else:
+                rec["current_turn"] = max(rec["current_turn"], expected_binding[2])
             if rec["task_outcome"] != "launching" and not (
                 rec["task_outcome"] == "running" and rec["herdr_addr"] == herdr_addr
                 and rec["pid"] == pid and rec["proc_starttime_ticks"] == expected_binding[1]
@@ -104,8 +221,8 @@ def launcher(text):
         raise'''),
         ('    if addr and pid is None:', '''    binding = None
     if track_plan:
-        pid, ticks = tracker.confirm(hc, info, res)
-        binding = (nonce, ticks)
+        pid, ticks, turn = tracker.confirm(hc, info, res)
+        binding = (nonce, ticks, turn, bool(task_text))
     elif addr and pid is None:'''),
         ('    finalize_worker_launch(sd, wid, success=True, herdr_addr=addr, pid=pid if isinstance(pid, int) else None)',
          '''    finalize_worker_launch(sd, wid, success=True, herdr_addr=addr,
@@ -221,6 +338,24 @@ def stage(pair, expected):
         directory.rename(pair)
 
 
+def check_rollback(active):
+    # The original generation would interpret any pending record as a legacy
+    # RPC, including an incident committed just before a lost bridge ack.
+    # Never switch transports with an unresolved handover. As for install,
+    # the caller must quiesce writers and use the launcher's state directory.
+    override = os.environ.get('HC_WORKER_STATE_DIR', '').strip()
+    state = Path(override) if override else Path.home() / '.local/state/herdr-core'
+    path = state / 'pending-escalations.json'
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    safe_dir(state)
+    read = runpy.run_path(str(active / 'track-hook.py'))['document']
+    entries = read(path)['escalations']
+    check(all(item['status'] in ('delivered', 'delivered_noop') for item in entries.values()))
+
+
 def manage(action, target):
     safe_dir(target)
     safe_dir(target.parent)
@@ -235,7 +370,9 @@ def manage(action, target):
             stage(pair, expected)
             os.fsync(parent)
         verify(active, expected)
-        if action != 'rollback':
+        if action == 'rollback':
+            check_rollback(active)
+        else:
             self_test(active)
         if action != 'self-test':
             check(render(original) == expected)

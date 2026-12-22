@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/json/jsontext"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"df3/internal/api"
 	"df3/internal/book"
 	"df3/internal/scheduler"
 	"df3/internal/telemetry"
@@ -270,6 +272,7 @@ func TestTrackOperatorIsolation(t *testing.T) {
 		{"POST", "/api/factory-events/ack", []byte(`{"consumer":"reader","cursor":"1:0"}`)},
 		{"POST", "/api/hilbert-handoff", handoff}, {"POST", "/api/factory-operator-action", pause},
 		{"GET", "/api/state?mode=live", nil}, {"POST", "/api/request", []byte(`{}`)}, {"POST", "/api/decide", []byte(`{}`)},
+		{"GET", "/api/incidents", nil}, {"POST", "/api/incidents/ack", []byte(`{}`)},
 		{"GET", "/api/track", nil}, {"POST", "/api/track/", []byte(trackStart)}, {"POST", "/api/other", nil},
 	} {
 		for _, credential := range []string{g.Transport, g.Signing, g.Usage} {
@@ -503,4 +506,235 @@ func TestTrackConcurrentIdempotence(t *testing.T) {
 	if state := trackState(t, s.Book); state.Seq != before.Seq+2 || len(state.TrackRuns) != 1 || state.TrackRuns[trackID].Status != "ok" {
 		t.Fatal("duplicate Book event")
 	}
+}
+
+const circuitID = "cc00112233445566778899aabbccddee"
+
+func circuitBody(leaf string) string {
+	return fmt.Sprintf(`{"id":%q,"project":"darkfactory","track_id":%q,"attempts":3}`, circuitID, leaf)
+}
+
+// Create the evidence through the same signed start/finish ingress as a real
+// reporter. A counter supplied by the launcher alone must never be sufficient.
+func failTrack(t *testing.T, s Server, g trackHost, index int, parent, status string) string {
+	t.Helper()
+	id := fmt.Sprintf("%032x", index)
+	start := strings.NewReplacer(trackID, id, `"start_ms":100`, fmt.Sprintf(`"start_ms":%d`, 100*index)).Replace(trackStart)
+	if parent != "" {
+		start = strings.TrimSuffix(start, "}") + `,"parent_id":"` + parent + `"}`
+	}
+	post := func(phase, raw string) {
+		t.Helper()
+		if w := doReq(s, "POST", "/api/track", g.Transport, g.wire(t, phase, raw), nil); w.Code != 201 {
+			t.Fatalf("%s %d: %d %s", phase, index, w.Code, w.Body)
+		}
+	}
+	post("start", start)
+	if status != "running" {
+		outcome := map[string]string{
+			"infra_failed": `"infra_failed","exit":null,"summary_code":"launch_failed"`,
+			"failed":       `"failed","exit":2,"summary_code":"nonzero"`,
+			"ok":           `"ok","exit":null,"summary_code":"completed"`,
+			"unknown":      `"unknown","exit":null,"summary_code":"lost"`,
+		}[status]
+		post("finish", fmt.Sprintf(`{"id":%q,"project":"darkfactory","end_ms":%d,"duration_ms":50,"status":%s}`, id, 100*index+50, outcome))
+	}
+	return id
+}
+
+func TestCircuitSignedThresholdAndIsolation(t *testing.T) {
+	s, g, _ := trackServer(t, true)
+	s.Host = DefaultAddr
+	one := failTrack(t, s, g, 1, "", "infra_failed")
+	two := failTrack(t, s, g, 2, one, "infra_failed")
+	three := failTrack(t, s, g, 3, two, "infra_failed")
+	running := failTrack(t, s, g, 4, two, "running")
+	wrong := failTrack(t, s, g, 5, one, "failed")
+	broken := failTrack(t, s, g, 6, wrong, "infra_failed")
+	success := failTrack(t, s, g, 7, two, "ok")
+	unknown := failTrack(t, s, g, 8, two, "unknown")
+	raw := circuitBody(three)
+	wire := g.wire(t, "circuit", raw)
+	before := trackState(t, s.Book)
+	check := func(name, auth string, b []byte, want int) {
+		t.Helper()
+		w := doReq(s, "POST", "/api/track", auth, b, nil)
+		if w.Code != want || strings.Contains(w.Body.String(), three) || strings.Contains(w.Body.String(), g.ID) {
+			t.Fatalf("%s: unsafe response or status %d, want %d", name, w.Code, want)
+		}
+		trackUnchanged(t, s.Book, before)
+	}
+	for name, body := range map[string]string{
+		"one": circuitBody(one), "two": circuitBody(two), "broken": circuitBody(broken), "ordinary failure": circuitBody(wrong),
+		"success": circuitBody(success), "unconfirmed": circuitBody(unknown),
+		"count low": strings.Replace(raw, `:3}`, `:2}`, 1), "count high": strings.Replace(raw, `:3}`, `:4}`, 1),
+		"string count": strings.Replace(raw, `:3}`, `:"3"}`, 1), "null": strings.Replace(raw, `:3}`, `:null}`, 1),
+		"alias": strings.Replace(raw, "attempts", "Attempts", 1), "missing": strings.Replace(raw, `,"attempts":3`, "", 1),
+		"non-opaque": strings.Replace(raw, circuitID, "item:7", 1), "bad ref": strings.Replace(raw, three, "user-input", 1),
+		"action": `{"action":"reset",` + raw[1:], "text": `{"text":"private",` + raw[1:], "status": `{"status":"ok",` + raw[1:],
+	} {
+		check(name, g.Transport, g.wire(t, "circuit", body), 400)
+	}
+	for _, id := range []string{running, trackID} {
+		check("pending dependency", g.Transport, g.wire(t, "circuit", circuitBody(id)), 409)
+	}
+	for _, project := range []string{"mo-grader", "autoresearcher", "not-in-book"} {
+		check("project", g.Transport, g.wire(t, "circuit", strings.Replace(raw, trackProject, project, 1)), 403)
+	}
+	// Even when both projects are granted, the track evidence is not
+	// transferable across them.
+	wide := Server{Book: s.Book, Token: s.Token, Write: true, Host: DefaultAddr}
+	trackOK(t, wide.EnableTracking(g.file(t), []string{trackProject, "mo-grader"}))
+	cross := g.wire(t, "circuit", strings.Replace(raw, trackProject, "mo-grader", 1))
+	if w := doReq(wide, "POST", "/api/track", g.Transport, cross, nil); w.Code != 400 {
+		t.Fatalf("cross-project circuit: %d", w.Code)
+	}
+	trackUnchanged(t, s.Book, before)
+	bad := g
+	bad.ID = "another"
+	check("foreign reporter", g.Transport, bad.wire(t, "circuit", raw), 400)
+	bad = g
+	bad.Signing = g.Usage
+	check("usage signer", g.Transport, bad.wire(t, "circuit", raw), 400)
+	check("tampered", g.Transport, bytes.Replace(wire, []byte(three), []byte(two), 1), 400)
+	check("duplicate", g.Transport, bytes.Replace(wire, []byte(`"attempts":3`), []byte(`"attempts":3,"attempts":3`), 1), 400)
+	check("extra envelope", g.Transport, append([]byte(`{"action":1,`), wire[1:]...), 400)
+	for _, token := range []string{"", s.Token, g.Signing, g.Usage} {
+		check("not reporter", token, wire, 401)
+	}
+	trackOK(t, s.Book.FreezeDeliveries(t.Context(), nil))
+	before = trackState(t, s.Book)
+	check("frozen", g.Transport, wire, 503)
+	trackOK(t, s.Book.ResumeDeliveries(t.Context()))
+}
+
+func incidentRequest(s api.Server, method, path, auth, body string, mutate func(*http.Request)) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r.Host = s.Host
+	if auth != "" {
+		r.Header.Set("Authorization", "Bearer "+auth)
+	}
+	if method == "POST" {
+		r.Header.Set("Origin", "http://"+s.Host)
+		r.Header.Set("Sec-Fetch-Site", "same-origin")
+		r.Header.Set("Content-Type", "application/json")
+	}
+	if mutate != nil {
+		mutate(r)
+	}
+	w := httptest.NewRecorder()
+	s.ServeIncidents(w, r)
+	return w
+}
+
+func TestIncidentOwnerAckReplayAndRestart(t *testing.T) {
+	s, g, path := trackServer(t, false)
+	s.Host = DefaultAddr
+	var leaf string
+	for i := 1; i <= 3; i++ {
+		leaf = failTrack(t, s, g, i, leaf, "infra_failed")
+	}
+	before := trackState(t, s.Book)
+	wire := g.wire(t, "circuit", circuitBody(leaf))
+	report := func(want int) {
+		t.Helper()
+		w := doReq(s, "POST", "/api/track", g.Transport, wire, nil)
+		ack, err := json.Marshal(tracking.Ack{ID: circuitID, Phase: "circuit", Status: "reported", Duplicate: want == 200})
+		trackOK(t, err)
+		if w.Code != want || !bytes.Equal(bytes.TrimSpace(w.Body.Bytes()), ack) {
+			t.Fatalf("report: %d %s", w.Code, w.Body)
+		}
+	}
+	report(201)
+	s.Book.Close()
+	var err error
+	s.Book, err = book.OpenExisting(path)
+	trackOK(t, err)
+	defer s.Book.Close()
+	report(200)
+	state := trackState(t, s.Book)
+	opened := state.Signals["circuit:"+circuitID]
+	if state.Seq != before.Seq+1 || opened.Ref != leaf || opened.Kind != "circuit" || len(state.Signals) != 1 || len(state.Questions)+len(state.Decisions)+len(state.Tasks) != 0 {
+		t.Fatal("not one isolated incident")
+	}
+	for _, conflict := range []string{strings.Replace(circuitBody(leaf), circuitID, trackID, 1), circuitBody(trackID)} {
+		if w := doReq(s, "POST", "/api/track", g.Transport, g.wire(t, "circuit", conflict), nil); w.Code != 409 {
+			t.Fatalf("conflict: %d", w.Code)
+		}
+	}
+	owner := api.Server{Host: "127.0.0.1:7313", Secret: trackSecret(), Live: s.Book, Write: true}
+	get, post := "/api/incidents", "/api/incidents/ack"
+	body := fmt.Sprintf(`{"id":%q,"expected_at_ms":%d}`, circuitID, opened.At)
+	want := api.OwnerIncident{ID: circuitID, Project: trackProject, TrackID: leaf, Attempts: 3, AtMS: opened.At}
+	if api.OwnerIncidents(state, opened.At, false, true) != nil || api.OwnerIncidents(state, opened.At, true, false) != nil || len(api.OwnerIncidents(state, opened.At-1, false, false)) != 0 {
+		t.Fatal("projected outside owner cut")
+	}
+	w := incidentRequest(owner, "GET", get, owner.Secret, "", nil)
+	projection, err := json.Marshal(map[string]map[string]api.OwnerIncident{"Incidents": {circuitID: want}})
+	trackOK(t, err)
+	if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" || !bytes.Equal(bytes.TrimSpace(w.Body.Bytes()), projection) {
+		t.Fatalf("unsafe projection: %d %s", w.Code, w.Body)
+	}
+	deny := func(srv api.Server, method, target, key, raw string, mutate func(*http.Request)) {
+		t.Helper()
+		w := incidentRequest(srv, method, target, key, raw, mutate)
+		if w.Code != 403 || w.Body.Len() != 0 {
+			t.Fatalf("not denied: %s %s: %d", method, target, w.Code)
+		}
+	}
+	mini, ro := owner, owner
+	mini.MiniOnly, ro.Write = true, false
+	for _, key := range []string{"", g.Transport, g.Signing, s.Token} {
+		deny(owner, "GET", get, key, "", nil)
+		deny(owner, "POST", post, key, body, nil)
+	}
+	deny(mini, "GET", get, owner.Secret, "", nil)
+	deny(mini, "POST", post, owner.Secret, body, nil)
+	deny(ro, "POST", post, owner.Secret, body, nil)
+	for _, target := range []string{"/miniapp" + post, post + "?mode=demo", post + "?at=1", post + "?", post + "/", "/api/incidents/%61ck"} {
+		deny(owner, "POST", target, owner.Secret, body, nil)
+	}
+	for _, raw := range []string{body + "{}", `{"status":"ok",` + body[1:], `{"id":"x",` + body[1:], strings.Replace(body, "id", "ID", 1), strings.Replace(body, circuitID, trackID, 1), strings.Replace(body, fmt.Sprint(opened.At), "1", 1), strings.Repeat(" ", 65536) + body} {
+		deny(owner, "POST", post, owner.Secret, raw, nil)
+	}
+	for _, mutate := range []func(*http.Request){
+		func(r *http.Request) { r.Host = "localhost" }, func(r *http.Request) { r.Header.Del("Origin") }, func(r *http.Request) { r.Header.Add("Origin", "http://"+owner.Host) },
+		func(r *http.Request) { r.Header.Set("Sec-Fetch-Site", "cross-site") }, func(r *http.Request) { r.Header.Set("Content-Type", "text/plain") },
+		func(r *http.Request) { r.Header.Add("Authorization", "Bearer "+owner.Secret) }, func(r *http.Request) { r.Header.Set("Tailscale-User-Login", "owner") },
+	} {
+		deny(owner, "POST", post, owner.Secret, body, mutate)
+	}
+	trackUnchanged(t, s.Book, state)
+	trackOK(t, s.Book.FreezeDeliveries(t.Context(), nil))
+	frozen := trackState(t, s.Book)
+	if w := incidentRequest(owner, "POST", post, owner.Secret, body, nil); w.Code != 503 || w.Body.Len() != 0 {
+		t.Fatalf("ack during freeze: %d", w.Code)
+	}
+	trackUnchanged(t, s.Book, frozen)
+	trackOK(t, s.Book.ResumeDeliveries(t.Context()))
+	state = trackState(t, s.Book)
+	var wg sync.WaitGroup
+	codes := make(chan int, 4)
+	for range cap(codes) {
+		wg.Go(func() { codes <- incidentRequest(owner, "POST", post, owner.Secret, body, nil).Code })
+	}
+	wg.Wait()
+	close(codes)
+	accepted := 0
+	for code := range codes {
+		if code == 204 {
+			accepted++
+		} else if code != 403 {
+			t.Fatalf("ack status: %d", code)
+		}
+	}
+	report(200)
+	after := trackState(t, s.Book)
+	ack := after.Signals["circuit_ack:"+circuitID]
+	if accepted != 1 || after.Seq != state.Seq+1 || ack.Kind != "circuit_ack" || ack.Ref != opened.ID || ack.At <= opened.At || after.Signals[opened.ID] != opened ||
+		len(api.OwnerIncidents(after, ack.At, false, false)) != 0 || api.OwnerIncidents(after, opened.At, false, false)[circuitID] != want ||
+		!reflect.DeepEqual(state.TrackRuns, after.TrackRuns) || !reflect.DeepEqual(state.Projects, after.Projects) || len(after.Tasks)+len(after.Questions)+len(after.Decisions) != 0 {
+		t.Fatal("ack is not an isolated immutable link")
+	}
+	trackOK(t, s.Book.ValidateCurrent(t.Context()))
 }
