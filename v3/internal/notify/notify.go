@@ -6,6 +6,7 @@ package notify
 import (
 	"cmp"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"maps"
@@ -36,6 +37,9 @@ const (
 	// to "waiting_owner" and none of task_failed/rework_limit/red_stop matched.
 	KindTaskWaitingOwner = "task_waiting_owner"
 
+	// GenerationHeader binds numeric cursors to the verified source head.
+	GenerationHeader = "X-Book-Generation"
+
 	// DefaultConsumer is the default consumer ID when ?consumer is omitted.
 	DefaultConsumer = "default"
 	// ReservedWebhookConsumer is reserved exclusively for the internal webhook pump.
@@ -63,6 +67,8 @@ var (
 	ErrInvalidLimit = errors.New("INVALID_LIMIT")
 	// ErrInvalidCursor indicates a malformed, out-of-range, or invalid SEQ:IDX cursor.
 	ErrInvalidCursor = errors.New("INVALID_CURSOR")
+	// ErrCursorGeneration requires a fresh bootstrap, not a numeric retry.
+	ErrCursorGeneration = errors.New("CURSOR_GENERATION")
 	// ErrBookCorrupt indicates a genesis-to-head SHA-256 chain or payload integrity failure.
 	ErrBookCorrupt = errors.New("BOOK_CORRUPT")
 
@@ -71,6 +77,44 @@ var (
 
 	stripBidiEsc = strings.NewReplacer("\x1b", "", "\u202e", "")
 )
+
+// CheckGeneration takes Header.Values, not Header.Get: even two identical
+// values are ambiguous. Only a bootstrap GET may discover a new generation.
+func CheckGeneration(generation string, values []string, bootstrapGET bool) error {
+	if len(values) == 0 && (generation == "" || bootstrapGET) {
+		return nil
+	}
+	if len(values) != 1 || values[0] != generation {
+		return ErrCursorGeneration
+	}
+	return nil
+}
+
+// DeliveryState is the private delivery:<consumer> signal, never the ACK
+// request. Keep the old encoding intact until a migration has taken place.
+type DeliveryState struct {
+	AckedCursor     string `json:"acked_cursor"`
+	MaxServedCursor string `json:"max_served_cursor"`
+	UpdatedAt       int64  `json:"updated_at"`
+	LastErrorCursor string `json:"last_error_cursor,omitempty"`
+	LastError       string `json:"last_error,omitempty"`
+	Generation      string `json:"generation,omitempty"`
+}
+
+// DecodeDeliveryState rejects ambiguous checkpoints instead of resetting an
+// unknown ACK to zero and replaying confirmed notifications.
+func DecodeDeliveryState(ref string) (DeliveryState, error) {
+	var ds DeliveryState
+	if jsonv2.Unmarshal([]byte(ref), &ds, jsonv2.RejectUnknownMembers(true)) != nil || ds.UpdatedAt <= 0 {
+		return DeliveryState{}, ErrInvalidCursor
+	}
+	ack, err := ParseCursor(ds.AckedCursor)
+	served, serveErr := ParseCursor(ds.MaxServedCursor)
+	if err != nil || serveErr != nil || CompareCursor(ack, served) > 0 {
+		return DeliveryState{}, ErrInvalidCursor
+	}
+	return ds, nil
+}
 
 // Cursor identifies a deterministic event position "<seq>:<idx>".
 type Cursor struct {
@@ -305,6 +349,18 @@ func kindRank(kind string) int {
 	}
 }
 
+// EventIdentity survives re-numbering: the splitter retains every notification
+// in the same atomic transaction and preserves its deterministic ordinal.
+type EventIdentity struct {
+	Kind, Entity string
+	AtMs         int64
+	Ordinal      int
+}
+
+func (e Event) Identity() EventIdentity {
+	return EventIdentity{e.Kind, eventEntityID(e), e.AtMs, e.Idx}
+}
+
 func eventEntityID(e Event) string {
 	if e.Task != "" {
 		return e.Task
@@ -512,7 +568,12 @@ func taskAtSeq(in TxInput, taskID string) TaskFact {
 // BuildBootstrapResponse builds a canonical bootstrap Response capped at MaxPayloadBytes.
 // recent must be in ascending cursor order and already bounded to <= min(limit, MaxRecentEvents).
 func BuildBootstrapResponse(headSeq int64, headCount int, recent []Event) Response {
-	nextCur := BootstrapCursor(headSeq, headCount)
+	return BuildBootstrapAt(headSeq, BootstrapCursor(headSeq, headCount), recent)
+}
+
+// BuildBootstrapAt applies the same size cap with an explicit durable resume
+// boundary. The cursor's ordinal can be wider than the silent head's "0".
+func BuildBootstrapAt(headSeq int64, nextCur Cursor, recent []Event) Response {
 	if recent == nil {
 		recent = []Event{}
 	}

@@ -7,8 +7,10 @@ import (
 	"database/sql"
 	"df3/internal/book"
 	"df3/internal/notify"
+	"df3/internal/scheduler"
 	"df3/internal/telemetry"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -998,6 +1000,257 @@ func newTestBridgeServer(b *book.Book, roPath, host string, write bool) Server {
 	return Server{Book: b, ReadOnlyPath: roPath, Token: tVal, Host: host, Write: write}
 }
 
+// eventExchange exercises the real router including authentication, strict
+// ACK decoding and duplicate HTTP fields. A conflict must be entirely inert.
+func eventExchange(t *testing.T, s Server, target, body string, headers []string, status int, gen string) notify.Response {
+	t.Helper()
+	const header = "X-Book-Generation"
+	method := http.MethodGet
+	if body != "" {
+		method = http.MethodPost
+	}
+	req := httptest.NewRequestWithContext(t.Context(), method, "/api/factory-events"+target, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+testBearer)
+	req.Header.Set("Content-Type", "application/json")
+	for _, value := range headers {
+		req.Header.Add(header, value)
+	}
+	var before book.State
+	if s.Book != nil && status != 200 {
+		var err error
+		before, err = s.Book.View(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	rr := httptest.NewRecorder()
+	s.ServeHTTP(rr, req)
+	if rr.Code != status {
+		t.Fatalf("%s %s %q header=%q: %d %s, want %d", method, target, body, headers, rr.Code, rr.Body, status)
+	}
+	if got := rr.Header().Values(header); gen == "" && len(got) != 0 || gen != "" && !slices.Equal(got, []string{gen}) {
+		t.Fatalf("response generation: %q want %q", got, gen)
+	}
+	var page notify.Response
+	if status != 200 {
+		if status == 409 && strings.TrimSpace(rr.Body.String()) != `{"error":"CURSOR_GENERATION","ok":false}` {
+			t.Fatalf("unexpected conflict: %s", rr.Body)
+		}
+		if s.Book != nil {
+			after, err := s.Book.View(0)
+			if err != nil || before.Seq != after.Seq || !reflect.DeepEqual(before.Signals, after.Signals) {
+				t.Fatalf("%s %s changed served/ACK checkpoint: %d -> %d (%v)", method, target, before.Seq, after.Seq, err)
+			}
+		}
+		return page
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(rr.Body.Bytes(), &fields); err != nil {
+		t.Fatal(err)
+	}
+	if body != "" {
+		var in factoryEventAckRequest
+		if json.Unmarshal([]byte(body), &in) != nil || len(fields) != 3 || string(fields["ok"]) != "true" || string(fields["consumer"]) != fmt.Sprintf("%q", in.Consumer) || string(fields["acked_cursor"]) != fmt.Sprintf("%q", in.Cursor) {
+			t.Fatalf("ACK schema changed: %s", rr.Body)
+		}
+	} else if err := json.Unmarshal(rr.Body.Bytes(), &page); err != nil || len(fields) != 6 || page.NextCursor == "" || page.Events == nil || page.RecentEvents == nil {
+		t.Fatalf("page schema changed: %s %v", rr.Body, err)
+	}
+	return page
+}
+
+func TestFactoryEventsGenerationProtocol(t *testing.T) {
+	for _, migrated := range []bool{false, true} {
+		t.Run(fmt.Sprintf("migrated=%t", migrated), func(t *testing.T) {
+			b, path := openTestBook(t)
+			seedThreeEventTx(t, b)
+			gen, wrong := "", strings.Repeat("d", 64)
+			if migrated {
+				gen = strings.Repeat("a", 64)
+				if err := b.Change(3000, "migration_receipt", func(x *book.Tx) error {
+					x.Put(book.MigrationReceipt{ID: gen, SourceHeadSHA256: gen, KeptRows: x.Seq, SourceSeq: x.Seq + 5, DroppedTelemetryRows: 5, BackupSHA256: wrong, AtMs: x.At, PolicyVersion: "split-v1"})
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			good := []string{gen}
+			bad := [][]string{{wrong}, {gen, gen}, {gen, wrong}, {"", ""}, {gen + "," + gen}}
+			badRequired := slices.Clone(bad)
+			if migrated {
+				bad = append(bad, []string{""})
+				badRequired = append(bad, nil)
+			}
+			ro := newTestBridgeServer(b, "", "", false)
+			file := newTestBridgeServer(nil, path, "", false)
+			s := newTestBridgeServer(b, "", "", true)
+			for _, srv := range []Server{ro, file, s} {
+				for _, query := range []string{"", "?after=0:0"} {
+					for _, h := range bad {
+						eventExchange(t, srv, query, "", h, 409, "")
+					}
+					for _, h := range [][]string{nil, good} {
+						p := eventExchange(t, srv, query, "", h, 200, gen)
+						if p.Cursor != "0:0" || len(p.Events) != 0 || len(p.RecentEvents) != 3 {
+							t.Fatalf("bootstrap %+v", p)
+						}
+					}
+				}
+				for _, h := range badRequired {
+					eventExchange(t, srv, "?consumer=retry&after=1:0", "", h, 409, "")
+					eventExchange(t, srv, "?after=555:0", "", h, 409, "")
+				}
+				if !migrated {
+					eventExchange(t, srv, "?after=1:0", "", nil, 200, gen)
+				}
+				if p := eventExchange(t, srv, "?after=1:0", "", good, 200, gen); len(p.Events) != 3 || p.NextCursor != "2:2" {
+					t.Fatalf("correct retry: %+v", p)
+				}
+			}
+			if _, ok := readDeliverySignal(t, b, "retry"); ok {
+				t.Fatal("failed GET created a checkpoint")
+			}
+			// With no checkpoint only the current bootstrap cursor can be ACKed.
+			boot := eventExchange(t, file, "", "", nil, 200, gen)
+			fresh := fmt.Sprintf(`{"consumer":"fresh","cursor":%q}`, boot.NextCursor)
+			for _, srv := range []Server{ro, file, s} {
+				for _, h := range badRequired {
+					eventExchange(t, srv, "/ack", fresh, h, 409, "")
+					eventExchange(t, srv, "/ack", `{}`, h, 409, "")
+				}
+				if !srv.Write {
+					eventExchange(t, srv, "/ack", fresh, good, 403, "")
+				}
+			}
+			eventExchange(t, s, "/ack", fresh, good, 200, gen)
+			zero := `{"consumer":"retry","cursor":"0:0"}`
+			first := `{"consumer":"retry","cursor":"2:0"}`
+			last := `{"consumer":"retry","cursor":"2:2"}`
+			for _, body := range []string{zero, first, last} {
+				for _, h := range badRequired {
+					eventExchange(t, s, "/ack", body, h, 409, "")
+				}
+			}
+			p := eventExchange(t, s, "?consumer=retry&after=1:0&limit=1", "", good, 200, gen)
+			if p.NextCursor != "2:0" || !p.HasMore {
+				t.Fatalf("first page: %+v", p)
+			}
+			eventExchange(t, s, "/ack", `{"consumer":"retry","cursor":"2:0","generation":"extra"}`, good, 400, "")
+			eventExchange(t, s, "/ack", zero, good, 200, gen)
+			eventExchange(t, s, "/ack", last, good, 400, "")
+			for _, h := range badRequired {
+				eventExchange(t, s, "/ack", zero, h, 409, "")
+				eventExchange(t, s, "/ack", first, h, 409, "")
+				eventExchange(t, s, "?consumer=retry&after=2:0", "", h, 409, "")
+			}
+			if !migrated {
+				eventExchange(t, s, "/ack", first, nil, 200, gen)
+			}
+			eventExchange(t, s, "/ack", first, good, 200, gen)
+			for _, h := range badRequired {
+				eventExchange(t, s, "/ack", first, h, 409, "")
+			}
+			eventExchange(t, s, "?consumer=retry&after=2:0", "", good, 200, gen)
+			for _, h := range badRequired {
+				eventExchange(t, s, "/ack", last, h, 409, "")
+			}
+			eventExchange(t, s, "/ack", last, good, 200, gen)
+			ds, ok := readDeliverySignal(t, b, "retry")
+			if !ok || ds.AckedCursor != "2:2" || ds.MaxServedCursor != "2:2" || ds.Generation != gen {
+				t.Fatalf("state: %+v", ds)
+			}
+			// Only silent Book rows have moved the head. Bootstrap+ACK polling
+			// must now be a fixed point, even with other consumers present.
+			before, err := b.Count()
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The delivery signal itself is in range but was never served.
+			eventExchange(t, s, "/ack", fmt.Sprintf(`{"consumer":"retry","cursor":"%d:0"}`, before), good, 400, "")
+			for range 4 {
+				p := eventExchange(t, s, "?consumer=retry", "", nil, 200, gen)
+				eventExchange(t, s, "/ack", fmt.Sprintf(`{"consumer":"retry","cursor":%q}`, p.NextCursor), good, 200, gen)
+				eventExchange(t, s, "/ack", last, good, 200, gen)
+			}
+			if n, err := b.Count(); err != nil || n != before {
+				t.Fatalf("self-wake: %d -> %d %v", before, n, err)
+			}
+			b.Close()
+			eventExchange(t, file, "", "", nil, 200, gen)
+			for _, h := range badRequired {
+				eventExchange(t, file, "?after=1:0", "", h, 409, "")
+			}
+			eventExchange(t, file, "?after=1:0", "", good, 200, gen)
+		})
+	}
+}
+
+func TestDeliveryCompetingGenerationWrites(t *testing.T) {
+	b, path := openTestBook(t)
+	seedThreeEventTx(t, b)
+	reader, err := book.OpenExisting(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	stale, err := reader.ReadEventWindow(t.Context(), "client")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen := strings.Repeat("a", 64)
+	if err := b.Change(3000, "migration_receipt", func(x *book.Tx) error {
+		x.Put(book.MigrationReceipt{ID: gen, SourceHeadSHA256: gen, KeptRows: x.Seq, SourceSeq: x.Seq, BackupSHA256: strings.Repeat("b", 64), AtMs: x.At, PolicyVersion: "split-v1"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ds := DeliveryState{AckedCursor: "0:0", MaxServedCursor: "2:2"}
+	if err := saveDelivery(reader, &stale, "client", ds, false); !errors.Is(err, notify.ErrCursorGeneration) {
+		t.Fatalf("accepted stale snapshot: %v", err)
+	}
+	current, err := reader.ReadEventWindow(t.Context(), "client")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := saveDelivery(reader, &current, "client", ds, false); !errors.Is(err, notify.ErrCursorGeneration) {
+		t.Fatalf("accepted stale checkpoint: %v", err)
+	}
+	// Concurrent valid retries must converge to one served write and one ACK;
+	// wrong-generation requests cannot borrow either success.
+	servers := []Server{newTestBridgeServer(b, "", "", true), newTestBridgeServer(reader, "", "", true)}
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		target := "/api/factory-events?consumer=client&after=1:0"
+		var body []byte
+		if method == http.MethodPost {
+			target = "/api/factory-events/ack"
+			body = []byte(`{"consumer":"client","cursor":"2:2"}`)
+		}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range 8 {
+			wg.Go(func() {
+				<-start
+				value, want := gen, 200
+				if i%3 == 0 {
+					value, want = "", 409
+				}
+				w := doReq(servers[i%2], method, target, testBearer, body, map[string]string{notify.GenerationHeader: value})
+				if w.Code != want {
+					t.Errorf("%s retry: %d %s", method, w.Code, w.Body)
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+	}
+	if n, err := b.Count(); err != nil || n != 5 {
+		t.Fatalf("extra delivery writes: %d %v", n, err)
+	}
+	if ds, ok := readDeliverySignal(t, b, "client"); !ok || ds.Generation != gen || ds.AckedCursor != "2:2" || ds.MaxServedCursor != "2:2" {
+		t.Fatalf("wrong checkpoint: %+v", ds)
+	}
+}
+
 func TestFactoryEventsGetValidationAndZeroMutation(t *testing.T) {
 	b, path := openTestBook(t)
 	emptySeq, multiSeq := seedThreeEventTx(t, b)
@@ -1636,6 +1889,292 @@ func TestValidateWebhookURLAndOptions(t *testing.T) {
 	gotTok, err := ValidateWebhookOptions(true, "http://127.0.0.1:18749/hook", goodTok)
 	if err != nil || gotTok != "webhook_bearer_secret_012345" {
 		t.Fatalf("valid ValidateWebhookOptions = (%q, %v)", gotTok, err)
+	}
+}
+
+func TestDeliveryGenerationHandoverAndRestart(t *testing.T) {
+	b, path := openTestBook(t)
+	seedProjects(t, b)
+	type post struct{ task, cursor, gen, key string }
+	var mu sync.Mutex
+	var calls []post
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var e notify.Event
+		if err := json.NewDecoder(r.Body).Decode(&e); err != nil || e.Cursor != r.Header.Get("X-Darkfactory-Cursor") {
+			t.Errorf("webhook: %+v %v", e, err)
+			w.WriteHeader(400)
+			return
+		}
+		mu.Lock()
+		calls = append(calls, post{e.Task, e.Cursor, r.Header.Get("X-Book-Generation"), r.Header.Get("Idempotency-Key")})
+		mu.Unlock()
+		w.WriteHeader(204)
+	}))
+	defer receiver.Close()
+	pumpFor := func(db *book.Book) *WebhookPump {
+		t.Helper()
+		p, err := NewWebhookPump(WebhookConfig{Book: db, URL: receiver.URL, Log: func(string, ...any) {}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	pump := pumpFor(b)
+	if err := pump.Step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// Omit exactly seven pulse rows: the first post-cutover event will
+	// reuse an old numeric cursor, with a different stable identity.
+	for i := 1; i <= 7; i++ {
+		if err := b.Change(0, "heartbeat", func(x *book.Tx) error {
+			x.Put(book.Signal{ID: "pulse:darkfactory", Kind: "pulse", At: int64(i)})
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.Change(0, "tasks", func(x *book.Tx) error {
+		x.Put(book.Task{ID: "T1", Project: "darkfactory", Status: "done"})
+		x.Put(book.Task{ID: "T2", Project: "darkfactory", Status: "failed"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pump.Step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s := newTestBridgeServer(b, "", "", true)
+	old := eventExchange(t, s, "?consumer=reader&after=1:0", "", nil, 200, "")
+	if old.NextCursor != "10:1" || len(old.Events) != 2 {
+		t.Fatalf("old page: %+v", old)
+	}
+	supported := []string{"reader", notify.ReservedWebhookConsumer}
+	if err := b.FreezeDeliveries(t.Context(), supported); !errors.Is(err, book.ErrBookBusy) {
+		t.Fatalf("undrained consumer: %v", err)
+	}
+	ack := `{"consumer":"reader","cursor":"10:1"}`
+	eventExchange(t, s, "/ack", ack, nil, 200, "")
+	if err := b.FreezeDeliveries(t.Context(), []string{"reader"}); !errors.Is(err, notify.ErrInvalidConsumer) {
+		t.Fatalf("unregistered webhook: %v", err)
+	}
+	if err := b.FreezeDeliveries(t.Context(), supported); err != nil {
+		t.Fatal(err)
+	}
+	eventExchange(t, s, "/ack", ack, nil, 503, "")
+	eventExchange(t, s, "?consumer=reader", "", nil, 503, "")
+	if err := pump.Step(t.Context()); !errors.Is(err, book.ErrMaintenance) {
+		t.Fatalf("frozen pump: %v", err)
+	}
+	frozen, err := b.View(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Close()
+	// Exercise the actual M1-19 splitter, private cursor map, typed receipt,
+	// telemetry generation, checkpoint and file swap (not an in-memory mock).
+	options := book.MigrationOptions{
+		Book: path, Telemetry: filepath.Join(filepath.Dir(path), "telemetry.db"),
+		BackupDir: filepath.Join(t.TempDir(), "backups"), Write: true,
+		DecisionSHA256: scheduler.DecisionSHA256,
+		CheckEquality: func(before, after book.State) error {
+			if !reflect.DeepEqual(before.Tasks, after.Tasks) {
+				return book.ErrMigrationDiff
+			}
+			for _, id := range supported {
+				if before.Signals[deliverySignalID(id)] != after.Signals[deliverySignalID(id)] {
+					return book.ErrMigrationDiff
+				}
+			}
+			return nil
+		},
+		OpenStore: func(path, generation string, asOf time.Time) (book.MigrationStore, error) {
+			return telemetry.OpenStoreWithOptions(path, telemetry.StoreOptions{Generation: generation, Now: func() time.Time { return asOf }})
+		},
+	}
+	result, err := book.Migrate(t.Context(), options)
+	if err != nil || !result.OK || result.DroppedTelemetryRows != 7 || result.NewSeq != 9 {
+		t.Fatalf("migrate: %+v %v", result, err)
+	}
+	gen := result.SourceHeadSHA256
+	if gen == "" || gen == result.HeadSHA256 {
+		t.Fatalf("invalid generation: %+v", result)
+	}
+	mapped, err := filepath.Glob(filepath.Join(options.BackupDir, "migration-*", "cursors.jsonl"))
+	if err != nil || len(mapped) != 1 {
+		t.Fatalf("missing private map: %v", err)
+	}
+	data, err := os.ReadFile(mapped[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var row struct {
+		Old    int            `json:"old_seq"`
+		New    int            `json:"new_seq"`
+		Events []notify.Event `json:"events"`
+	}
+	lines := bytes.Split(bytes.TrimSpace(data), []byte("\n"))
+	if len(lines) != result.SourceSeq || json.Unmarshal(lines[9], &row) != nil || row.Old != 10 || row.New != 3 || !reflect.DeepEqual(row.Events, old.Events) {
+		t.Fatalf("private mapping: %+v", row)
+	}
+	reopen := func() *book.Book {
+		t.Helper()
+		db, err := book.OpenExisting(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(db.Close)
+		return db
+	}
+	b = reopen()
+	if err := b.ResumeDeliveries(t.Context()); err == nil {
+		t.Fatal("resumed old consumers on a migrated Book")
+	}
+	if err := b.Change(0, "task", func(x *book.Tx) error {
+		x.Put(book.Task{ID: "T3", Project: "darkfactory", Status: "done"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s = newTestBridgeServer(b, "", "", true)
+	good := []string{gen}
+	file := newTestBridgeServer(nil, path, "", false)
+	if page := eventExchange(t, file, "?after=3:1", "", good, 200, gen); len(page.Events) != 1 || page.Events[0].Task != "T3" {
+		t.Fatalf("read-only compact page: %+v", page)
+	}
+	for _, headers := range [][]string{nil, {""}, {gen, gen}, {result.HeadSHA256}, good} {
+		// The old 10:0 is valid in both generations. Even knowing the new
+		// hash does not authorize an old durable consumer before bootstrap.
+		eventExchange(t, s, "?consumer=reader&after=10:0", "", headers, 409, "")
+		eventExchange(t, s, "/ack", `{"consumer":"reader","cursor":"10:0"}`, headers, 409, "")
+	}
+	for range 2 {
+		boot := eventExchange(t, s, "?consumer=reader&after=0:0", "", nil, 200, gen)
+		if boot.NextCursor != "3:1" || len(boot.Events) != 0 || len(boot.RecentEvents) != 3 || boot.RecentEvents[1].Identity() != old.Events[1].Identity() {
+			t.Fatalf("mapped boundary: %+v", boot)
+		}
+	}
+	if ds, ok := readDeliverySignal(t, b, "reader"); !ok || ds.AckedCursor != "3:1" || ds.MaxServedCursor != "3:1" || ds.Generation != gen {
+		t.Fatalf("rebased reader: %+v", ds)
+	}
+	fresh := eventExchange(t, s, "?consumer=reader&after=3:1", "", good, 200, gen)
+	if len(fresh.Events) != 1 || fresh.Events[0].Task != "T3" || fresh.NextCursor != "10:0" {
+		t.Fatalf("new events: %+v", fresh)
+	}
+	newAck := `{"consumer":"reader","cursor":"10:0"}`
+	eventExchange(t, s, "/ack", newAck, nil, 409, "")
+	eventExchange(t, s, "/ack", newAck, good, 200, gen)
+	// Two concurrent independent handles must not both POST the first event.
+	other := reopen()
+	p1, p2 := pumpFor(b), pumpFor(other)
+	var wg sync.WaitGroup
+	for _, p := range []*WebhookPump{p1, p2} {
+		wg.Go(func() {
+			if err := p.Step(t.Context()); err != nil {
+				t.Errorf("handover: %v", err)
+			}
+		})
+	}
+	wg.Wait()
+	other.Close()
+	if ds, ok := readDeliverySignal(t, b, notify.ReservedWebhookConsumer); !ok || ds.AckedCursor != "10:0" || ds.MaxServedCursor != "10:0" || ds.Generation != gen {
+		t.Fatalf("webhook checkpoint: %+v", ds)
+	}
+	historical, err := b.View(frozen.Last)
+	if err != nil || historical.Signals["delivery:reader"] != frozen.Signals["delivery:reader"] || historical.Signals["delivery:webhook"] != frozen.Signals["delivery:webhook"] {
+		t.Fatalf("prior ACK facts lost: %v", err)
+	}
+	before, err := b.Count()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Close()
+	b = reopen()
+	s = newTestBridgeServer(b, "", "", true)
+	eventExchange(t, s, "/ack", newAck, good, 200, gen)
+	for range 2 {
+		if err := pumpFor(b).Step(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := b.Count(); err != nil || got != before {
+		t.Fatalf("restart wrote a duplicate checkpoint: %d -> %d, %v", before, got, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := []post{{"T1", "10:0", "", "10:0"}, {"T2", "10:1", "", "10:1"}, {"T3", "10:0", gen, gen + ":10:0"}}
+	if !slices.Equal(calls, want) {
+		t.Fatalf("deliveries: %+v want %+v", calls, want)
+	}
+}
+
+func TestDeliveryFreezeWaitsForWebhook(t *testing.T) {
+	b, path := openTestBook(t)
+	other, err := book.OpenExisting(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	started, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	var hits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		w.WriteHeader(200)
+	}))
+	defer ts.Close()
+	defer unblock()
+	p, err := NewWebhookPump(WebhookConfig{Book: b, URL: ts.URL, Log: func(string, ...any) {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Change(0, "task", func(x *book.Tx) error { x.Put(book.Task{ID: "T1", Status: "done"}); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- p.Step(t.Context()) }()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no webhook POST")
+	}
+	// Network I/O holds only the delivery lock. A second handle can still
+	// read/write the Book, but may not freeze a half-confirmed delivery.
+	if err := other.Change(0, "cursor", func(x *book.Tx) error {
+		x.Put(book.Signal{ID: "cursor:telegram", Kind: "cursor", At: 77, Ref: "confirmed"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if err := other.FreezeDeliveries(ctx, []string{"webhook"}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("in-flight freeze: %v", err)
+	}
+	unblock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := other.FreezeDeliveries(t.Context(), []string{"webhook"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Step(t.Context()); !errors.Is(err, book.ErrMaintenance) {
+		t.Fatalf("frozen: %v", err)
+	}
+	if err := other.ResumeDeliveries(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Step(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	st, err := b.View(0)
+	if err != nil || hits.Load() != 1 || st.Signals["cursor:telegram"].At != 77 || st.Signals["cursor:telegram"].Ref != "confirmed" {
+		t.Fatalf("duplicate or unrelated cursor change: %d %v", hits.Load(), err)
 	}
 }
 

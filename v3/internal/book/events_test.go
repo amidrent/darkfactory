@@ -38,6 +38,323 @@ func openTestEventsBook(t *testing.T) (*Book, string) {
 	return b, path
 }
 
+func eventTestReceipt(t *testing.T, b *Book) string {
+	t.Helper()
+	gen := strings.Repeat("c", 64)
+	if err := b.Change(0, "migration_receipt", func(x *Tx) error {
+		x.Put(MigrationReceipt{ID: gen, SourceHeadSHA256: gen, BackupSHA256: strings.Repeat("b", 64), PolicyVersion: migrationPolicy, SourceSeq: x.Seq, KeptRows: x.Seq, AtMs: x.At})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return gen
+}
+
+func TestEventWindowGenerationSnapshotAndWriteFence(t *testing.T) {
+	b, path := openTestEventsBook(t)
+	if err := appendDoneEvent(b, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.ReadEventWindow(t.Context(), ""); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := OpenExisting(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	var gen string
+	// Append the receipt between prefix verification and the projection
+	// check. A second, independent generation read would tear this page.
+	b.afterEventsPrefixRow = sync.OnceFunc(func() { gen = eventTestReceipt(t, writer) })
+	old, err := b.ReadEventWindow(t.Context(), "")
+	if err != nil || old.Generation != "" || old.Head.Seq != 1 || gen == "" {
+		t.Fatalf("old window: %+v %v", old, err)
+	}
+	if err := b.Change(0, "delivery", func(x *Tx) error { return old.CheckState(x.State) }); !errors.Is(err, notify.ErrCursorGeneration) {
+		t.Fatalf("stale writer: %v", err)
+	}
+	if err := appendDoneEvent(writer, 2); err != nil {
+		t.Fatal(err)
+	}
+	win, err := b.ReadEventWindow(t.Context(), "")
+	if err != nil || win.Generation != gen || win.Head.Seq != 3 {
+		t.Fatalf("new window: %+v %v", win, err)
+	}
+	for _, c := range []notify.Cursor{{}, {Seq: 1}, {Seq: 99}} {
+		for _, input := range [][]string{nil, {""}, {gen, gen}, {gen + ", " + gen}, {strings.ToUpper(gen)}} {
+			if err := win.CheckAck(c, input); !errors.Is(err, notify.ErrCursorGeneration) {
+				t.Fatalf("ack %v %q: %v", c, input, err)
+			}
+		}
+	}
+	if err := win.CheckAck(notify.Cursor{}, []string{gen}); err != nil {
+		t.Fatal(err)
+	}
+	if err := win.CheckAck(notify.Cursor{Seq: 1, Idx: 1}, []string{gen}); !errors.Is(err, notify.ErrInvalidCursor) {
+		t.Fatalf("bounds: %v", err)
+	}
+	for _, after := range []notify.Cursor{{}, {Seq: 1}, {Seq: 2}, {Seq: 3}} {
+		page, err := win.Page(after, 10, []string{gen})
+		file, g, readErr := EventPageFile(t.Context(), path, after, 10, []string{gen})
+		if err != nil || readErr != nil || g != gen || !reflect.DeepEqual(file, page) {
+			t.Fatalf("file parity: %+v %v / %+v %v", file, readErr, page, err)
+		}
+	}
+	// Read the detached, clipped prefix concurrently with an index extension.
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 50 {
+			page, err := old.Page(notify.Cursor{}, 1, nil)
+			if err != nil || page.HeadSeq != 1 || len(page.RecentEvents) != 1 || page.RecentEvents[0].Task != "T1" {
+				t.Errorf("prefix changed: %+v %v", page, err)
+				return
+			}
+			clear(page.RecentEvents)
+		}
+	})
+	for i := 3; i <= 5; i++ {
+		if err := appendDoneEvent(writer, i); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.ReadEventWindow(t.Context(), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wg.Wait()
+}
+
+func TestEventGenerationRejectsDamagedReceipt(t *testing.T) {
+	for _, damage := range []string{"projection", "truncated", "kind", "timestamp", "predecessor"} {
+		t.Run(damage, func(t *testing.T) {
+			b, path := openTestEventsBook(t)
+			if err := appendDoneEvent(b, 1); err != nil {
+				t.Fatal(err)
+			}
+			gen := eventTestReceipt(t, b)
+			if _, err := b.ReadEventWindow(t.Context(), ""); err != nil {
+				t.Fatal(err)
+			}
+			switch damage {
+			case "projection":
+				if _, err := b.db.Exec(`UPDATE book_state SET state_sha256=?`, strings.Repeat("0", 64)); err != nil {
+					t.Fatal(err)
+				}
+			case "truncated":
+				if _, err := b.db.Exec(`DROP TRIGGER permanent; DELETE FROM book_events WHERE seq=2`); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				st, err := b.View(0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r := st.MigrationReceipts[gen]
+				m := Mark{r.AtMs, "migration_receipt", gen}
+				switch damage {
+				case "kind":
+					m.Kind = "delivery"
+				case "timestamp":
+					r.AtMs++
+				case "predecessor":
+					r.KeptRows = 0
+					r.DroppedTelemetryRows = 1
+				}
+				p, err := marshalPatch(State{MigrationReceipts: map[string]MigrationReceipt{gen: r}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var prev string
+				if err := b.db.QueryRow(`SELECT sha256 FROM book_events WHERE seq=1`).Scan(&prev); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := b.db.Exec(`DROP TRIGGER immutable; UPDATE book_events SET event_kind=?,payload_json=?,sha256=? WHERE seq=2`, m.Kind, p, digest(2, m, "book.MigrationReceipt", prev, p)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := b.EventsSince(0, 0, 1); !errors.Is(err, notify.ErrBookCorrupt) {
+					t.Fatalf("rehashed invalid receipt: %v", err)
+				}
+			}
+			if _, err := b.ReadEventWindow(t.Context(), ""); !errors.Is(err, notify.ErrBookCorrupt) {
+				t.Fatalf("downgraded: %v", err)
+			}
+			if p, g, err := EventPageFile(t.Context(), path, notify.Cursor{}, 1, nil); !errors.Is(err, notify.ErrBookCorrupt) || g != "" || p.NextCursor != "" {
+				t.Fatalf("file downgraded: %+v %q %v", p, g, err)
+			}
+		})
+	}
+}
+
+func TestDeliveryFreezeRejectsUncertainPositionsAndRestores(t *testing.T) {
+	b, path := openTestEventsBook(t)
+	if err := appendDoneEvent(b, 1); err != nil {
+		t.Fatal(err)
+	}
+	put := func(ref string) {
+		t.Helper()
+		if err := b.Change(0, "delivery", func(x *Tx) error {
+			x.Put(Signal{ID: webhookID, Kind: "delivery", At: x.At, Ref: fmt.Sprintf(ref, x.At)})
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, ref := range []string{
+		`{"acked_cursor":"1:0","max_served_cursor":"1:0","updated_at":%d,"generation":"wrong"}`,
+		`{"acked_cursor":"1:0","acked_cursor":"1:0","max_served_cursor":"1:0","updated_at":%d}`,
+		`{"acked_cursor":"0:0","max_served_cursor":"0:0","updated_at":%d}`,
+		`{"acked_cursor":"1:1","max_served_cursor":"1:1","updated_at":%d}`,
+		`{"acked_cursor":"1:0","max_served_cursor":"1:0","updated_at":%d,"last_error":"HTTP_400"}`,
+	} {
+		put(ref)
+		if err := b.FreezeDeliveries(t.Context(), []string{"webhook"}); !errors.Is(err, ErrBookBusy) {
+			t.Fatalf("uncertain checkpoint: %v", err)
+		}
+	}
+	put(`{"acked_cursor":"1:0","max_served_cursor":"1:0","updated_at":%d}`)
+	prior, err := b.ReadEventWindow(t.Context(), "webhook")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, list := range [][]string{nil, {"webhook", "webhook"}, {"webhook", "unknown"}, {"Webhook"}} {
+		if err := b.FreezeDeliveries(t.Context(), list); !errors.Is(err, notify.ErrInvalidConsumer) {
+			t.Fatalf("preflight %v: %v", list, err)
+		}
+	}
+	if err := b.FreezeDeliveries(t.Context(), []string{"webhook"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Change(0, "delivery", func(x *Tx) error { return prior.CheckState(x.State) }); !errors.Is(err, ErrMaintenance) {
+		t.Fatalf("stale write: %v", err)
+	}
+	b.Close()
+	if _, _, err := EventPageFile(t.Context(), path, notify.Cursor{}, 1, nil); !errors.Is(err, ErrMaintenance) {
+		t.Fatalf("frozen file reader: %v", err)
+	}
+	b, err = OpenExisting(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if _, err := b.ReadEventWindow(t.Context(), "webhook"); !errors.Is(err, ErrMaintenance) {
+		t.Fatalf("restart lost freeze: %v", err)
+	}
+	if err := b.ResumeDeliveries(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := b.ReadEventWindow(t.Context(), "webhook")
+	if err != nil || resumed.Signal != prior.Signal {
+		t.Fatalf("rollback changed checkpoint: %+v %v", resumed.Signal, err)
+	}
+	if err := b.FreezeDeliveries(t.Context(), []string{"webhook"}); err != nil {
+		t.Fatal(err)
+	}
+	// Source drift after the freeze cannot be silently assigned a new generation.
+	if err := appendDoneEvent(b, 2); err != nil {
+		t.Fatal(err)
+	}
+	eventTestReceipt(t, b)
+	if _, err := b.ReadEventWindow(t.Context(), "webhook"); !errors.Is(err, notify.ErrBookCorrupt) {
+		t.Fatalf("accepted uncertain map: %v", err)
+	}
+	if _, _, err := EventPageFile(t.Context(), path, notify.Cursor{}, 1, nil); !errors.Is(err, notify.ErrBookCorrupt) {
+		t.Fatalf("read-only bridge accepted source drift: %v", err)
+	}
+}
+
+func TestDeliveryIdentityAndSilentBoundaries(t *testing.T) {
+	for _, hasEvent := range []bool{false, true} {
+		t.Run(fmt.Sprintf("event=%t", hasEvent), func(t *testing.T) {
+			b, path := openTestEventsBook(t)
+			if hasEvent {
+				if err := appendDoneEvent(b, 1); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := b.Change(0, "seed", func(x *Tx) error { x.Put(Project{ID: "df"}); return nil }); err != nil {
+				t.Fatal(err)
+			}
+			// A bootstrap can confirm a silent row, not the row that emitted
+			// the last event. Both cases must have a nonzero resume cursor.
+			if err := b.Change(0, "delivery", func(x *Tx) error {
+				ref := fmt.Sprintf(`{"acked_cursor":"%d:0","max_served_cursor":"%d:0","updated_at":%d}`, x.Seq, x.Seq, x.At)
+				x.Put(Signal{ID: "delivery:reader", Kind: "delivery", At: x.At, Ref: ref})
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.FreezeDeliveries(t.Context(), []string{"reader"}); err != nil {
+				t.Fatal(err)
+			}
+			s, err := b.View(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gen := strings.Repeat("e", 64)
+			if err := b.Change(s.Last+1, "migration_receipt", func(x *Tx) error {
+				x.Put(MigrationReceipt{ID: gen, SourceHeadSHA256: gen, BackupSHA256: strings.Repeat("b", 64), PolicyVersion: migrationPolicy, SourceSeq: x.Seq, KeptRows: x.Seq, AtMs: x.At})
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := appendDoneEvent(b, 2); err != nil {
+				t.Fatal(err)
+			}
+			win, err := b.ReadEventWindow(t.Context(), "reader")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ds, mapped, err := win.Delivery(win.Signal)
+			if err != nil || !mapped || ds.Generation != gen || ds.AckedCursor != ds.MaxServedCursor {
+				t.Fatalf("checkpoint: %+v %t %v", ds, mapped, err)
+			}
+			after, err := notify.ParseCursor(ds.AckedCursor)
+			if err != nil || after.IsBootstrap() {
+				t.Fatalf("unsafe resume: %+v %v", after, err)
+			}
+			p, g, err := EventPageFile(t.Context(), path, after, 50, []string{gen})
+			if err != nil || g != gen || len(p.Events) != 1 || p.Events[0].Task != "T2" {
+				t.Fatalf("resume: %+v %v", p, err)
+			}
+			late := win.Signal
+			late.Ref = strings.Replace(late.Ref, strconv.FormatInt(late.At, 10), strconv.FormatInt(s.Last+2, 10), 1)
+			late.At = s.Last + 2
+			if _, _, err := win.Delivery(late); !errors.Is(err, notify.ErrCursorGeneration) {
+				t.Fatalf("late old-generation writer: %v", err)
+			}
+			if !hasEvent {
+				return
+			}
+			// Deliberately change each coordinate without changing any numeric
+			// cursor; the retained in-range position must not be sufficient.
+			for _, mutate := range []func(*notify.EventIdentity){
+				func(k *notify.EventIdentity) { k.Kind = notify.KindTaskFailed },
+				func(k *notify.EventIdentity) { k.Entity = "another" },
+				func(k *notify.EventIdentity) { k.AtMs++ },
+				func(k *notify.EventIdentity) { k.Ordinal++ },
+			} {
+				state, err := b.View(0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				seal := win.seal
+				mutate(&seal.Identity)
+				raw, err := json.Marshal(seal)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sig := state.Signals[deliveryFenceID]
+				sig.Ref = string(raw)
+				state.Signals[deliveryFenceID] = sig
+				copy := win
+				if err := copy.bind(state); !errors.Is(err, notify.ErrBookCorrupt) {
+					t.Fatalf("accepted false identity %+v: %v", seal, err)
+				}
+			}
+		})
+	}
+}
+
 func TestEventsSinceGoldenAllSevenKindsAndReplayImmutability(t *testing.T) {
 	b, dbPath := openTestEventsBook(t)
 	sha1 := strings.Repeat("1", 40)

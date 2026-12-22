@@ -14,6 +14,7 @@ import (
 	"df3/internal/telemetry"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1593,6 +1594,115 @@ func TestAPIFactoryEventsTamperReturns500BookCorrupt(t *testing.T) {
 		if len(errBody) != 1 || errBody["error"] != "BOOK_CORRUPT" {
 			t.Fatalf("GET %s body=%v, want {error: BOOK_CORRUPT}", target, errBody)
 		}
+	}
+}
+
+func TestAPIFactoryEventsGeneration(t *testing.T) {
+	b, err := book.Open(filepath.Join(t.TempDir(), "private", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if err := b.Change(10, "seed", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "df"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const header = "X-Book-Generation"
+	gen, wrong := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	srv := Server{Host: "127.0.0.1:7313", Live: b, Secret: rand.Text() + rand.Text(), Write: true}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	request := func(after string, values []string, status int, generation string) notify.Response {
+		t.Helper()
+		url := ts.URL + "/api/factory-events?mode=live"
+		if after != "" {
+			url += "&after=" + after
+		}
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = srv.Host
+		req.Header.Set("Authorization", "Bearer "+srv.Secret)
+		for _, v := range values {
+			req.Header.Add(header, v)
+		}
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != status {
+			t.Fatalf("GET after=%q headers=%q: %v %d %s", after, values, err, resp.StatusCode, body)
+		}
+		got := resp.Header.Values(header)
+		if generation == "" && len(got) != 0 || generation != "" && !reflect.DeepEqual(got, []string{generation}) {
+			t.Fatalf("generation %q want %q", got, generation)
+		}
+		var page notify.Response
+		if status == http.StatusConflict {
+			if strings.TrimSpace(string(body)) != `{"error":"CURSOR_GENERATION"}` {
+				t.Fatalf("conflict leaked a page: %s", body)
+			}
+		} else if json.Unmarshal(body, &page) != nil || strings.Contains(string(body), gen) {
+			t.Fatalf("unexpected page %s", body)
+		}
+		return page
+	}
+	for _, after := range []string{"", "0:0", "1:0"} {
+		request(after, nil, 200, "")
+		request(after, []string{""}, 200, "")
+		request(after, []string{gen}, 409, "")
+		request(after, []string{"", ""}, 409, "")
+	}
+	if err := b.Change(20, "migration_receipt", func(x *book.Tx) error {
+		x.Put(book.MigrationReceipt{ID: gen, SourceHeadSHA256: gen, BackupSHA256: wrong, SourceSeq: 3, KeptRows: 1, DroppedTelemetryRows: 2, AtMs: x.At, PolicyVersion: "split-v1"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, after := range []string{"", "0:0"} {
+		if got := request(after, nil, 200, gen); got.NextCursor != "2:0" {
+			t.Fatalf("bootstrap: %+v", got)
+		}
+		request(after, []string{gen}, 200, gen)
+	}
+	if err := b.Change(30, "task", func(x *book.Tx) error {
+		x.Put(book.Task{ID: "T1", Project: "df", Status: "done"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, after := range []string{"", "0:0", "1:0", "2:0", "99:0"} {
+		for _, values := range [][]string{{""}, {wrong}, {gen, gen}, {gen, ""}, {gen + "," + gen}} {
+			request(after, values, 409, "")
+		}
+		if after != "" && after != "0:0" {
+			request(after, nil, 409, "")
+		}
+	}
+	for range 2 {
+		page := request("1:0", []string{gen}, 200, gen)
+		if len(page.Events) != 1 || page.Events[0].Task != "T1" || page.NextCursor != "3:0" {
+			t.Fatalf("retry: %+v", page)
+		}
+	}
+	// The loopback API must not acquire a writable ACK endpoint.
+	req := httptest.NewRequest(http.MethodPost, "/api/factory-events/ack", strings.NewReader(`{"consumer":"reader","cursor":"3:0"}`))
+	req.Host = srv.Host
+	req.Header.Set("Authorization", "Bearer "+srv.Secret)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(header, gen)
+	rr := httptest.NewRecorder()
+	srv.ServeHTTP(rr, req)
+	if rr.Code < 400 {
+		t.Fatalf("loopback ACK: %d", rr.Code)
+	}
+	if st, err := b.View(0); err != nil || st.Seq != 3 || len(st.Signals) != 0 {
+		t.Fatalf("GET mutated state: %d %v", st.Seq, err)
 	}
 }
 

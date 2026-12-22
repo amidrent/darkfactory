@@ -1646,13 +1646,7 @@ var (
 
 // DeliveryState is the canonical JSON payload persisted in book.Signal.Ref
 // under ID "delivery:<consumer>" (Kind: "delivery").
-type DeliveryState struct {
-	AckedCursor     string `json:"acked_cursor"`
-	MaxServedCursor string `json:"max_served_cursor"`
-	UpdatedAt       int64  `json:"updated_at"`
-	LastErrorCursor string `json:"last_error_cursor,omitempty"`
-	LastError       string `json:"last_error,omitempty"`
-}
+type DeliveryState = notify.DeliveryState
 
 func deliverySignalID(consumer string) string {
 	return "delivery:" + consumer
@@ -1671,11 +1665,7 @@ func encodeDeliveryState(ds DeliveryState) (string, error) {
 }
 
 func decodeDeliveryState(ref string) (DeliveryState, error) {
-	var ds DeliveryState
-	if err := json.Unmarshal([]byte(ref), &ds); err != nil {
-		return DeliveryState{}, err
-	}
-	return ds, nil
+	return notify.DecodeDeliveryState(ref)
 }
 
 func eventsRequestCanceled(r *http.Request, err error) bool {
@@ -1737,94 +1727,140 @@ func (s Server) handleFactoryEvents(w http.ResponseWriter, r *http.Request) {
 		after = parsed
 	}
 
-	var resp notify.Response
-	switch {
-	case s.Book != nil:
-		resp, err = s.Book.EventsSinceContext(r.Context(), after.Seq, after.Idx, limit)
-	case s.ReadOnlyPath != "":
-		resp, err = book.EventsSinceFile(r.Context(), s.ReadOnlyPath, after.Seq, after.Idx, limit)
-	default:
-		writeError(w, http.StatusServiceUnavailable, "book_unavailable")
-		return
-	}
-	if err != nil {
+	headers := r.Header.Values(notify.GenerationHeader)
+	for range 3 {
+		var window book.EventWindow
+		var resp notify.Response
 		switch {
-		case eventsRequestCanceled(r, err):
-			return
-		case errors.Is(err, notify.ErrInvalidCursor):
-			writeError(w, http.StatusBadRequest, "INVALID_CURSOR")
-		case errors.Is(err, notify.ErrInvalidLimit):
-			writeError(w, http.StatusBadRequest, "INVALID_LIMIT")
-		case errors.Is(err, notify.ErrBookCorrupt):
-			writeError(w, http.StatusInternalServerError, "BOOK_CORRUPT")
+		case s.Book != nil:
+			window, err = s.Book.ReadEventWindow(r.Context(), consumer)
+			if err == nil {
+				resp, err = window.Page(after, limit, headers)
+			}
+		case s.ReadOnlyPath != "":
+			resp, window.Generation, err = book.EventPageFile(r.Context(), s.ReadOnlyPath, after, limit, headers)
 		default:
-			writeError(w, http.StatusServiceUnavailable, "book_unavailable")
+			err = book.ErrDenied
 		}
-		return
-	}
-
-	raw, err := json.Marshal(resp)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "events_encode_failed")
-		return
-	}
-	if s.Token != "" && bytes.Contains(raw, []byte(s.Token)) {
-		writeError(w, http.StatusInternalServerError, "events_encode_failed")
-		return
-	}
-
-	if s.Write && s.Book != nil {
-		nextCur, pErr := notify.ParseCursor(resp.NextCursor)
-		if pErr != nil {
+		if err != nil {
+			writeEventError(w, r, err)
+			return
+		}
+		var advance bool
+		var ds DeliveryState
+		if s.Write && s.Book != nil {
+			ds, advance, err = servedCheckpoint(window, &resp, after.IsBootstrap())
+			if err != nil {
+				writeEventError(w, r, err)
+				return
+			}
+		}
+		raw, encErr := json.Marshal(resp)
+		if encErr != nil || len(raw) > notify.MaxPayloadBytes || s.Token != "" && bytes.Contains(raw, []byte(s.Token)) {
 			writeError(w, http.StatusInternalServerError, "events_encode_failed")
 			return
 		}
-		if wErr := persistServedCursor(s.Book, consumer, nextCur); wErr != nil {
-			writeError(w, http.StatusInternalServerError, "book_write_failed")
-			return
+		if advance {
+			err = saveDelivery(s.Book, &window, consumer, ds, false)
+			if errors.Is(err, errAckRetry) {
+				continue
+			}
+			if err != nil {
+				writeEventError(w, r, err)
+				return
+			}
 		}
+		if window.Generation != "" {
+			w.Header().Set(notify.GenerationHeader, window.Generation)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(raw)
+		return
 	}
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(raw)
+	writeEventError(w, r, errAckRetry)
 }
 
-func persistServedCursor(b *book.Book, consumer string, nextCur notify.Cursor) error {
-	sigID := deliverySignalID(consumer)
-	return b.Change(0, "bridge_delivery", func(x *book.Tx) error {
-		sig := x.Signals[sigID]
-		if sig.ID == "" {
-			ds := DeliveryState{
-				AckedCursor:     "0:0",
-				MaxServedCursor: nextCur.String(),
-				UpdatedAt:       x.At,
-			}
-			ref, err := encodeDeliveryState(ds)
-			if err != nil {
-				return err
-			}
-			x.Put(book.Signal{ID: sigID, Kind: "delivery", Ref: ref, At: x.At})
-			return nil
+func writeEventError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case eventsRequestCanceled(r, err):
+		return
+	case errors.Is(err, notify.ErrCursorGeneration):
+		writeError(w, http.StatusConflict, notify.ErrCursorGeneration.Error())
+	case errors.Is(err, notify.ErrInvalidCursor):
+		writeError(w, http.StatusBadRequest, "INVALID_CURSOR")
+	case errors.Is(err, notify.ErrInvalidLimit):
+		writeError(w, http.StatusBadRequest, "INVALID_LIMIT")
+	case errors.Is(err, notify.ErrBookCorrupt):
+		writeError(w, http.StatusInternalServerError, "BOOK_CORRUPT")
+	default:
+		writeError(w, http.StatusServiceUnavailable, "book_unavailable")
+	}
+}
+
+func servedCheckpoint(window book.EventWindow, resp *notify.Response, bootstrap bool) (DeliveryState, bool, error) {
+	next, err := notify.ParseCursor(resp.NextCursor)
+	if err != nil {
+		return DeliveryState{}, false, err
+	}
+	if window.Signal.ID == "" {
+		return DeliveryState{AckedCursor: "0:0", MaxServedCursor: resp.NextCursor, Generation: window.Generation}, true, nil
+	}
+	ds, mapped, err := window.Delivery(window.Signal)
+	if err != nil {
+		return DeliveryState{}, false, err
+	}
+	if mapped && !bootstrap {
+		return DeliveryState{}, false, notify.ErrCursorGeneration
+	}
+	ack, _ := notify.ParseCursor(ds.AckedCursor)
+	served, _ := notify.ParseCursor(ds.MaxServedCursor)
+	if bootstrap && window.Generation != "" && !ack.IsBootstrap() && window.Position(ack) < window.Position(next) {
+		// A delayed rebootstrap must not skip notifications that arrived
+		// after cutover; recent_events is only a display suffix.
+		*resp = notify.BuildBootstrapAt(resp.HeadSeq, ack, resp.RecentEvents)
+		return ds, mapped, nil
+	}
+	if window.Position(next) <= window.Position(served) {
+		// Keep the writable consumer's bootstrap boundary ACKable without
+		// granting ACK authority over arbitrary later (unserved) silent rows.
+		if bootstrap && next != served {
+			*resp = notify.BuildBootstrapAt(resp.HeadSeq, served, resp.RecentEvents)
 		}
-		ds, err := decodeDeliveryState(sig.Ref)
-		if err != nil {
-			ds = DeliveryState{AckedCursor: "0:0", MaxServedCursor: nextCur.String(), UpdatedAt: x.At}
-		} else {
-			existingMax, mErr := notify.ParseCursor(ds.MaxServedCursor)
-			if mErr == nil && notify.CompareCursor(nextCur, existingMax) <= 0 {
-				return nil
-			}
-			ds.MaxServedCursor = nextCur.String()
-			ds.UpdatedAt = x.At
+		return ds, mapped, nil
+	}
+	ds.MaxServedCursor = resp.NextCursor
+	return ds, true, nil
+}
+
+// Commit against the very same generation and consumer fact used to compute
+// the page/ACK. Only a pre-write CAS miss is retryable, never an uncertain commit.
+func saveDelivery(b *book.Book, window *book.EventWindow, consumer string, ds DeliveryState, requireHead bool) error {
+	if ds.Generation != window.Generation {
+		return notify.ErrCursorGeneration
+	}
+	id := deliverySignalID(consumer)
+	var saved book.Signal
+	err := b.Change(0, "delivery", func(x *book.Tx) error {
+		if err := window.CheckState(x.State); err != nil {
+			return err
 		}
+		if x.Signals[id] != window.Signal || requireHead && int64(x.Seq) != window.Head.Seq {
+			return errAckRetry
+		}
+		ds.UpdatedAt = x.At
 		ref, err := encodeDeliveryState(ds)
 		if err != nil {
 			return err
 		}
-		x.Put(book.Signal{ID: sigID, Kind: "delivery", Ref: ref, At: x.At})
+		saved = book.Signal{ID: id, Kind: "delivery", Ref: ref, At: x.At}
+		x.Put(saved)
 		return nil
 	})
+	if err == nil {
+		window.Signal = saved
+	}
+	return err
 }
 
 type factoryEventAckRequest struct {
@@ -1832,125 +1868,109 @@ type factoryEventAckRequest struct {
 	Cursor   string `json:"cursor"`
 }
 
-func (s Server) handleFactoryEventsAck(w http.ResponseWriter, r *http.Request) {
-	if !s.Write || s.Book == nil {
-		writeError(w, http.StatusForbidden, "READ_ONLY")
-		return
-	}
-	raw, fields, errStatus, errCode := readStrictJSON(w, r)
-	if errStatus != 0 {
-		writeError(w, errStatus, errCode)
-		return
+func readFactoryAck(w http.ResponseWriter, r *http.Request) (string, notify.Cursor, int, string) {
+	raw, fields, status, code := readStrictJSON(w, r)
+	if status != 0 {
+		return "", notify.Cursor{}, status, code
 	}
 	if !hasOnlyKeys(fields, "consumer", "cursor") {
-		writeError(w, http.StatusBadRequest, "unknown_fields")
-		return
+		return "", notify.Cursor{}, http.StatusBadRequest, "unknown_fields"
 	}
 	var req factoryEventAckRequest
 	if err := decodeStrictStruct(raw, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_payload")
-		return
+		return "", notify.Cursor{}, http.StatusBadRequest, "invalid_payload"
 	}
 	if !notify.ValidConsumer(req.Consumer) {
-		writeError(w, http.StatusBadRequest, "INVALID_CONSUMER")
-		return
+		return "", notify.Cursor{}, http.StatusBadRequest, "INVALID_CONSUMER"
 	}
 	cur, err := notify.ParseCursor(req.Cursor)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "INVALID_CURSOR")
+		return "", notify.Cursor{}, http.StatusBadRequest, "INVALID_CURSOR"
+	}
+	return req.Consumer, cur, 0, ""
+}
+
+func (s Server) handleFactoryEventsAck(w http.ResponseWriter, r *http.Request) {
+	headers := r.Header.Values(notify.GenerationHeader)
+	if s.Book == nil {
+		if s.ReadOnlyPath != "" {
+			_, gen, err := book.EventPageFile(r.Context(), s.ReadOnlyPath, notify.Cursor{}, 1, headers)
+			if err == nil {
+				err = notify.CheckGeneration(gen, headers, false)
+			}
+			if err != nil {
+				writeEventError(w, r, err)
+				return
+			}
+		}
+		writeError(w, http.StatusForbidden, "READ_ONLY")
 		return
 	}
-
-	sigID := deliverySignalID(req.Consumer)
-	var writeErr error
+	// Decode once to select the checkpoint. Generation is mandatory even
+	// for zero, retries, malformed bodies and read-only rejections.
+	var consumer string
+	var cur notify.Cursor
+	status, code := http.StatusForbidden, "READ_ONLY"
+	if s.Write {
+		consumer, cur, status, code = readFactoryAck(w, r)
+	}
+	var window book.EventWindow
+	var err error
 	for range 3 {
-		headSeq, bootstrapCur, inspectErr := s.Book.InspectCursorContext(r.Context(), cur.Seq, cur.Idx)
-		if inspectErr != nil {
-			switch {
-			case eventsRequestCanceled(r, inspectErr):
-				return
-			case errors.Is(inspectErr, notify.ErrInvalidCursor):
-				writeError(w, http.StatusBadRequest, "INVALID_CURSOR")
-			case errors.Is(inspectErr, notify.ErrBookCorrupt):
-				writeError(w, http.StatusInternalServerError, "BOOK_CORRUPT")
-			default:
-				writeError(w, http.StatusServiceUnavailable, "book_unavailable")
-			}
+		window, err = s.Book.ReadEventWindow(r.Context(), consumer)
+		if err == nil {
+			err = window.CheckAck(cur, headers)
+		}
+		if err == nil && status != 0 {
+			writeError(w, status, code)
 			return
 		}
-		writeErr = s.Book.Change(0, "bridge_ack", func(x *book.Tx) error {
-			sig := x.Signals[sigID]
-			if sig.ID == "" {
-				if int64(x.Seq) != headSeq {
-					return errAckRetry
-				}
-				if notify.CompareCursor(cur, bootstrapCur) != 0 {
-					return notify.ErrInvalidCursor
-				}
-				ds := DeliveryState{
-					AckedCursor:     cur.String(),
-					MaxServedCursor: cur.String(),
-					UpdatedAt:       x.At,
-				}
-				ref, err := encodeDeliveryState(ds)
-				if err != nil {
-					return err
-				}
-				x.Put(book.Signal{ID: sigID, Kind: "delivery", Ref: ref, At: x.At})
-				return nil
-			}
-			ds, err := decodeDeliveryState(sig.Ref)
-			if err != nil {
-				return notify.ErrInvalidCursor
-			}
-			maxServed, err := notify.ParseCursor(ds.MaxServedCursor)
-			if err != nil {
-				return notify.ErrInvalidCursor
-			}
-			acked, err := notify.ParseCursor(ds.AckedCursor)
-			if err != nil {
-				return notify.ErrInvalidCursor
-			}
-			if notify.CompareCursor(cur, maxServed) > 0 {
-				return notify.ErrInvalidCursor
-			}
-			cmp := notify.CompareCursor(cur, acked)
-			if cmp < 0 {
-				return notify.ErrInvalidCursor
-			}
-			if cmp == 0 {
-				return nil
-			}
-			ds.AckedCursor = cur.String()
-			ds.UpdatedAt = x.At
-			ref, err := encodeDeliveryState(ds)
-			if err != nil {
-				return err
-			}
-			x.Put(book.Signal{ID: sigID, Kind: "delivery", Ref: ref, At: x.At})
-			return nil
-		})
-		if !errors.Is(writeErr, errAckRetry) {
+		if err == nil {
+			err = s.acknowledge(&window, consumer, cur)
+		}
+		if !errors.Is(err, errAckRetry) {
 			break
 		}
 	}
-	if writeErr != nil {
-		switch {
-		case errors.Is(writeErr, notify.ErrInvalidCursor):
-			writeError(w, http.StatusBadRequest, "INVALID_CURSOR")
-		case errors.Is(writeErr, notify.ErrBookCorrupt):
-			writeError(w, http.StatusInternalServerError, "BOOK_CORRUPT")
-		default:
-			writeError(w, http.StatusInternalServerError, "book_write_failed")
-		}
+	if err != nil {
+		writeEventError(w, r, err)
 		return
 	}
-
+	if window.Generation != "" {
+		w.Header().Set(notify.GenerationHeader, window.Generation)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":           true,
-		"consumer":     req.Consumer,
+		"consumer":     consumer,
 		"acked_cursor": cur.String(),
 	})
+}
+
+func (s Server) acknowledge(window *book.EventWindow, consumer string, cur notify.Cursor) error {
+	if window.Signal.ID == "" {
+		if cur != window.Head {
+			return notify.ErrInvalidCursor
+		}
+		ds := DeliveryState{AckedCursor: cur.String(), MaxServedCursor: cur.String(), Generation: window.Generation}
+		return saveDelivery(s.Book, window, consumer, ds, true)
+	}
+	ds, mapped, err := window.Delivery(window.Signal)
+	if err != nil {
+		return err
+	}
+	if mapped {
+		return notify.ErrCursorGeneration // GET bootstrap installs the new boundary
+	}
+	acked, _ := notify.ParseCursor(ds.AckedCursor)
+	served, _ := notify.ParseCursor(ds.MaxServedCursor)
+	if notify.CompareCursor(cur, acked) < 0 || notify.CompareCursor(cur, served) > 0 {
+		return notify.ErrInvalidCursor
+	}
+	if cur == acked {
+		return nil
+	}
+	ds.AckedCursor = cur.String()
+	return saveDelivery(s.Book, window, consumer, ds, false)
 }
 
 // ── Loopback Webhook Validation & Delivery Pump (§2.6 / W1-05b) ─────────────
@@ -2164,62 +2184,41 @@ func (p *WebhookPump) Step(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	st, err := p.book.View(0)
-	if err != nil {
-		p.log("dfc bridge webhook: error=BOOK_UNAVAILABLE")
-		return err
-	}
-	sigID := deliverySignalID(notify.ReservedWebhookConsumer)
-	sig := st.Signals[sigID]
-	if sig.ID == "" {
+	return p.book.WithDeliveryLock(ctx, func() error {
 		for range 5 {
-			resp, bErr := p.book.EventsSinceContext(ctx, 0, 0, 1)
-			if bErr != nil {
-				p.log("dfc bridge webhook: error=BOOTSTRAP_FAILED")
-				return bErr
+			window, err := p.book.ReadEventWindow(ctx, notify.ReservedWebhookConsumer)
+			if err != nil {
+				p.log("dfc bridge webhook: error=BOOK_UNAVAILABLE")
+				return err
 			}
-			wErr := p.book.Change(0, "bridge_webhook_init", func(x *book.Tx) error {
-				if x.Signals[sigID].ID != "" {
-					return nil
-				}
-				if int64(x.Seq) != resp.HeadSeq {
-					return errAckRetry
-				}
-				ds := DeliveryState{
-					AckedCursor:     resp.NextCursor,
-					MaxServedCursor: resp.NextCursor,
-					UpdatedAt:       x.At,
-				}
-				ref, eErr := encodeDeliveryState(ds)
-				if eErr != nil {
-					return eErr
-				}
-				x.Put(book.Signal{ID: sigID, Kind: "delivery", Ref: ref, At: x.At})
-				return nil
-			})
-			if errors.Is(wErr, errAckRetry) {
-				continue
+			if window.Signal.ID != "" {
+				return p.flush(ctx, window)
 			}
-			if wErr != nil {
-				p.log("dfc bridge webhook: error=BOOK_WRITE_FAILED")
-				return wErr
+			// Only a truly new subscription may skip history.
+			ds := DeliveryState{Generation: window.Generation, AckedCursor: window.Head.String(), MaxServedCursor: window.Head.String()}
+			err = saveDelivery(p.book, &window, notify.ReservedWebhookConsumer, ds, true)
+			if !errors.Is(err, errAckRetry) {
+				return err
 			}
-			return nil
 		}
-		p.log("dfc bridge webhook: error=BOOK_WRITE_FAILED")
 		return errAckRetry
-	}
+	})
+}
 
-	ds, err := decodeDeliveryState(sig.Ref)
-	if err != nil {
+func (p *WebhookPump) flush(ctx context.Context, window book.EventWindow) error {
+	ds, mapped, err := window.Delivery(window.Signal)
+	if err != nil || ds.AckedCursor != ds.MaxServedCursor {
 		p.log("dfc bridge webhook: error=INVALID_DELIVERY_STATE")
-		return err
+		return errors.Join(notify.ErrInvalidCursor, err)
 	}
-	ackedCur, err := notify.ParseCursor(ds.AckedCursor)
-	if err != nil {
-		p.log("dfc bridge webhook: error=INVALID_DELIVERY_CURSOR")
-		return err
+	if mapped {
+		// Persist the override before any side effect. A restart between this
+		// write and the first POST resumes at exactly the mapped boundary.
+		if err := saveDelivery(p.book, &window, notify.ReservedWebhookConsumer, ds, false); err != nil {
+			return err
+		}
 	}
+	ackedCur, _ := notify.ParseCursor(ds.AckedCursor)
 
 	for {
 		if ctx.Err() != nil {
@@ -2230,16 +2229,12 @@ func (p *WebhookPump) Step(ctx context.Context) error {
 			// When delivery:webhook was initialized on an empty Book (head_seq == 0),
 			// the init signal itself was committed at seq 1 with 0 projected events.
 			// Polling from 1:0 avoids bootstrap mode and delivers events from seq >= 2.
-			curState, vErr := p.book.View(0)
-			if vErr != nil {
-				return vErr
-			}
-			if curState.Seq == 0 {
-				return nil
-			}
 			after = notify.Cursor{Seq: 1, Idx: 0}
+			if window.Position(after) != 0 {
+				return notify.ErrInvalidCursor
+			}
 		}
-		resp, eErr := p.book.EventsSinceContext(ctx, after.Seq, after.Idx, notify.MaxLimit)
+		resp, eErr := window.Page(after, notify.MaxLimit, []string{ds.Generation})
 		if eErr != nil {
 			if errors.Is(eErr, notify.ErrBookCorrupt) {
 				p.log("dfc bridge webhook: error=BOOK_CORRUPT")
@@ -2259,7 +2254,7 @@ func (p *WebhookPump) Step(ctx context.Context) error {
 			if pErr != nil {
 				return pErr
 			}
-			delivered, permErrCode, dErr := p.deliverEvent(ctx, ev)
+			delivered, permErrCode, dErr := p.deliverEvent(ctx, ev, ds.Generation)
 			if dErr != nil {
 				return dErr
 			}
@@ -2267,7 +2262,11 @@ func (p *WebhookPump) Step(ctx context.Context) error {
 				// Retriable exhaustion: stop current cycle without advancing acked_cursor.
 				return nil
 			}
-			if wErr := p.recordWebhookProgress(evCur, permErrCode); wErr != nil {
+			ds.AckedCursor, ds.MaxServedCursor = ev.Cursor, ev.Cursor
+			if permErrCode != "" {
+				ds.LastErrorCursor, ds.LastError = ev.Cursor, permErrCode
+			}
+			if wErr := saveDelivery(p.book, &window, notify.ReservedWebhookConsumer, ds, false); wErr != nil {
 				p.log("dfc bridge webhook: cursor=%s error=BOOK_WRITE_FAILED", ev.Cursor)
 				return wErr
 			}
@@ -2302,7 +2301,7 @@ func (p *WebhookPump) backoffForAttempt(attempt int) time.Duration {
 // event. Returns (true, "", nil) on 2xx success, (true, code, nil) on permanent
 // non-retriable 3xx/4xx rejection, (false, "", nil) on retriable exhaustion, or
 // (false, "", ctxErr) when cancelled.
-func (p *WebhookPump) deliverEvent(ctx context.Context, ev notify.Event) (advance bool, permErrCode string, err error) {
+func (p *WebhookPump) deliverEvent(ctx context.Context, ev notify.Event, generation string) (advance bool, permErrCode string, err error) {
 	payload, mErr := json.Marshal(ev)
 	if mErr != nil {
 		return false, "", mErr
@@ -2322,7 +2321,12 @@ func (p *WebhookPump) deliverEvent(ctx context.Context, ev notify.Event) (advanc
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Darkfactory-Cursor", ev.Cursor)
-		req.Header.Set("Idempotency-Key", ev.Cursor)
+		key := ev.Cursor
+		if generation != "" {
+			req.Header.Set(notify.GenerationHeader, generation)
+			key = generation + ":" + ev.Cursor // numeric positions can be reused after compaction
+		}
+		req.Header.Set("Idempotency-Key", key)
 		if p.authValue != "" {
 			req.Header.Set("Authorization", "Bearer"+" "+p.authValue)
 		}
@@ -2377,33 +2381,4 @@ func (p *WebhookPump) deliverEvent(ctx context.Context, ev notify.Event) (advanc
 	}
 	p.log("dfc bridge webhook: cursor=%s error=%s attempts=%d", ev.Cursor, lastCode, WebhookMaxAttempts)
 	return false, "", nil
-}
-
-func (p *WebhookPump) recordWebhookProgress(evCur notify.Cursor, permErrCode string) error {
-	sigID := deliverySignalID(notify.ReservedWebhookConsumer)
-	return p.book.Change(0, "bridge_webhook_ack", func(x *book.Tx) error {
-		var ds DeliveryState
-		if sig := x.Signals[sigID]; sig.ID != "" {
-			if parsed, err := decodeDeliveryState(sig.Ref); err == nil {
-				ds = parsed
-			}
-		}
-		if existingAck, err := notify.ParseCursor(ds.AckedCursor); err != nil || notify.CompareCursor(evCur, existingAck) > 0 {
-			ds.AckedCursor = evCur.String()
-		}
-		if existingMax, err := notify.ParseCursor(ds.MaxServedCursor); err != nil || notify.CompareCursor(evCur, existingMax) > 0 {
-			ds.MaxServedCursor = evCur.String()
-		}
-		if permErrCode != "" {
-			ds.LastErrorCursor = evCur.String()
-			ds.LastError = permErrCode
-		}
-		ds.UpdatedAt = x.At
-		ref, err := encodeDeliveryState(ds)
-		if err != nil {
-			return err
-		}
-		x.Put(book.Signal{ID: sigID, Kind: "delivery", Ref: ref, At: x.At})
-		return nil
-	})
 }

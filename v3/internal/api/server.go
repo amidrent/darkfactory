@@ -921,11 +921,17 @@ func (s Server) serveFactoryEvents(w http.ResponseWriter, r *http.Request, db *b
 		}
 		after = parsed
 	}
-	resp, err := db.EventsSinceContext(r.Context(), after.Seq, after.Idx, limit)
+	window, err := db.ReadEventWindow(r.Context(), "")
+	var resp notify.Response
+	if err == nil {
+		resp, err = window.Page(after, limit, r.Header.Values(notify.GenerationHeader))
+	}
 	if err != nil {
 		switch {
 		case r.Context().Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)):
 			return
+		case errors.Is(err, notify.ErrCursorGeneration):
+			writeJSONError(w, http.StatusConflict, notify.ErrCursorGeneration.Error())
 		case errors.Is(err, notify.ErrInvalidCursor):
 			writeJSONError(w, http.StatusBadRequest, "INVALID_CURSOR")
 		case errors.Is(err, notify.ErrInvalidLimit):
@@ -941,6 +947,9 @@ func (s Server) serveFactoryEvents(w http.ResponseWriter, r *http.Request, db *b
 	if err != nil {
 		http.Error(w, "Книга недоступна", http.StatusInternalServerError)
 		return
+	}
+	if window.Generation != "" {
+		w.Header().Set(notify.GenerationHeader, window.Generation)
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(raw)
