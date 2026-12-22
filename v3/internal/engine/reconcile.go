@@ -127,7 +127,7 @@ func (e *Engine) reconcileLocalMerge(x *book.Tx, t book.Task) error {
 			}
 		}
 		if !landed {
-			p, ok := reconstructGreenProof(x.State, t, t.PendingMergeMain, e.LastVerified, t.PendingMergeBranch, e.checks())
+			p, ok := reconstructGreenProofAt(x.State, t, t.PendingMergeMain, e.LastVerified, t.PendingMergeBranch, e.checks(), e.Stage3CutoverAt)
 			if !ok {
 				return nil
 			}
@@ -311,11 +311,13 @@ func (e *Engine) reconcilePass(spool string) (time.Duration, error) {
 	var wait time.Duration
 	observed := make(map[string]takeover)
 	ready := make(map[string][]runObservation)
+	last := s.LastReleaseStep(e.Project)
 	for id, t := range s.Tasks {
 		l := s.Leases[id]
 		merge := t.Status == "merging" && t.PendingMergeBranch != ""
+		releasing := t.Status == "releasing" || last.Task == id && outstandingRelease(s, last)
 		simplify := pendingSimplification(t) && slices.Contains([]string{"running", "reviewing", "checking", "queued"}, t.Status)
-		if t.Project != e.Project || l.Token == "" && !merge && !simplify {
+		if t.Project != e.Project || l.Token == "" && !merge && !simplify && !releasing {
 			continue
 		}
 		if _, active := e.active.Load(l.Token); active || l.Token != "" && (l.ID != id || l.Project != e.Project) {
@@ -342,7 +344,9 @@ func (e *Engine) reconcilePass(spool string) (time.Duration, error) {
 		if !absent {
 			continue
 		}
-		if missing || l.Token != "" && !merge && (len(runs) == 0 || simplify) {
+		// A confirmation-only release has no agent launch. A missing
+		// receipt for a bound run still requires the full takeover grace.
+		if missing || l.Token != "" && !merge && !releasing && (len(runs) == 0 || simplify) {
 			remaining := scheduler.LeaseDuration - now.Sub(o.since)
 			if remaining > 0 {
 				if !supervised && l.Until <= now.UnixMilli() && !slices.ContainsFunc(runs, func(r runObservation) bool { return r.run.Tab != "" }) {
@@ -350,6 +354,14 @@ func (e *Engine) reconcilePass(spool string) (time.Duration, error) {
 				}
 				continue
 			}
+		}
+		// Releasing starts only after the last run has closed. Observe Git
+		// and the installation outside the generic expiry transaction.
+		if releasing && !slices.ContainsFunc(runs, func(o runObservation) bool { return o.run.End == 0 }) {
+			if err := e.reconcileRelease(s, t, l); err != nil {
+				return 0, err
+			}
+			continue
 		}
 		ready[id] = runs
 	}

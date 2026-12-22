@@ -228,6 +228,25 @@ func (e *Engine) Validate() error {
 	if err := e.validatePublication(); err != nil {
 		return err
 	}
+	// openSite calls Validate before enroll changes Project.Push. In particular
+	// a legacy quick docs proof can be Green only under local-only policy.
+	if e.Publish && e.B != nil {
+		s, err := e.B.View(0)
+		if err != nil {
+			return err
+		}
+		project := s.Projects[e.Project]
+		project.Push = true
+		s.Projects = maps.Clone(s.Projects)
+		if project.ID != "" {
+			s.Projects[e.Project] = project
+		}
+		for _, p := range s.Proofs {
+			if s.Tasks[p.Task].Project == e.Project && !release.Green(s, p) {
+				return fault.New("RELEASE_PROOF_DRIFT", "Keep publication disabled: an earlier acceptance would not be Green under this enrollment")
+			}
+		}
+	}
 	if (len(e.Files) == 0) == (e.L1Cmd == "") {
 		return fault.New("L1_CONFIG", "Configure either files or l1_cmd for the project")
 	}
@@ -497,6 +516,11 @@ func (a *attempt) change(kind string, finish bool, fn func(*book.Tx) error) erro
 		if finish {
 			v.Token, v.Until = "", 0
 			x.Put(v)
+		} else if (kind == "releasing" || kind == "release_fence") && g.cancel != nil && v.Until < g.deadline.UnixMilli() {
+			// Pipeline also checks the durable deadline. Checkpoint an already
+			// renewed grant at effect boundaries, never renew from a Book row.
+			v.Until = g.deadline.UnixMilli()
+			x.Put(v)
 		}
 		if err := fn(x); err != nil {
 			return err
@@ -584,10 +608,14 @@ func (e *Engine) work(ctx context.Context, l book.Lease) error {
 	}
 	defer a.keepAlive()()
 	if err = a.execute(s); err != nil {
-		if errors.Is(err, errPendingMerge) {
+		if errors.Is(err, errPendingMerge) || errors.Is(err, errPendingRelease) {
 			// Only Reconcile may resolve the durable intent. Keep the daemon alive
 			// even if the Book is temporarily unable to release this lease.
-			_ = a.change("merge_pending", true, func(*book.Tx) error { return nil })
+			kind := "merge_pending"
+			if errors.Is(err, errPendingRelease) {
+				kind = "release_pending"
+			}
+			_ = a.change(kind, true, func(*book.Tx) error { return nil })
 			return nil
 		}
 		if err == errQuota {
@@ -1244,15 +1272,21 @@ func (a *attempt) plan(steps []runtime.Step) error {
 }
 
 func hasReleaseConfirm(s book.State, taskID, sha string) bool {
+	return releaseConfirmedAt(s, taskID, sha, max(s.Last, time.Now().UnixMilli()))
+}
+
+func releaseConfirmedAt(s book.State, taskID, sha string, at int64) bool {
 	if taskID == "" || !release.SHA.MatchString(sha) {
 		return false
 	}
-	for _, d := range s.Decisions {
-		if d.Task != taskID || d.SHA != sha || d.Actor != "owner" || d.Choice != 0 {
+	for id, d := range s.Decisions {
+		if id == "" || d.ID != id || d.Task != taskID || d.SHA != sha || d.Actor != "owner" || d.Choice != 0 || d.At <= 0 || d.At > at {
 			continue
 		}
 		q := s.Questions[d.Question]
-		if q.ID == d.Question && q.Task == taskID && q.Kind == "release_confirm" && q.SHA == sha && q.Status == "answered" {
+		revoked, expired, consumed := s.DecisionStatus(id, at)
+		if !revoked && !expired && consumed == "" && q.ID != "" && q.ID == d.Question && q.Task == taskID && q.Project == s.Tasks[taskID].Project &&
+			q.Kind == "release_confirm" && q.SHA == sha && q.Status == "answered" && q.At <= d.At {
 			return true
 		}
 	}
@@ -1264,12 +1298,12 @@ func reconstructGreenProof(s book.State, t book.Task, main, base, branch string,
 }
 
 func reconstructGreenProofAt(s book.State, t book.Task, main, base, branch string, files []verify.File, cutoverAt int64) (book.Proof, bool) {
-	if !release.SHA.MatchString(t.SHA) || len(files) == 0 {
+	if !release.SHA.MatchString(t.SHA) || len(files) == 0 || !CanExecuteCodeTask(s, t, cutoverAt) {
 		return book.Proof{}, false
 	}
 	if t.Role == "recovery" {
 		failed, ok := release.PendingRecovery(s, t)
-		if !ok || main != t.PinnedMain || base != failed.Base || branch != failed.Branch || !CanExecuteCodeTask(s, s.Tasks[t.Parent], cutoverAt) {
+		if !ok || main != t.PinnedMain || base != failed.Base || branch != failed.Branch {
 			return book.Proof{}, false
 		}
 	}
@@ -1449,8 +1483,8 @@ func (a *attempt) execute(s book.State) error {
 		a.attemptID = p.AttemptID
 		return a.finishGreen(s, p, effectiveScope)
 	}
-	if a.t.ReviewedSHA != "" || a.t.Simplification == "done" {
-		return fault.New("PROOF_INVALID", "Cannot resume the transformed candidate without its exact review and check receipts")
+	if a.t.ReviewedSHA != "" || a.t.Simplification == "done" || a.Publish && hasReleaseConfirm(s, a.t.ID, a.t.SHA) {
+		return fault.New("PROOF_INVALID", "Cannot resume the transformed or confirmed candidate without its exact review and check receipts")
 	}
 	w, err := a.workerRun(s)
 	if err != nil {

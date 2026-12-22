@@ -2,11 +2,15 @@ package engine
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"df3/internal/book"
 	"df3/internal/release"
 	"df3/internal/runtime"
 	"df3/internal/scheduler"
 	"df3/internal/verify"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -99,11 +103,10 @@ func (b *bareRemoteTransport) Step(_ context.Context, stage, sha string) (string
 		}
 		return sha, nil
 	case "rollback":
-		if _, err := localBareGit(b.repo, "push", "--force", b.bareRemote, sha+":"+ref); err != nil {
-			return "", err
-		}
+		// This legacy embedded simulation restores only the installation;
+		// never rewind Git. The native drill below publishes the checked R.
 		out, err := localBareGit(b.repo, "ls-remote", "--exit-code", b.bareRemote, ref)
-		if err != nil || !strings.HasPrefix(strings.TrimSpace(out), sha+"\t"+ref) {
+		if err != nil || out != b.deployedSHA+"\t"+ref {
 			return "", book.ErrDenied
 		}
 		b.deployedSHA = sha
@@ -242,7 +245,7 @@ func (d *dagLifecycleAdapter) Call(ctx context.Context, j runtime.Job) (runtime.
 //  2. L1 check failure -> automatic rework -> L1 pass -> independent cross-family
 //     Blind L2 (REQUEST_CHANGES -> rework -> APPROVE) -> Book Proof.
 //  3. Full release staging pipeline: push -> ci -> deploy -> smoke FAIL ->
-//     verified rollback on disposable local bare remote -> automatic recovery
+//     simulated artifact restoration without rewriting Git -> automatic recovery
 //     task T05 scheduled -> T05 passes push -> ci -> deploy -> smoke ->
 //     verified_in_book Proof P2!
 func TestFullFactoryDAGReworkAndReleaseRollback(t *testing.T) {
@@ -424,10 +427,10 @@ test('l1_gate', () => {
 		t.Fatal(err)
 	}
 	remoteHeadAfterRollback := strings.Fields(remoteOut)[0]
-	if remoteHeadAfterRollback != baseSHA {
-		t.Fatalf("bare remote was not rolled back to base %s, got %s", baseSHA, remoteHeadAfterRollback)
-	}
 	p1 := s5.Proofs["P1"]
+	if remoteHeadAfterRollback != p1.SHA || transport.deployedSHA != baseSHA {
+		t.Fatal("embedded restore moved Git or failed to restore B")
+	}
 	if p1.Task != "T04" || p1.Failed != "smoke" || p1.Rollback != baseSHA || release.Verified(s5, p1) {
 		t.Fatalf("unexpected failed release proof P1: %+v", p1)
 	}
@@ -618,5 +621,503 @@ func TestFullLifecyclePostCutoverDualReviewAndRecovery(t *testing.T) {
 	}
 	if s2.Requests["R1"].Status != "done" || s2.Tasks["T02"].Release != "verified_in_book" {
 		t.Fatalf("expected R1 done and T02 verified_in_book, got R1=%+v T02=%+v", s2.Requests["R1"], s2.Tasks["T02"])
+	}
+}
+
+// Exercise the actual Pipeline (including publication's disposable Git dir),
+// never a network endpoint. Only the HTTPS helper inside this networkless
+// namespace is replaced: upload-pack and receive-pack use a private bare repo.
+func isolatedPublisher(t *testing.T) bool {
+	t.Helper()
+	if os.Args[0] == "/engine.test" {
+		if _, err := os.Stat("/pack"); err != nil {
+			t.Fatal("missing isolated pack helper")
+		}
+		for _, role := range []string{"AUTHOR", "COMMITTER"} {
+			t.Setenv("GIT_"+role+"_NAME", "Factory")
+			t.Setenv("GIT_"+role+"_EMAIL", "factory@localhost")
+		}
+		return true
+	}
+	// Each subtest owns a different mount, PID and network namespace.
+	t.Parallel()
+	dir := t.TempDir()
+	tool := func(name, body string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("#!/bin/sh\nset -eu\n"+body), 0700); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	helper := tool("remote", `
+[ "$2" = https://github.com/example/agent-catalog.git ]
+exec /usr/lib/git-core/git-remote-ext "$1" '/pack %S'
+`)
+	pack := tool("pack", `
+case "$1" in
+ git-upload-pack) ;;
+ git-receive-pack) echo push >> /tmp/sends ;;
+ *) exit 1 ;;
+esac
+unset GIT_DIR GIT_OBJECT_DIRECTORY GIT_WORK_TREE GIT_ALTERNATE_OBJECT_DIRECTORIES
+exec /usr/bin/"$1" /tmp/remote.git
+`)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), "/usr/bin/bwrap", "--die-with-parent", "--unshare-user", "--unshare-pid", "--unshare-net",
+		"--clearenv", "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "GOMAXPROCS", "2", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+		"--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--chdir", "/tmp",
+		"--ro-bind", helper, "/usr/lib/git-core/git-remote-http", "--ro-bind", pack, "/pack",
+		"--ro-bind", exe, "/engine.test", "/engine.test", "-test.v", "-test.run=^"+strings.ReplaceAll(t.Name(), "/", "$/^")+"$", "-test.failfast")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("isolated native publication: %v\n%s", err, out)
+	}
+	t.Logf("%s", out)
+	return false
+}
+
+type stagedPublisher struct {
+	*mergeRig
+	plan           release.Target
+	key            ed25519.PrivateKey
+	binding        book.ReleaseBinding
+	dir, cut, when string
+	failSmoke      bool
+	probes         int
+}
+
+func (f *stagedPublisher) write(name, body string, mode os.FileMode) {
+	f.must(os.WriteFile(filepath.Join(f.dir, name), []byte(body), mode))
+}
+
+func (f *stagedPublisher) read(name string) string {
+	raw, err := os.ReadFile(filepath.Join(f.dir, name))
+	f.must(err)
+	return string(raw)
+}
+
+func newStagedPublisher(t *testing.T, rejectInverse bool) *stagedPublisher {
+	t.Helper()
+	m := newMergeRig(t, true, book.ProfileHardened)
+	m.L1Cmd = "test -f README.md && (test -f src/a || test ! -d src)"
+	if rejectInverse {
+		m.L1Cmd = "test -f src/a" // S passes, isolated R must fail
+	}
+	m.run("T01")
+	m.Policy = barePolicy(m.Policy)
+	m.must(os.Mkdir(filepath.Join(m.Home, "spool"), 0700))
+	m.must(os.Symlink(m.remote.bareRemote, "/tmp/remote.git"))
+	t.Cleanup(func() { m.must(os.Remove("/tmp/remote.git")) })
+	m.must(os.WriteFile("/tmp/sends", nil, 0600))
+	f := &stagedPublisher{mergeRig: m, dir: t.TempDir()}
+	m.must(os.Chmod(f.dir, 0700))
+	f.write("installed", m.base, 0600)
+	f.write("trace", "", 0600)
+	for _, stage := range []string{"ci", "deploy", "smoke"} {
+		f.write(stage, `#!/bin/sh
+set -eu
+echo "$1" >> trace
+cat
+`, 0700)
+	}
+	f.write("rollback", `#!/bin/sh
+set -eu
+[ "$1" = rollback ] && [ -f restore.json ] || exit 1
+echo restore >> trace
+printf '%s' "$2" > installed
+printf '%s\n' "$2"
+`, 0700)
+	f.authorize("T01")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	if got := releaseRemoteHead(ctx, f.Transport.(release.Pipeline)); got != f.base {
+		t.Fatalf("unreachable disposable remote: got %q", got)
+	}
+	return f
+}
+
+func (f *stagedPublisher) authorize(task string) {
+	sha := f.approve(task)
+	s := f.state()
+	w := latestCompletedWorker(s, s.Tasks[task])
+	pub, key, err := ed25519.GenerateKey(nil)
+	f.must(err)
+	f.key = key
+	f.binding = book.ReleaseBinding{Project: f.Project, Task: task, AttemptID: w.AttemptID, SHA: sha}
+	manifest := fmt.Sprintf(`{"task":%q,"attempt":%q,"candidate":%q,"activation_key":%q}`, task, w.AttemptID, sha, hex.EncodeToString(pub))
+	f.write("site.json", manifest, 0600)
+	f.plan = release.Target{Project: f.Project, Repo: f.Repo, Branch: f.Branch, SHA: sha, Base: f.base, ManifestSHA256: sha256Hex([]byte(manifest)),
+		Remote: "https://github.com/example/agent-catalog.git", AskPass: filepath.Join(f.dir, "askpass"), SmokeAction: f.SmokeCmd, SmokeTimeout: time.Minute}
+	f.bind()
+}
+
+func (f *stagedPublisher) bind() {
+	target := release.RemoteBinding{Remote: f.plan.Remote, Visibility: "public"}
+	f.Adapter = runtime.Gateway{Dir: filepath.Join(f.Home, "spool"), Runner: "/usr/bin/true", Idle: time.Minute, Wall: time.Minute,
+		Interactive: &runtime.Interactive{Machine: "isolated"}}
+	f.Transport = release.Pipeline{Branch: f.Branch, Project: f.Project, Repo: f.Repo, Binding: target, Runner: f,
+		Native:        release.Native{Remote: f.plan.Remote, AskPass: f.plan.AskPass},
+		ObserveRemote: func(context.Context, string) (release.RemoteBinding, error) { return target, nil },
+		RollbackL1: func(context.Context, string, string, string) ([]byte, error) {
+			f.t.Fatal("the engine used a supplied rollback bypass")
+			return nil, book.ErrDenied
+		}}
+	f.must(f.Validate())
+}
+
+func (f *stagedPublisher) Plan(sha string) (release.Target, error) {
+	if f.cut != "" {
+		v := f.state().LastReleaseStep(f.Project)
+		if v.Stage == f.cut && (f.when == "before" && v.Outcome == book.ReleaseIntent || f.when == "recorded" && v.Outcome != book.ReleaseIntent ||
+			f.when == "after" && v.Outcome == book.ReleaseIntent && f.didAct(v)) {
+			panic(f) // stop between durable facts, never inside a Book callback
+		}
+	}
+	target := f.plan
+	if sha == target.Base {
+		target.SHA, target.ManifestSHA256 = sha, strings.Repeat("b", 64)
+	} else if sha != target.SHA {
+		return release.Target{}, book.ErrDenied
+	}
+	return target, nil
+}
+
+func (f *stagedPublisher) Hygiene(_ context.Context, repo, base, sha string) error {
+	if repo != f.Repo || base != f.base || sha != f.plan.SHA && !exactInverse(repo, base, f.plan.SHA, sha) {
+		return book.ErrDenied
+	}
+	return nil
+}
+
+func (f *stagedPublisher) Installed(_ context.Context, stage string, target release.Target) (string, error) {
+	if stage == book.ReleaseSmoke && target.SHA == f.base {
+		f.probes++
+	}
+	return f.read("installed"), nil
+}
+
+func (f *stagedPublisher) Activation(context.Context) ([]byte, error) {
+	sha, stage := f.read("installed"), book.ReleaseDeploy
+	if sha == f.base {
+		stage = book.ReleaseRestore
+	}
+	return []byte(fmt.Sprintf(`{"active_sha":%q,"deployment_key":%q,"manifest_sha256":%q}`, sha, f.binding.StageKey(stage), f.plan.ManifestSHA256)), nil
+}
+
+func (f *stagedPublisher) sign(stage, sha, head string) {
+	id := f.binding.StageKey(stage)
+	line := fmt.Sprintf(`{"stage":%q,"key":%q,"manifest":%q,"sha":%q,"head":%q,"nonce":%q,"previous":0}`+"\n",
+		stage, id, f.plan.ManifestSHA256, sha, head, sha256Hex([]byte(rand.Text())))
+	sig := ed25519.Sign(f.key, []byte(line+"active\n0\n"))
+	ack := fmt.Sprintf(`{"key":%q,"sha":%q,"state":"active","pid":0,"signature":%q}`, id, sha, hex.EncodeToString(sig))
+	f.write("activation-"+id+".jsonl", line+ack, 0600)
+}
+
+func (f *stagedPublisher) Run(ctx context.Context, inv release.Invocation) ([]byte, error) {
+	v := f.state().LastReleaseStep(f.Project)
+	if v.ID != inv.Key || v.Outcome != book.ReleaseIntent || v.Stage != inv.Stage || inv.Key != f.binding.StageKey(inv.Stage) {
+		return nil, book.ErrDenied
+	}
+	raw, err := inv.Execute(ctx, f.plan)
+	var fields map[string]any
+	if err != nil || json.Unmarshal(raw, &fields) != nil {
+		return nil, book.ErrDenied
+	}
+	switch inv.Stage {
+	case book.ReleaseCI:
+		fields["l1"], fields["remote_checks"] = true, true
+	case book.ReleaseDeploy:
+		f.write("installed", inv.SHA, 0600)
+		f.sign(inv.Stage, inv.SHA, inv.SHA)
+		fields["activated"] = true
+	case book.ReleaseSmoke:
+		fields["healthy"] = !f.failSmoke
+		if f.failSmoke {
+			fields["log_sha256"] = strings.Repeat("c", 64)
+		}
+	}
+	return json.Marshal(fields)
+}
+
+func (f *stagedPublisher) didAct(v book.ReleaseStep) bool {
+	switch v.Stage {
+	case book.ReleaseMerge, book.ReleaseRevertFF:
+		return f.mainSHA() != v.Expected.Local
+	case book.ReleasePush, book.ReleaseRevertPush:
+		return f.git(f.remote.bareRemote, "rev-parse", "refs/heads/main") != v.Expected.Remote
+	case book.ReleaseCI, book.ReleaseDeploy:
+		return strings.Contains(f.read("trace"), v.Stage)
+	case book.ReleaseSmoke:
+		return strings.Contains(f.read("trace"), f.SmokeCmd)
+	case book.ReleaseCompensate:
+		results, err := filepath.Glob(filepath.Join(f.Home, "spool", "*.result"))
+		f.must(err)
+		return len(results) == 1
+	case book.ReleaseRestore:
+		return f.read("installed") == f.base
+	case book.ReleaseProbe:
+		return f.probes == 1
+	}
+	return false
+}
+
+func (f *stagedPublisher) interrupt(stage, when string) {
+	f.t.Helper()
+	f.cut, f.when = stage, when
+	before := len(f.state().Proofs)
+	defer func() {
+		got := recover()
+		if got != nil && got != f {
+			panic(got)
+		}
+		f.cut = ""
+		s := f.state()
+		last := s.LastReleaseStep(f.Project)
+		if got != f || last.Stage != stage || len(s.Proofs) != before || s.Tasks[f.binding.Task].Status != "releasing" {
+			f.t.Fatalf("missed %s/%s: last=%s/%s, questions=%+v, trace=%s", stage, when, last.Stage, last.Outcome, s.Questions, f.read("trace"))
+		}
+	}()
+	f.run(f.binding.Task)
+}
+
+func (f *stagedPublisher) counters() string {
+	sends, err := os.ReadFile("/tmp/sends")
+	f.must(err)
+	return fmt.Sprintf("%s/%s/%d", sends, f.read("trace"), f.probes)
+}
+
+func (f *stagedPublisher) recoverTwice() book.State {
+	f.t.Helper()
+	before := f.counters()
+	var s book.State
+	for i := range 2 {
+		f.restart()
+		f.bind()
+		f.reconcile()
+		current := f.state()
+		if current.Leases[f.binding.Task].Token != "" || f.counters() != before || i == 1 && current.Seq != s.Seq {
+			f.t.Fatalf("restart %d repeated an effect or release disposition: %q -> %q", i, before, f.counters())
+		}
+		s = current
+	}
+	return s
+}
+
+func (f *stagedPublisher) assertFrozen(s book.State) {
+	f.t.Helper()
+	q := s.Questions["Q2"]
+	if len(s.Questions) != 2 || q.Status != "open" || q.Kind != "red_stop" || !strings.HasPrefix(q.Text, "RELEASE_UNCERTAIN") ||
+		s.Tasks["T01"].Status != "waiting_owner" || len(s.Proofs) != 0 || len(s.Tasks) != 1 || s.Requests["R1"].Closed != 0 ||
+		releaseLaneOpen(s, book.Task{ID: "next", Project: f.Project, Role: "release"}) {
+		f.t.Fatalf("unresolved release was not fenced: %+v", s.Questions)
+	}
+}
+
+func TestReleaseCrashBoundaries(t *testing.T) {
+	// Interrupt after the intent, after the real action but before the
+	// observation, and after the result. Final results are tested separately.
+	for _, stage := range []string{book.ReleaseAccepted, book.ReleaseMerge, book.ReleasePush, book.ReleaseCI, book.ReleaseDeploy,
+		book.ReleaseSmoke, book.ReleaseCompensate, book.ReleaseRevertFF, book.ReleaseRevertPush, book.ReleaseRestore, book.ReleaseProbe} {
+		t.Run(stage, func(t *testing.T) {
+			if !isolatedPublisher(t) {
+				return
+			}
+			for _, when := range []string{"before", "after", "recorded"} {
+				if stage == book.ReleaseAccepted && when != "recorded" || stage == book.ReleaseProbe && when == "recorded" {
+					continue
+				}
+				t.Run(when, func(t *testing.T) {
+					f := newStagedPublisher(t, false)
+					f.failSmoke = true
+					f.interrupt(stage, when)
+					if strings.Contains(f.read("trace"), "restore") {
+						f.sign(book.ReleaseRestore, f.base, f.mainSHA())
+					}
+					prior := f.state().LastReleaseStep(f.Project)
+					local, remote := f.mainSHA(), f.git(f.remote.bareRemote, "rev-parse", "refs/heads/main")
+					s := f.recoverTwice()
+					f.assertFrozen(s)
+					v := s.LastReleaseStep(f.Project)
+					if f.mainSHA() != local || f.git(f.remote.bareRemote, "rev-parse", "refs/heads/main") != remote {
+						t.Fatal("takeover changed a ref")
+					}
+					if when == "recorded" {
+						if v != prior {
+							t.Fatal("overwrote a durable result")
+						}
+						return
+					}
+					want := book.ReleaseUncertain
+					switch stage {
+					case book.ReleaseMerge, book.ReleasePush, book.ReleaseDeploy, book.ReleaseRevertFF, book.ReleaseRevertPush, book.ReleaseRestore:
+						if when == "after" {
+							want = book.ReleaseOK
+						}
+					}
+					if v.Outcome != want || v.ID != prior.ResultKey(stage) || v.Observed != (book.ReleaseHeads{Local: local, Remote: remote, Deployed: f.read("installed")}) {
+						t.Fatalf("want %s: got %s (%s), observed %+v", want, v.Outcome, v.FailureCode, v.Observed)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestReleaseUnsentResetRestart(t *testing.T) {
+	if !isolatedPublisher(t) {
+		return
+	}
+	for _, when := range []string{"before", "after", "recorded"} {
+		t.Run(when, func(t *testing.T) {
+			f := newStagedPublisher(t, false)
+			f.interrupt(book.ReleasePush, "before")
+			// Model the private transport's definite Start failure. A missing
+			// push acknowledgement alone must never authorize this branch.
+			push := f.state().LastReleaseStep(f.Project)
+			f.must(f.B.Change(0, "release_step", func(x *book.Tx) error {
+				return release.RecordEvidence(x, push, book.ReleaseEvidence{Observed: push.Expected, Outcome: book.ReleaseFailed,
+					FailureCode: "RELEASE_NOT_PUSHED", FailureDigest: sha256Hex([]byte("not sent")), EvidenceSHA256: sha256Hex([]byte(push.ID))})
+			}))
+			f.must(f.B.Change(0, "release_step", func(x *book.Tx) error {
+				_, err := release.BeginIntent(x, push.ReleaseBinding, book.ReleaseReset)
+				return err
+			}))
+			if when != "before" {
+				f.git(f.Repo, "reset", "--keep", f.base)
+			}
+			if when == "recorded" {
+				reset := f.state().LastReleaseStep(f.Project)
+				f.must(f.B.Change(0, "release_step", func(x *book.Tx) error {
+					return release.RecordEvidence(x, reset, book.ReleaseEvidence{Outcome: book.ReleaseOK, EvidenceSHA256: sha256Hex([]byte(reset.ID)),
+						Observed: book.ReleaseHeads{Local: f.base, Remote: f.base, Deployed: f.base}})
+				}))
+			}
+			s := f.recoverTwice()
+			if when == "before" {
+				f.assertFrozen(s)
+				if f.mainSHA() != push.SHA {
+					t.Fatal("reset replayed after losing the writer")
+				}
+			} else if p := s.Proofs["P1"]; p.Failed != book.ReleasePush || p.Push != "" || p.Rollback != "" || f.mainSHA() != f.base ||
+				len(s.Tasks) != 1 || s.Questions["Q2"].Kind != "red_stop" || f.counters() != "//0" {
+				t.Fatal("unsent push became a release or scheduled repair")
+			}
+		})
+	}
+}
+
+func TestReleaseRejectsUnprovenRestart(t *testing.T) {
+	for _, drift := range []string{"signature", "activation-key", "remote", "manifest", "scope", "dirty", "consent", "disabled"} {
+		t.Run(drift, func(t *testing.T) {
+			if !isolatedPublisher(t) {
+				return
+			}
+			f := newStagedPublisher(t, false)
+			f.interrupt(book.ReleaseSmoke, "recorded")
+			switch drift {
+			case "signature":
+				name := "activation-" + f.binding.StageKey(book.ReleaseDeploy) + ".jsonl"
+				f.write(name, strings.Replace(f.read(name), `"signature":"`, `"signature":"ff`, 1), 0600)
+			case "activation-key":
+				f.binding.AttemptID = "another-attempt"
+			case "remote":
+				advance := f.git(f.Repo, "commit-tree", f.plan.SHA+"^{tree}", "-p", f.plan.SHA, "-m", "external advance")
+				_, err := f.remote.push(advance)
+				f.must(err)
+			case "manifest":
+				f.plan.ManifestSHA256 = strings.Repeat("d", 64)
+			case "scope":
+				f.changeTask("T01", func(task *book.Task) { task.AllowedPaths = []string{"src/"} })
+			case "dirty":
+				f.must(os.WriteFile(filepath.Join(f.Repo, "foreign"), []byte("preserve"), 0600))
+			case "consent":
+				f.must(f.B.Change(0, "drift", func(x *book.Tx) error {
+					q := x.Questions["Q1"]
+					q.SHA = f.base
+					x.Put(q)
+					return nil
+				}))
+			case "disabled":
+				f.must(f.B.Change(0, "disable", func(x *book.Tx) error {
+					project := x.Projects[f.Project]
+					project.Push = false
+					x.Put(project)
+					return nil
+				}))
+			}
+			f.assertFrozen(f.recoverTwice())
+		})
+	}
+}
+
+func TestReleaseRollbackRunsEnrolledL1(t *testing.T) {
+	if !isolatedPublisher(t) {
+		return
+	}
+	f := newStagedPublisher(t, true)
+	f.failSmoke = true
+	f.run("T01")
+	s := f.recoverTwice()
+	last := s.LastReleaseStep(f.Project)
+	if last.Stage != book.ReleaseCompensate || last.Outcome != book.ReleaseFailed || s.Proofs["P1"].RollbackCommit != "" ||
+		len(s.Tasks) != 1 || s.Questions["Q2"].Kind != "red_stop" || f.mainSHA() != f.plan.SHA || f.counters() != "push\n/ci\ndeploy\ncatalog-read\n/0" {
+		t.Fatalf("failed inverse L1 escaped the gate: %s/%s %s", last.Stage, last.Outcome, f.counters())
+	}
+	results, err := filepath.Glob(filepath.Join(f.Home, "spool", "*.result"))
+	f.must(err)
+	if len(results) != 1 {
+		t.Fatalf("rollback L1 ran %d times", len(results))
+	}
+	r, err := runtime.Receipt(strings.TrimSuffix(results[0], ".result"))
+	if err != nil || r.Exit == 0 || !exactInverse(f.Repo, f.base, f.plan.SHA, r.SHA) {
+		t.Fatal("the failed check was not bound to R", err)
+	}
+}
+
+func TestReleaseNativeStagedRestart(t *testing.T) {
+	if !isolatedPublisher(t) {
+		return
+	}
+	for _, stage := range []string{book.ReleaseSmoke, book.ReleaseProbe} {
+		t.Run(stage, func(t *testing.T) {
+			f := newStagedPublisher(t, false)
+			f.failSmoke = stage == book.ReleaseProbe
+			f.interrupt(stage, "recorded")
+			if f.failSmoke {
+				f.sign(book.ReleaseRestore, f.base, f.mainSHA())
+			}
+			s := f.recoverTwice()
+			p := s.Proofs["P1"]
+			if len(s.Proofs) != 1 || !release.Green(s, p) || f.mainSHA() != f.git(f.remote.bareRemote, "rev-parse", "refs/heads/main") {
+				t.Fatalf("missing terminal proof: %+v", s.Questions)
+			}
+			if !f.failSmoke {
+				if !release.Verified(s, p) || f.counters() != "push\n/ci\ndeploy\ncatalog-read\n/0" || f.mainSHA() != p.SHA {
+					t.Fatal("unverified or repeated release", f.counters())
+				}
+			} else if len(s.Tasks) != 2 || len(s.Decisions) != 2 || !scheduler.Proven(s, s.Tasks["T02"]) || !exactInverse(f.Repo, f.base, p.SHA, p.RollbackCommit) ||
+				p.Rollback != f.base || p.RollbackCommit != f.mainSHA() || f.counters() != "push\npush\n/ci\ndeploy\ncatalog-read\nrestore\n/1" {
+				t.Fatal("missing or repeated compensation or d-fix", f.counters(), s.Questions)
+			} else {
+				// Repair starts at the real R while B is still installed. The
+				// accepted repair no longer has PendingRecovery dispatch authority.
+				f.Adapter = f.mergeRig
+				f.runners["T02"] = &dualHarness{editFile: "src/a"}
+				f.run("T02")
+				f.authorize("T02")
+				f.failSmoke = false
+				f.interrupt(book.ReleaseSmoke, "recorded")
+				s = f.recoverTwice()
+				fixed := s.Proofs["P2"]
+				if len(s.Tasks) != 2 || len(s.Proofs) != 2 || len(s.Decisions) != 3 || s.Proofs["P1"] != p || !release.Green(s, p) ||
+					!release.Verified(s, fixed) || fixed.Main != p.RollbackCommit || fixed.Base != p.Base || fixed.AttemptID == p.AttemptID ||
+					f.counters() != "push\npush\npush\n/ci\ndeploy\ncatalog-read\nrestore\nci\ndeploy\ncatalog-read\n/1" {
+					t.Fatal("repair restart lost the parent or duplicated a stage", f.counters(), s.Questions)
+				}
+			}
+		})
 	}
 }

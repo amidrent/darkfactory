@@ -9,11 +9,13 @@ import (
 	"df3/internal/verify"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 )
 
 var (
 	errPendingMerge     = errors.New("local merge awaits reconciliation")
+	errPendingRelease   = errors.New("release awaits reconciliation")
 	errIgnoredCollision = fault.New("LOCAL_MERGE_IGNORED_COLLISION", "Move conflicting ignored files out of the base checkout before integrating")
 )
 
@@ -59,6 +61,9 @@ func (a *attempt) integrateAccepted(s book.State, p book.Proof, effectiveScope [
 	if err != nil {
 		return err
 	}
+	if !releaseLaneOpen(s, a.t) {
+		return release.ErrUncertain
+	}
 	for _, other := range s.Tasks {
 		if other.Project == a.Project && other.ID != a.t.ID && other.Status == "merging" && other.PendingMergeBranch != "" {
 			return fault.New("LOCAL_MERGE_PENDING", "Reconcile the pending local merge before integrating another task")
@@ -82,7 +87,7 @@ func (a *attempt) integrateAccepted(s book.State, p book.Proof, effectiveScope [
 			return fault.New("RECOVERY_BASE", "Base moved after rollback. Inspect the failed release SHA")
 		}
 	}
-	if !release.Green(s, p) || p.Main != a.main || p.SHA != a.t.SHA {
+	if !CanExecuteCodeTask(s, s.Tasks[a.t.ID], a.Stage3CutoverAt) || !release.Green(s, p) || p.Main != a.main || p.SHA != a.t.SHA {
 		return fault.New("PROOF_INVALID", "Candidate or review receipts changed before integration")
 	}
 	if curMain != a.main {
@@ -101,18 +106,140 @@ func (a *attempt) integrateAccepted(s book.State, p book.Proof, effectiveScope [
 	if local {
 		return a.mergeLocal(p)
 	}
-	spec, _ := book.LookupProfile(a.t.Profile)
-	if spec.RequireOwnerConfirmBeforeRelease && !hasReleaseConfirm(s, a.t.ID, p.SHA) {
+	return a.publishAccepted(s, p)
+}
+
+// Only a fully recorded release opens the lane again. A restored root
+// reserves it exclusively for its proof-bound child, even across restarts
+// and a change to local-only enrollment.
+func releaseLaneOpen(s book.State, t book.Task) bool {
+	for _, other := range s.Tasks {
+		if other.Project == t.Project && other.Status == "releasing" {
+			return false
+		}
+	}
+	last := s.LastReleaseStep(t.Project)
+	if last.ID == "" {
+		return true
+	}
+	if last.Stage == book.ReleaseProbe && last.Outcome == book.ReleaseOK {
+		_, ok := release.PendingRecovery(s, t)
+		return ok && t.Parent == last.Task
+	}
+	if last.Stage != book.ReleaseSmoke || last.Outcome != book.ReleaseOK {
+		return false
+	}
+	for _, p := range s.Proofs {
+		if p.Task == last.Task && p.AttemptID == last.AttemptID && p.SHA == last.SHA {
+			// Disabling publication also disables Verified. For a local-only
+			// integration check completion, not current push authority.
+			observed, err := s.ReleaseProof(last.ReleaseBinding)
+			observed.ID, observed.At = p.ID, p.At
+			return err == nil && observed == p && release.Green(s, p)
+		}
+	}
+	return false
+}
+
+func (a *attempt) publishAccepted(s book.State, p book.Proof) error {
+	// A check/review updates Status independently of the worker snapshot.
+	// Do not overwrite any other changes to the task while crossing the fence.
+	t := s.Tasks[a.t.ID]
+	want := a.t
+	want.Status = t.Status
+	rebuilt, ok := reconstructGreenProofAt(s, t, a.main, a.base, a.baseBranch(), a.checks(), a.Stage3CutoverAt)
+	if !ok || rebuilt != p || p.L2Skipped || p.AttemptID == "" || !reflect.DeepEqual(want, t) || !a.releaseDiff(s, p) {
+		return fault.New("RELEASE_GATE", "Check the complete reviewed candidate, transformations, scope and trusted checks")
+	}
+	spec, ok := book.LookupProfile(cmp.Or(t.Profile, s.Projects[t.Project].DefaultProfile))
+	if !ok {
+		return errPublication
+	}
+	if spec.RequireOwnerConfirmBeforeRelease && !hasReleaseConfirm(s, t.ID, p.SHA) {
 		return a.stop("release_confirm", fmt.Sprintf("HARDENED_RELEASE · L1+L2 и аудит безопасности пройдены для %s. Подтвердить push и deploy?", p.SHA[:7]))
 	}
-	if err := a.change("releasing", false, func(x *book.Tx) error { a.t.Status = "releasing"; x.Put(a.t); return nil }); err != nil {
+	tr := a.Transport
+	if pipeline, native := tr.(release.Pipeline); native {
+		if !a.boundPipeline(pipeline) || len(t.AllowedPaths) == 0 {
+			return errPublication
+		}
+		// Never mutate the shared enrollment, or accept a supplied L1 bypass.
+		pipeline.Journal, pipeline.RollbackL1 = a.B, a.rollbackL1
+		tr = pipeline
+	} else if _, embedded := tr.(interface{ publicationPolicy(Policy) Policy }); !embedded {
+		return errPublication
+	}
+	if err := a.change("releasing", false, func(x *book.Tx) error {
+		if !reflect.DeepEqual(x.Tasks[t.ID], t) || !releaseLaneOpen(x.State, t) || !a.releaseAuthority(x.State, p, x.At) {
+			return book.ErrDenied
+		}
+		a.t.Status = "releasing"
+		x.Put(a.t)
+		return nil
+	}); err != nil {
 		return err
 	}
-	p, err = release.Execute(a.ctx, s, a.Repo, p, a.Transport, a.fence)
+	got, err := release.Execute(a.ctx, s, a.Repo, p, tr, func() error { return a.releaseFence(p) })
+	if err == nil {
+		err = a.change("release", true, func(x *book.Tx) error {
+			if !reflect.DeepEqual(x.Tasks[p.Task], a.t) || !a.releaseAuthority(x.State, p, x.At) {
+				return book.ErrDenied
+			}
+			return release.Record(x, got)
+		})
+	}
 	if err != nil {
-		return err
+		// The last result or even the final P… may already have committed.
+		// Never replace an outstanding action with a generic worker retry.
+		live, readErr := a.B.View(0)
+		last := live.LastReleaseStep(a.Project)
+		if readErr != nil || last.Task == p.Task && last.AttemptID == p.AttemptID && last.Outcome != book.ReleaseUncertain {
+			return errors.Join(errPendingRelease, err)
+		}
 	}
-	return a.change("release", true, func(x *book.Tx) error { return release.Record(x, p) })
+	return err
+}
+
+// Recompute both sides of each mechanical transformation; Green checks
+// receipt identity and ordering, not the contents of the Git objects.
+func (a *attempt) releaseDiff(s book.State, p book.Proof) bool {
+	tree := a.t.Worktree
+	scope, err := runtime.IntersectScope(a.t.AllowedPaths, a.Scope)
+	base := cmp.Or(a.t.BaseAfterDeps, p.Main)
+	if err != nil || p.Main != a.t.PinnedMain || !release.SHA.MatchString(base) || checkCheckout(tree, a.t.Branch, p.SHA) != nil ||
+		!runtime.WithinScope(tree, base, p.SHA, scope) || runtime.Inspect(tree, p.Base, p.SHA) != nil ||
+		a.t.FastTrack && runtime.CheckFastTrack(tree, base, p.SHA, a.t.UrgentIncident) != nil {
+		return false
+	}
+	if a.t.Role == "recovery" {
+		failed, ok := release.RecoveryProof(s, a.t)
+		if !ok || failed.RollbackCommit != "" && !exactInverse(tree, p.Base, failed.SHA, p.Main) {
+			return false
+		}
+	}
+	if p.ReviewedSHA != "" {
+		if !a.disjointAdvance(s, p.RebasedFrom, p.RebasedReplayBase, p.Main, scope) {
+			return false
+		}
+		for _, span := range [][2]string{{p.RebasedReplayBase, p.ReviewedSHA}, {p.Main, p.SHA}} {
+			digest, err := runtime.DiffDigest(tree, span[0], span[1])
+			if err != nil || digest != p.DiffSHA256 {
+				return false
+			}
+		}
+	}
+	if p.SimplifiedFrom != "" {
+		target := cmp.Or(p.ReviewedSHA, p.SHA)
+		files, err := closingFiles(tree, cmp.Or(p.RebasedReplayBase, base), p.SimplifiedFrom, scope)
+		if err != nil || len(files) == 0 || !runtime.WithinScope(tree, p.SimplifiedFrom, target, files) {
+			return false
+		}
+		diff, err := runtime.Git(tree, "diff", "--no-ext-diff", "--no-textconv", p.SimplifiedFrom, target)
+		if err != nil || sha256Hex([]byte(diff)) != p.SimplifyDiffSHA256 {
+			return false
+		}
+	}
+	return true
 }
 
 // A task's initial SHA is not evidence it landed. Attribute declarations only

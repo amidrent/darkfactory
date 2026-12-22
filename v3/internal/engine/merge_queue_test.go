@@ -6,6 +6,7 @@ import (
 	"df3/internal/release"
 	"df3/internal/runtime"
 	"df3/internal/scheduler"
+	"df3/internal/verify"
 	"errors"
 	"os"
 	"path/filepath"
@@ -945,6 +946,104 @@ func TestMergeQueueNativeDiamondRequestClosure(t *testing.T) {
 				t.Fatal("request closure not bound to Join acceptance")
 			}
 		})
+	}
+}
+
+func TestMergeQueueLandedBeforeStage3Cutover(t *testing.T) {
+	m := newMergeRig(t, false, book.ProfileFeature)
+	m.Stage3CutoverAt = 0
+	m.changeTask("T01", func(task *book.Task) {
+		task.Stage3Required, task.SpecReviewID, task.SpecPath, task.ReviewMode = false, "", "", ""
+	})
+	landed := m.interruptedAcceptance()
+	m.restart()
+	m.Stage3CutoverAt = landed.Created
+	m.reconcile()
+	m.assertPending(landed.ID, m.base)
+	if m.mainSHA() != landed.SHA || len(m.state().Proofs) != 0 {
+		t.Fatal("crash reconciliation bypassed the Stage 3 cutover")
+	}
+}
+
+func TestReleaseEnrollmentProofParity(t *testing.T) {
+	for _, quick := range []bool{false, true} {
+		profile := book.ProfileFeature
+		if quick {
+			profile = book.ProfileQuick
+		}
+		t.Run(profile, func(t *testing.T) {
+			m := newMergeRig(t, false, profile)
+			if quick {
+				m.LocalMerge, m.Stage3CutoverAt, m.L1Cmd = false, 0, "true"
+				m.runners["T01"].editFile = "src/readme.md"
+				m.changeTask("T01", func(task *book.Task) {
+					task.Stage3Required, task.SpecReviewID, task.SpecPath, task.ReviewMode = false, "", "", ""
+					task.AllowedPaths, task.Release = []string{"src/readme.md"}, "unverified"
+				})
+			}
+			m.run("T01")
+			old := m.proof("T01")
+			if old.L2Skipped != quick {
+				t.Fatalf("wrong historical review mode: %+v", old)
+			}
+			m.Publish, m.LocalMerge = true, false
+			if quick {
+				assertFaultCode(t, m.Validate(), "RELEASE_PROOF_DRIFT")
+			} else {
+				m.must(m.Validate())
+				m.must(m.B.Change(0, "enroll", func(x *book.Tx) error {
+					project := x.Projects[m.Project]
+					project.Push, project.DefaultProfile = true, book.ProfileHardened
+					x.Put(project)
+					return nil
+				}))
+			}
+			m.restart()
+			s := m.state()
+			if s.Projects[m.Project].Push == quick || s.Proofs[old.ID] != old || !release.Green(s, old) || release.Verified(s, old) {
+				t.Fatal("enrollment rewrote, invalidated or shipped a local receipt")
+			}
+		})
+	}
+}
+
+func TestReleaseConfirmRequiresCurrentOwnerDecision(t *testing.T) {
+	m := newMergeRig(t, true, book.ProfileHardened)
+	m.run("T01")
+	sha := m.approve("T01")
+	for _, drift := range []string{"revoked", "expired", "consumed", "other-project", "wrong-owner", "wrong-id"} {
+		s := m.state()
+		d, q := s.Decisions["D1"], s.Questions["Q1"]
+		if !hasReleaseConfirm(s, "T01", sha) {
+			t.Fatal("missing original consent")
+		}
+		switch drift {
+		case "revoked", "consumed":
+			id := book.DecisionRevokedSignalID(d.ID)
+			if drift == "consumed" {
+				id = book.DecisionConsumedSignalID(d.ID)
+			}
+			s.Signals = map[string]book.Signal{id: {ID: id, Ref: "other"}}
+		case "expired":
+			d.ExpiresAt = s.Last
+		case "other-project":
+			q.Project = "other"
+		case "wrong-owner":
+			d.Actor = "recovery"
+		case "wrong-id":
+			d.ID = "D2"
+		}
+		s.Decisions["D1"], s.Questions["Q1"] = d, q
+		if hasReleaseConfirm(s, "T01", sha) {
+			t.Fatal("stale consent accepted:", drift)
+		}
+	}
+	m.L1Cmd = ""
+	m.Files = []verify.File{{Kind: "go", Path: "different_test.go"}}
+	m.run("T01")
+	m.assertRuns("T01", 1, 1)
+	if s := m.state(); len(m.stages) != 0 || len(s.Proofs) != 0 || m.mainSHA() != m.base || s.Questions["Q2"].Kind != "red_stop" {
+		t.Fatal("old confirmation bypassed a changed L1 contract")
 	}
 }
 
