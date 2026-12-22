@@ -169,7 +169,7 @@ def quiet():
         units.update(line.split()[0].decode() for line in lines)
     ctl('list-timers', '--all')
     ctl('list-units', '--failed')
-    props = ('Id,Names,LoadState,FragmentPath,DropInPaths,Triggers,TriggeredBy,EnvironmentFiles,'
+    props = ('Id,Names,LoadState,FragmentPath,DropInPaths,Triggers,TriggeredBy,EnvironmentFiles,Environment,'
              'ExecCondition,ExecStartPre,ExecStart,ExecStartPost,ExecReload,ExecStop,ExecStopPost')
     # Instanceless templates cannot be queried with show. Include their
     # fragments and drop-ins, even when no instance is currently loaded.
@@ -197,6 +197,7 @@ def quiet():
         if path == INSTALL:
             continue
         require(not LEGACY.search(os.fsencode(path.name)) and
+                not (path.is_symlink() and LEGACY.search(os.fsencode(path.resolve().name))) and
                 (not path.is_symlink() or path.resolve() != INSTALL), 'INSTALL_ALIAS')
         if not path.is_file() or not os.access(path, os.X_OK):
             continue
@@ -206,15 +207,17 @@ def quiet():
                 require(len(body) <= 4 << 20, 'UNINSPECTED_WRAPPER')
                 # The pinned launcher still parses historical item IDs. It
                 # must not retain the old SSH transport or invoke the writer.
-                if path.name == 'hc-space':
+                if path.name == 'hc-space' and a.mode in ('reporter', 'retire-client'):
                     body = body.replace(b'--item-id', b'')
                 require(not LEGACY.search(body), 'INSTALLED_CONSUMER')
     # Use a single untruncated service-account snapshot; never log argv. The
     # DB lease below separately catches readers without a recognizable name.
     processes = command(a.ps, '-ww', '-u', str(os.geteuid()), '-o', 'comm=,args=')
     require(processes.strip(), 'INCOMPLETE_INVENTORY')
-    require(not re.search(rb'(?m)(?:^|[\s=/])(?:df-items|work-items\.db)(?:\s|$)|\s--item-id(?:[=\s]|$)',
-                          processes), 'RUNNING_CONSUMER')
+    delim = rb"[\s=/'\"`?:,;()\[\]{}<>|&\\]"
+    require(not re.search(rb'(?m)(?:^|' + delim + rb')(?:df-items|work-items\.db)(?:$|' + delim +
+                          rb')|(?:^|' + delim + rb')--item-id(?:$|' + delim + rb')', processes),
+            'RUNNING_CONSUMER')
 
 
 def installed():

@@ -72,7 +72,8 @@ case "$2" in
   list-unit-files)
     [ "$FAULT" != inventory ] || exit 1
     echo 'other.service enabled enabled'
-    if [ "$FAULT" = disabled ]; then echo 'df-items.path disabled disabled'; fi ;;
+    if [ "$FAULT" = disabled ]; then echo 'df-items.path disabled disabled'; fi
+    if [ "$FAULT" = envcat ]; then echo 'old@.service enabled enabled'; fi ;;
   list-units)
     echo 'other.service loaded active running'
     if [ "$FAULT" = failed ]; then echo 'df-items.service loaded failed failed'; fi ;;
@@ -83,7 +84,14 @@ case "$2" in
     if [ "$FAULT" = wrongunit ]; then echo 'Id=different.service'; else echo 'Id=other.service'; fi
     echo 'LoadState=loaded'
     if [ "$FAULT" = consumer ]; then echo 'ExecStart=/bin/df-items list --due-waiting'; fi
-    if [ "$FAULT" = alias ]; then echo 'Triggers=df-items.path'; fi ;;
+    if [ "$FAULT" = alias ]; then echo 'Triggers=df-items.path'; fi
+    case "$*" in
+      *,Environment,*)
+        if [ "$FAULT" = env ]; then echo 'Environment=DF_ITEMS_BIN=/tmp/df-items'; fi
+        if [ "$FAULT" = envdb ]; then echo 'Environment=WORK_ITEMS_DB=/tmp/work-items.db'; fi ;;
+    esac ;;
+  cat)
+    if [ "$FAULT" = envcat ]; then echo 'Environment=WORK_ITEMS_DB=/tmp/work-items.db'; fi ;;
   *) exit 90 ;;
 esac
 `), 0700))
@@ -93,6 +101,19 @@ set -eu
 case "$FAULT" in
   process) echo 'df-items /bin/df-items list' ;;
   caller) echo 'wrapper runner --item-id=1' ;;
+  quoted) echo 'sh -c "df-items list"' ;;
+  quotedexec) echo 'sh -c "exec df-items"' ;;
+  sqlite) echo "python3 -c 'sqlite3.connect(\"work-items.db\")'" ;;
+  uri) echo 'file:///tmp/work-items.db?mode=rw' ;;
+  flagquoted) echo 'wrapper runner "--item-id=1"' ;;
+  similar) printf 'wrapper /usr/bin/df-items-helper\nwrapper /tmp/my-work-items.db.backup\nunrelated /bin/other\n' ;;
+  installchange)
+    n=0
+    [ ! -f "$HOME/ps-count" ] || n=$(cat "$HOME/ps-count")
+    n=$((n + 1))
+    echo "$n" > "$HOME/ps-count"
+    if [ "$n" = 2 ]; then printf '#!/bin/sh\nexit 0\n' > "$HOME/.local/bin/df-items"; fi
+    echo 'unrelated /bin/other' ;;
   empty) exit 0 ;;
   *) echo 'unrelated /bin/other' ;;
 esac
@@ -320,6 +341,7 @@ func TestItemsRetire(t *testing.T) {
 	t.Run("inventory", func(t *testing.T) { testItemsInventory(t, tools) })
 	t.Run("drain", func(t *testing.T) { testItemsDrain(t, tools) })
 	t.Run("legacy", func(t *testing.T) { testItemsLegacyEvidence(t, tools) })
+	t.Run("install fences", func(t *testing.T) { testItemsInstallFences(t, tools) })
 	t.Run("archive fences", func(t *testing.T) { testItemsArchiveFences(t, tools) })
 	t.Run("two installations and independent restore", func(t *testing.T) {
 		f := newItemsFixture(t, tools)
@@ -399,22 +421,54 @@ func testItemsInventory(t *testing.T, tools string) {
 		"failed": "UNIT_OR_TIMER", "timer": "UNIT_OR_TIMER", "alias": "UNIT_OR_TIMER", "consumer": "UNIT_OR_TIMER",
 		"cron": "CRON_CONSUMER", "broken": "INVENTORY_OR_VERIFY_FAILED", "empty": "INCOMPLETE_INVENTORY",
 		"process": "RUNNING_CONSUMER", "caller": "RUNNING_CONSUMER", "wrongunit": "INCOMPLETE_INVENTORY",
+		"env": "UNIT_OR_TIMER", "envdb": "UNIT_OR_TIMER", "envcat": "UNIT_OR_TIMER",
+		"quoted": "RUNNING_CONSUMER", "quotedexec": "RUNNING_CONSUMER", "sqlite": "RUNNING_CONSUMER",
+		"uri": "RUNNING_CONSUMER", "flagquoted": "RUNNING_CONSUMER",
 	} {
 		f.fault = fault
 		f.invoke("reporter", code)
 	}
 	f.fault = ""
+	saved := f.remote + "/df-items.retired"
+	must(t, os.WriteFile(saved, []byte("#!/bin/sh\n"), 0400))
+	f.invoke("reporter", "INSTALL_CONFLICT")
+	must(t, os.Remove(saved))
 	alias := f.client + "/.local/bin/old-reader"
 	must(t, os.Symlink("df-items", alias))
 	f.invoke("reporter", "INSTALL_ALIAS")
 	must(t, os.Rename(alias, f.client+"/uninstalled"))
+	external := filepath.Join(t.TempDir(), "df-items")
+	must(t, os.WriteFile(external, []byte("#!/bin/sh\nexit 0\n"), 0700))
+	extAlias := f.client + "/.local/bin/external-reader"
+	must(t, os.Symlink(external, extAlias))
+	f.invoke("reporter", "INSTALL_ALIAS")
+	must(t, os.Remove(extAlias))
 	watch := f.client + "/.local/bin/night-watchdog"
 	must(t, os.WriteFile(watch, []byte("#!/bin/sh\ndf-items list --due-waiting\n"), 0700))
 	f.invoke("reporter", "INSTALLED_CONSUMER")
 	must(t, os.WriteFile(watch, []byte("#!/bin/sh\nexit 0\n"), 0700))
+	must(t, os.WriteFile(f.client+"/.local/bin/dfc", []byte("#!/bin/sh\nexit 0\n"), 0700))
+	must(t, os.Symlink("dfc", f.client+"/.local/bin/df3"))
+	f.fault = "similar"
+	f.invoke("reporter", "")
+	f.fault = ""
 	must(t, os.WriteFile(f.client+"/.local/bin/track-hook.py", []byte("#!/bin/sh\nexit 0\n"), 0700))
 	f.invoke("reporter", "OLD_ADAPTER")
 	f.untouched()
+}
+
+func testItemsInstallFences(t *testing.T, tools string) {
+	f := newItemsFixture(t, tools)
+	f.seedBook("")
+	f.handoff()
+	launcher := f.home + "/.local/bin/hc-space"
+	must(t, os.WriteFile(launcher, []byte("#!/usr/bin/python3\n# --item-id\ndef flush(state_dir):\n    return tracker.flush(worker_state_dir(state_dir))\n"), 0700))
+	f.invoke("check", "INSTALLED_CONSUMER")
+	must(t, os.Remove(launcher))
+	plan := f.invoke("check", "")
+	f.fault = "installchange"
+	f.invoke("retire", "INSTALL_CHANGED", "--pin", plan["pin"].(string))
+	f.fault = ""
 }
 
 func testItemsDrain(t *testing.T, tools string) {
