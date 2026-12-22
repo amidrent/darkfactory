@@ -217,6 +217,11 @@ func (e *Engine) Validate() error {
 			return errCostCap
 		}
 	}
+	for _, bound := range e.CallCosts {
+		if bound < 0 || bound > e.CapMicro {
+			return errCostCap
+		}
+	}
 	for i, dir := range []string{e.Home, e.Repo, e.Root} {
 		real, err := filepath.EvalSymlinks(dir)
 		st, statErr := os.Stat(dir)

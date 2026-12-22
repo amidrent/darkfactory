@@ -461,6 +461,40 @@ func (e *Engine) legacyAdapter() bool {
 	return e.Adapter != nil && !supervised && e.BillingModes == nil
 }
 
+// enrolledInteractiveSeat resolves the run's seat against the controller's
+// enrollment. A seat absent from enrollment or without a native interactive
+// client can never use the interactive subscription exception.
+func (e *Engine) enrolledInteractiveSeat(r *book.Run) (runtime.Seat, bool) {
+	id := r.Provider + "/" + r.Model
+	for _, s := range e.Seats {
+		if strings.EqualFold(key(s), id) {
+			return s, s.Interactive()
+		}
+	}
+	return runtime.Seat{}, false
+}
+
+// verifiedZeroSubscription recognizes the exact receipt shape emitted by the
+// M1-23 interactive usage collector: a measured allocation without an explicit
+// ChargeKnown flag. Only an enrolled interactive subscription seat (zero
+// reservation routed through an interactive gateway) treats an absent charge
+// as verified zero incremental spend. Provider-reported positive billed USD,
+// explicit nonzero charges, metered/API routes and malformed receipts already
+// fail closed before this check.
+func (e *Engine) verifiedZeroSubscription(r *book.Run, mode string) bool {
+	if mode != "subscription" || r.Role == "check" || r.Reserved != 0 {
+		return false
+	}
+	if r.UsageSource == "provider" && r.CostMicro > 0 {
+		return false
+	}
+	seat, ok := e.enrolledInteractiveSeat(r)
+	if !ok {
+		return false
+	}
+	return interactive(e.Adapter, runtime.Job{ID: r.ID, Role: r.Role, Seat: seat})
+}
+
 // Validate independent groups before closing: a malformed charge must not
 // erase valid counters, nor may a bad tariff erase an actual charge. Book
 // also admits unflagged historical counters on replay; new results may not.
@@ -516,6 +550,14 @@ func (e *Engine) account(r *book.Run, out runtime.Result) error {
 		return errCostCap
 	}
 	if r.ChargeKnown || mode == "free" || r.Role == "check" {
+		return nil
+	}
+	// Host usage receipts from interactive CLI collection never set ChargeKnown.
+	// For an enrolled interactive subscription seat (zero reservation, native
+	// terminal transport) an absent charge with no provider-billed USD is a
+	// verified zero incremental charge; measured allocation fields stay intact.
+	if e.verifiedZeroSubscription(r, mode) {
+		r.ChargeKnown, r.ChargeMicro = true, 0
 		return nil
 	}
 	// Only a pre-extension receipt may use the original CostMicro contract.
