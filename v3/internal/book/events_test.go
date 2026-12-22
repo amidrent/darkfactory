@@ -185,6 +185,120 @@ func TestEventGenerationRejectsDamagedReceipt(t *testing.T) {
 	}
 }
 
+func tamperLastBookEvent(t *testing.T, b *Book, m Mark, typ string, patch State) {
+	t.Helper()
+	payload, err := marshalPatch(patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seq int
+	var prev string
+	if err := b.db.QueryRow(`SELECT seq, sha256_prev FROM book_events ORDER BY seq DESC LIMIT 1`).Scan(&seq, &prev); err != nil {
+		t.Fatal(err)
+	}
+	hash := digest(seq, m, typ, prev, payload)
+	if _, err := b.db.Exec(`DROP TRIGGER immutable; UPDATE book_events SET ts=?, entity_type=?, entity_id=?, event_kind=?, payload_json=?, sha256=? WHERE seq=?`,
+		m.At, typ, m.ID, m.Kind, payload, hash, seq); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureBookObjects(b.db); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func requireRejectedByEventReadersAndOpen(t *testing.T, b *Book, path string) {
+	t.Helper()
+	if _, err := b.EventsSince(0, 0, 50); !errors.Is(err, notify.ErrBookCorrupt) {
+		t.Fatalf("EventsSince accepted tampered event: %v", err)
+	}
+	if _, err := b.ReadEventWindow(t.Context(), ""); !errors.Is(err, notify.ErrBookCorrupt) {
+		t.Fatalf("ReadEventWindow accepted tampered event: %v", err)
+	}
+	b.Close()
+	if opened, err := Open(path); err == nil {
+		opened.Close()
+		t.Fatal("Open accepted tampered event")
+	}
+	if opened, err := OpenExisting(path); err == nil {
+		opened.Close()
+		t.Fatal("OpenExisting accepted tampered event")
+	}
+	if _, err := Verify(path); !errors.Is(err, ErrBookReduce) {
+		t.Fatalf("Verify rejected with %v; want ErrBookReduce", err)
+	}
+}
+
+func TestEventsSinceRejectsReleaseAndProofReplayParity(t *testing.T) {
+	t.Run("piggybacked_release_steps", func(t *testing.T) {
+		b, path, root := seedReleaseSteps(t)
+		putStep(t, b, root)
+		tamperLastBookEvent(t, b, Mark{At: root.At, Kind: "done", ID: "T2"}, "book.Task", State{
+			Tasks:        map[string]Task{"T2": {ID: "T2", Status: "done"}},
+			ReleaseSteps: map[string]ReleaseStep{root.ID: root},
+		})
+		requireRejectedByEventReadersAndOpen(t, b, path)
+	})
+
+	t.Run("release_step_type_without_steps", func(t *testing.T) {
+		b, path, root := seedReleaseSteps(t)
+		putStep(t, b, root)
+		tamperLastBookEvent(t, b, Mark{At: root.At, Kind: "done", ID: "T2"}, "book.ReleaseStep", State{
+			Tasks: map[string]Task{"T2": {ID: "T2", Status: "done"}},
+		})
+		requireRejectedByEventReadersAndOpen(t, b, path)
+	})
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*Mark)
+	}{
+		{"release_step_mark_id_mismatch", func(m *Mark) { m.ID = "mismatched" }},
+		{"release_step_at_mismatch", func(m *Mark) { m.At++ }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, path, root := seedReleaseSteps(t)
+			putStep(t, b, root)
+			m := Mark{At: root.At, Kind: "release_step", ID: root.ID}
+			tc.mutate(&m)
+			tamperLastBookEvent(t, b, m, "book.ReleaseStep", State{ReleaseSteps: map[string]ReleaseStep{root.ID: root}})
+			requireRejectedByEventReadersAndOpen(t, b, path)
+		})
+	}
+
+	t.Run("mismatched_proof_at", func(t *testing.T) {
+		b, path, root := seedReleaseSteps(t)
+		putStep(t, b, root)
+		last := root
+		advance := func(stage string, e ReleaseEvidence) {
+			t.Helper()
+			intent := last.Intent(stage, last.At+1)
+			putStep(t, b, intent)
+			last = intent.Result(e, intent.At+1)
+			putStep(t, b, last)
+		}
+		sha, base := root.SHA, root.Candidate.Base
+		heads := ReleaseHeads{sha, sha, base}
+		advance(ReleaseMerge, stepOK(ReleaseHeads{sha, base, base}))
+		advance(ReleasePush, stepOK(heads))
+		advance(ReleaseCI, stepOK(heads))
+		deployed := ReleaseHeads{sha, sha, sha}
+		advance(ReleaseDeploy, stepOK(deployed))
+		advance(ReleaseSmoke, stepOK(deployed))
+		proof, err := verifyTestState(t, b).ReleaseProof(root.ReleaseBinding)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proof.ID = "P2"
+		proof.At = last.At + 1
+		if err := b.Change(proof.At, "proof", func(x *Tx) error { x.Put(proof); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		tamperLastBookEvent(t, b, Mark{At: proof.At + 1, Kind: "proof", ID: proof.ID}, "book.Proof",
+			State{Proofs: map[string]Proof{proof.ID: proof}})
+		requireRejectedByEventReadersAndOpen(t, b, path)
+	})
+}
+
 func TestDeliveryFreezeRejectsUncertainPositionsAndRestores(t *testing.T) {
 	b, path := openTestEventsBook(t)
 	if err := appendDoneEvent(b, 1); err != nil {

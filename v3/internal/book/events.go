@@ -1162,8 +1162,10 @@ func (idx *eventsIndex) advance(rows *sql.Rows, project bool) ([]notify.Event, e
 		}
 	}
 	// applyPatch alone cannot verify a receipt's mark, timestamp or exact
-	// predecessor. Use the canonical reducer for either form of evidence.
-	if len(patch.MigrationReceipts) != 0 || idx.typ == "book.MigrationReceipt" || idx.mark.Kind == "migration_receipt" {
+	// predecessor, nor the event/mark binding of release steps and proofs.
+	// Use the canonical reducer for either form of evidence.
+	if len(patch.MigrationReceipts) != 0 || idx.typ == "book.MigrationReceipt" || idx.mark.Kind == "migration_receipt" ||
+		len(patch.ReleaseSteps) != 0 || idx.typ == "book.ReleaseStep" || len(patch.Proofs) != 0 {
 		err = reduceDecoded(&idx.s, seq, idx.mark, idx.typ, raw, patch, reduceReplay)
 	} else {
 		err = applyPatch(&idx.s, patch)
