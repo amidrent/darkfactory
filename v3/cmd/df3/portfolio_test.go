@@ -382,19 +382,20 @@ func TestPublicationPipelineRejectsSymlinkedAncestors(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		name   string
-		mutate func(*enrollment) string
+		name      string
+		mutate    func(*enrollment) string
+		skipCheck bool
 	}{
 		{"non-existent spool", func(c *enrollment) string {
 			target := filepath.Join(link, "not-created-spool")
 			c.Spool = target
 			return target
-		}},
+		}, false},
 		{"non-existent artifacts", func(c *enrollment) string {
 			target := filepath.Join(link, "not-created-artifacts")
 			c.Flat.Artifacts = target
 			return target
-		}},
+		}, false},
 		{"defaulted terminalroot", func(c *enrollment) string {
 			target := c.Spool + ".ports"
 			if err := os.Symlink(f.dir("darkfactory"), target); err != nil {
@@ -402,7 +403,42 @@ func TestPublicationPipelineRejectsSymlinkedAncestors(t *testing.T) {
 			}
 			c.TerminalRoot = ""
 			return target
-		}},
+		}, true},
+		{"raw traversal spool", func(c *enrollment) string {
+			target := link + "/../not-created-traversal-spool"
+			c.Spool = target
+			return target
+		}, true},
+		{"raw traversal artifacts", func(c *enrollment) string {
+			target := link + "/../not-created-traversal-artifacts"
+			c.Flat.Artifacts = target
+			return target
+		}, true},
+		{"raw traversal defaulted terminalroot", func(c *enrollment) string {
+			c.Spool = link + "/../not-created-traversal-ports"
+			c.TerminalRoot = ""
+			return c.Spool + ".ports"
+		}, true},
+		{"raw traversal parent spool", func(c *enrollment) string {
+			target := link + "/.."
+			c.Spool = target
+			return target
+		}, true},
+		{"relative spool", func(c *enrollment) string {
+			target := "relative-not-created-spool"
+			c.Spool = target
+			return target
+		}, false},
+		{"relative artifacts", func(c *enrollment) string {
+			target := "relative-not-created-artifacts"
+			c.Flat.Artifacts = target
+			return target
+		}, false},
+		{"relative terminalroot", func(c *enrollment) string {
+			target := "relative-not-created-terminalroot"
+			c.TerminalRoot = target
+			return target
+		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := projects["darkfactory"]
@@ -411,7 +447,7 @@ func TestPublicationPipelineRejectsSymlinkedAncestors(t *testing.T) {
 			if s != nil || err != errBinding || api.calls != 0 {
 				t.Fatalf("symlinked ancestor accepted: %v calls=%d", err, api.calls)
 			}
-			if tc.name != "defaulted terminalroot" {
+			if !tc.skipCheck {
 				if _, err := os.Lstat(path); !os.IsNotExist(err) {
 					t.Fatalf("denied path was created or changed: %v", err)
 				}

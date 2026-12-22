@@ -150,6 +150,14 @@ func pathOutsideReleaseBindings(path, root string) bool {
 	if path == "" {
 		return true
 	}
+	if !filepath.IsAbs(path) {
+		return false
+	}
+	for _, segment := range strings.Split(path, "/") {
+		if segment == ".." {
+			return false
+		}
+	}
 	clean := filepath.Clean(path)
 	if under(clean, root) || under(root, clean) {
 		return false
@@ -158,6 +166,8 @@ func pathOutsideReleaseBindings(path, root string) bool {
 	for {
 		if _, err := os.Lstat(ancestor); err == nil {
 			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return false
 		}
 		parent := filepath.Dir(ancestor)
 		if parent == ancestor {
