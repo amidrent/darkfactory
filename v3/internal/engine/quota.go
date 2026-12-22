@@ -8,6 +8,7 @@ import (
 	"df3/internal/specreview"
 	"df3/internal/telemetry"
 	"df3/internal/usage"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -497,6 +498,21 @@ func (e *Engine) verifiedZeroSubscription(r *book.Run, out runtime.Result, mode 
 	case "tariff":
 	case "unknown":
 		if r.CostKnown || r.CostMicro != 0 {
+			return false
+		}
+	case "":
+		// When the host interactive usage collector is disabled (DF_USAGE_DIR == ""),
+		// herdr.go emits a pure pty1 work receipt with zero usage fields and no
+		// ErrUntrusted warning (tampered counters on pty1 nonces are stripped with
+		// ErrUntrusted in Result.UnmarshalJSON). Fail closed if DF_USAGE_DIR is set,
+		// if the nonce is not a pty1 interactive receipt, or if any measurement field
+		// is populated.
+		if os.Getenv("DF_USAGE_DIR") != "" ||
+			!strings.HasPrefix(out.Nonce, "pty1:") ||
+			r.TokensKnown || r.TokensIn != 0 || r.TokensOut != 0 ||
+			r.CacheKnown || r.CachedTokens != 0 ||
+			r.CostKnown || r.CostMicro != 0 ||
+			r.RateVersion != "" || r.TariffDigest != "" {
 			return false
 		}
 	default:

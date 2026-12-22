@@ -522,6 +522,73 @@ func TestAccountingInteractiveSubscriptionReceipts(t *testing.T) {
 		want.ChargeKnown, want.ChargeMicro = true, 0
 		checkMeasurement(t, closed, want)
 	})
+	t.Run("pty1_uncollected_collector_disabled_completes_without_spend", func(t *testing.T) {
+		t.Setenv("DF_USAGE_DIR", "")
+		a := accountingAttempt(t, "subscription", 0, 0)
+		var want runtime.Result
+		a.Adapter = interactiveLeaseCall{leaseCall: func(_ context.Context, j runtime.Job) (runtime.Result, error) {
+			want = runtime.Result{
+				ID:      j.ID,
+				SHA:     j.SHA,
+				Verdict: "DONE",
+				Nonce:   "pty1:nonce-job:" + strings.Repeat("c", 64),
+			}
+			return want, nil
+		}}
+		r, _, _, err := a.callWithOpts(t.Context(), callOpts{role: "worker", diff: "change"})
+		if err != nil || r.Status != "ok" || r.Reserved != 0 || a.CapMicro != 0 {
+			t.Fatalf("uncollected pty1 subscription receipt rejected with DF_USAGE_DIR empty: run=%+v err=%v", r, err)
+		}
+		closed := dispatchState(t, a.B).Runs[r.ID]
+		want.ChargeKnown, want.ChargeMicro = true, 0
+		checkMeasurement(t, closed, want)
+	})
+	t.Run("pty1_uncollected_collector_enabled_stops_cost_cap", func(t *testing.T) {
+		t.Setenv("DF_USAGE_DIR", t.TempDir())
+		a := accountingAttempt(t, "subscription", 0, 0)
+		var want runtime.Result
+		a.Adapter = interactiveLeaseCall{leaseCall: func(_ context.Context, j runtime.Job) (runtime.Result, error) {
+			want = runtime.Result{
+				ID:      j.ID,
+				SHA:     j.SHA,
+				Verdict: "DONE",
+				Nonce:   "pty1:nonce-job:" + strings.Repeat("d", 64),
+			}
+			return want, nil
+		}}
+		r, _, _, err := a.callWithOpts(t.Context(), callOpts{role: "worker", diff: "change"})
+		if err != errCostCap {
+			t.Fatalf("uncollected pty1 receipt not stopped when DF_USAGE_DIR set: run=%+v err=%v", r, err)
+		}
+		closed := dispatchState(t, a.B).Runs[r.ID]
+		if closed.Status != "fail" || !strings.HasPrefix(closed.Error, "COST_CAP") || a.CapMicro != 0 {
+			t.Fatalf("uncollected pty1 receipt bypassed COST_CAP when DF_USAGE_DIR set: run=%+v", closed)
+		}
+		checkMeasurement(t, closed, want)
+	})
+	t.Run("non_pty1_empty_usage_stops_cost_cap", func(t *testing.T) {
+		t.Setenv("DF_USAGE_DIR", "")
+		a := accountingAttempt(t, "subscription", 0, 0)
+		var want runtime.Result
+		a.Adapter = interactiveLeaseCall{leaseCall: func(_ context.Context, j runtime.Job) (runtime.Result, error) {
+			want = runtime.Result{
+				ID:      j.ID,
+				SHA:     j.SHA,
+				Verdict: "DONE",
+				Nonce:   "nonce-legacy",
+			}
+			return want, nil
+		}}
+		r, _, _, err := a.callWithOpts(t.Context(), callOpts{role: "worker", diff: "change"})
+		if err != errCostCap {
+			t.Fatalf("non-pty1 empty receipt not stopped: run=%+v err=%v", r, err)
+		}
+		closed := dispatchState(t, a.B).Runs[r.ID]
+		if closed.Status != "fail" || !strings.HasPrefix(closed.Error, "COST_CAP") || a.CapMicro != 0 {
+			t.Fatalf("non-pty1 empty receipt bypassed COST_CAP: run=%+v", closed)
+		}
+		checkMeasurement(t, closed, want)
+	})
 	t.Run("pty1_unsealed_json_roundtrip_stops_cost_cap", func(t *testing.T) {
 		a := accountingAttempt(t, "subscription", 0, 0)
 		var want runtime.Result

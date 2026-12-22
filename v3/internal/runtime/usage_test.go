@@ -198,7 +198,7 @@ func TestUsageResolvedRoutesAndExactArgv(t *testing.T) {
 		prefix                                        []string
 	}{
 		{"native_fallback", codex, persistent, book.ProfileHardened, "worker", "", "codex", "openai", model,
-			[]string{"codex", "--model", model, "--no-daemon", "--sandbox", "workspace-write", "--ask-for-approval", "never", "-c", `model_reasoning_effort="high"`, "-c", "sandbox_workspace_write.network_access=true", "--"}},
+			[]string{"codex", "--model", model, "--no-daemon", "--sandbox", "workspace-write", "--ask-for-approval", "never", "-c", `model_reasoning_effort="high"`, "-c", "features.hooks=false", "-c", "sandbox_workspace_write.network_access=true", "--"}},
 		{"codex_wrapped", codex, persistent, book.ProfileFeature, "worker", CodexModePiPersistent, "pi", "openai", alias, wrapper},
 		{"pi_wrapped", pi, persistent, book.ProfileResearch, "worker", CodexModePiPersistent, "pi", "openai", alias, wrapper},
 		{"codex_direct", codex, external, book.ProfileFeature, "worker", CodexModePiPersistent, "pi", "openai", alias,

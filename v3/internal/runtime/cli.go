@@ -351,7 +351,7 @@ func newLaunch(j Job, cfg Interactive) (*launch, error) {
 			if j.Profile == book.ProfileQuick && codexEffort == "persistent" {
 				codexEffort = "high"
 			}
-			argv = append(argv, "--no-daemon", "--sandbox", sandbox, "--ask-for-approval", "never", "-c", fmt.Sprintf("model_reasoning_effort=%q", codexEffort))
+			argv = append(argv, "--no-daemon", "--sandbox", sandbox, "--ask-for-approval", "never", "-c", fmt.Sprintf("model_reasoning_effort=%q", codexEffort), "-c", "features.hooks=false")
 			if sandbox == "workspace-write" {
 				// Native read-only blocks AF_UNIX connect() to DF_RUN_RECEIPT.
 				// Review verdicts still require the original SHA and a clean tree.
