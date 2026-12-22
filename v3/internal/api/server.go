@@ -44,8 +44,44 @@ type Server struct {
 	Write, MiniOnly     bool
 	AuthProbe           func(time.Time) []telemetry.AuthWarning
 }
+
+// OwnerTrackRun is a positive allowlist, not an embedded Book fact. In
+// particular, new receipt or host fields can never appear here by default.
+type OwnerTrackRun struct {
+	ID, Project, Kind, Provider, Family, Model                string
+	ParentID                                                  string `json:",omitempty"`
+	Start, End, DurationMS                                    int64
+	Status                                                    string
+	Exit                                                      *int
+	SummaryCode                                               string `json:",omitempty"`
+	TokensKnown, CacheKnown, CostKnown, ChargeKnown           bool
+	TokensIn, TokensOut, CachedTokens, CostMicro, ChargeMicro *int64
+}
+
+func ownerTrackRuns(runs map[string]book.TrackRun) map[string]OwnerTrackRun {
+	out := make(map[string]OwnerTrackRun, len(runs))
+	for id, r := range runs {
+		u := scorecard.TrackUsage(r)
+		v := OwnerTrackRun{
+			ID: r.ID, Project: r.Project, Kind: r.Kind, Provider: r.Provider, Family: r.Family, Model: r.Model,
+			ParentID: r.ParentID, Start: r.Start, End: r.End, DurationMS: r.DurationMS,
+			Status: r.Status, SummaryCode: r.SummaryCode,
+			TokensKnown: u.TokensIn != nil, CacheKnown: u.CachedTokens != nil,
+			CostKnown: u.CostMicro != nil, ChargeKnown: u.ChargeMicro != nil,
+			TokensIn: u.TokensIn, TokensOut: u.TokensOut, CachedTokens: u.CachedTokens,
+			CostMicro: u.CostMicro, ChargeMicro: u.ChargeMicro,
+		}
+		if r.Exit != nil {
+			v.Exit = new(*r.Exit)
+		}
+		out[id] = v
+	}
+	return out
+}
+
 type Snapshot struct {
 	book.State
+	TrackRuns map[string]OwnerTrackRun `json:",omitempty"`
 	telemetry.Freshness
 	Heartbeats   map[string]int64       `json:"heartbeats"`
 	LatestQuota  []telemetry.QuotaPoint `json:"quota_latest"`
@@ -218,6 +254,7 @@ func Project(s book.State, at, from int64, demoMode, mini bool) Snapshot {
 	}
 	for k, r := range s.Runs {
 		r.Tab, r.Machine = "", ""
+		r.UsageSource, r.RateVersion, r.TariffDigest = "", "", ""
 		if mini {
 			r.Error = ""
 		}
@@ -237,8 +274,11 @@ func Project(s book.State, at, from int64, demoMode, mini bool) Snapshot {
 	}
 	s.Leases = nil
 	s.Samples = nil
-	// Raw TrackRun facts (including phase digests) never travel through the
-	// embedded State projection; M1-32 alone adds a separate sanitized field.
+	// Only the authenticated live owner gets the detached allowlist. Never
+	// rely on the outer JSON field shadowing a raw embedded map.
+	if !demoMode && !mini {
+		v.TrackRuns = ownerTrackRuns(s.TrackRuns)
+	}
 	s.TrackRuns = nil
 	// Event marks can themselves be keyed by a private signal or source head.
 	if len(s.MigrationReceipts) != 0 || !demoMode && len(s.Signals) != 0 {
@@ -449,6 +489,11 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				deny()
 				return
 			}
+		case "project":
+			if path != "/api/scorecard" || r.Method != http.MethodGet {
+				deny()
+				return
+			}
 		case "after", "limit", "consumer":
 			if path != "/api/factory-events" || r.Method != http.MethodGet {
 				deny()
@@ -652,6 +697,10 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var scorecardWindow scorecard.Window
 	if path == "/api/scorecard" {
+		if vals, ok := q["project"]; ok && (len(vals) != 1 || vals[0] == "") {
+			writeJSONError(w, http.StatusBadRequest, "INVALID_PROJECT")
+			return
+		}
 		if !q.Has("window") {
 			scorecardWindow = scorecard.Window7d
 		} else if vals := q["window"]; len(vals) != 1 {
@@ -756,12 +805,29 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		v.Writable = writable
 		v.Demo = demoMode
-		json.NewEncoder(w).Encode(v)
+		// Preserve the scrubbed code-run contract except for nullable amounts:
+		// unflagged legacy integers are not measured zeros (or known costs).
+		type runJSON struct {
+			book.Run
+			TokensIn, TokensOut, CachedTokens, CostMicro, ChargeMicro *int64
+		}
+		runs := make(map[string]runJSON, len(v.Runs))
+		for id, r := range v.Runs {
+			u := scorecard.RunUsage(r)
+			runs[id] = runJSON{r, u.TokensIn, u.TokensOut, u.CachedTokens, u.CostMicro, u.ChargeMicro}
+		}
+		_ = json.NewEncoder(w).Encode(struct {
+			Snapshot
+			Runs map[string]runJSON `json:",omitempty"`
+		}{v, runs})
 	case "/api/scorecard":
-		rep, err := scorecard.Compute(state, scorecardWindow, at)
+		rep, err := scorecard.ComputeProject(state, scorecardWindow, at, q.Get("project"))
+		if errors.Is(err, scorecard.ErrInvalidProject) {
+			writeJSONError(w, http.StatusBadRequest, "INVALID_PROJECT")
+			return
+		}
 		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": "INVALID_WINDOW"})
+			writeJSONError(w, http.StatusServiceUnavailable, "SCORECARD_UNAVAILABLE")
 			return
 		}
 		if demoMode {

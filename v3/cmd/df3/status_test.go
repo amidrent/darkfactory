@@ -3,18 +3,23 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"df3/internal/api"
 	"df3/internal/book"
 	"df3/internal/notify"
+	"df3/internal/scorecard"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -181,6 +186,241 @@ func TestStatusParityAndProjectFilter(t *testing.T) {
 		if err := run(t.Context(), args); err == nil || !(strings.Contains(err.Error(), "CLI_MODE") || strings.Contains(err.Error(), "STATUS_FLAGS")) {
 			t.Fatalf("project guard %v: %v", args, err)
 		}
+	}
+}
+
+func TestTrackingStatusAndScorecardBookAPIParity(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "private", "book.db")
+	b, err := book.Open(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	now := time.Now().UTC().Add(-time.Hour).UnixMilli()
+	const day = int64(86_400_000)
+	if err := b.Change(now-36*day, "enroll", func(x *book.Tx) error {
+		for _, p := range []string{"alpha", "beta"} {
+			x.Put(book.Project{ID: p})
+			x.Put(book.Task{ID: p, Project: p, Role: "worker", Status: "running"})
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A real Book, including retries of one finish, two tariff versions,
+	// every tracking outcome and an active invocation. Only five are closed.
+	const startDigest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const finishDigest = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	tracks := []book.TrackRun{
+		{Project: "beta", End: now - 35*day, Status: "infra_failed", SummaryCode: "launch_failed"},
+		{Project: "alpha", End: now - 10*day, Status: "failed", SummaryCode: "nonzero", Exit: new(2),
+			TokensKnown: true, TokensIn: 3, TokensOut: 1, CacheKnown: true, CostKnown: true, CostMicro: 11,
+			UsageSource: "tariff", RateVersion: "price-v1", TariffDigest: strings.Repeat("c", 64), ChargeKnown: true, ChargeMicro: 9},
+		{Project: "beta", End: now - 2*day, Status: "cancelled", SummaryCode: "abandoned", ChargeKnown: true},
+		{Project: "alpha", End: now - 5000, Status: "ok", SummaryCode: "completed", Exit: new(0),
+			TokensKnown: true, TokensIn: 3, TokensOut: 1, CacheKnown: true, CostKnown: true, CostMicro: 15,
+			UsageSource: "tariff", RateVersion: "price-v2", TariffDigest: strings.Repeat("d", 64), ChargeKnown: true},
+		{Project: "beta", End: now - 3000, Status: "unknown", SummaryCode: "turn_unconfirmed"},
+		{Project: "alpha", Status: "running"},
+	}
+	for i, tr := range tracks {
+		tr.ID = fmt.Sprintf("%032x", i+1)
+		start := tr.End - 1000
+		if tr.End == 0 {
+			start = now - 1000
+		}
+		if err := b.Change(start, "start", func(x *book.Tx) error {
+			_, _, err := x.StartTrack(book.TrackRun{ID: tr.ID, Project: tr.Project, Start: start, Kind: "research",
+				Provider: "pi", Family: "google", Model: "gemini-helium"}, startDigest)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if tr.End == 0 {
+			continue
+		}
+		tr.DurationMS = 1000
+		if tr.Status == "ok" {
+			bad := tr
+			bad.CachedTokens = bad.TokensIn + 1
+			if err := b.Change(tr.End, "invalid", func(x *book.Tx) error {
+				_, _, err := x.FinishTrack(bad, finishDigest)
+				return err
+			}); !errors.Is(err, book.ErrTrackInvalid) {
+				t.Fatalf("malformed receipt reached Book: %v", err)
+			}
+		}
+		if err := b.Change(tr.End, "finish", func(x *book.Tx) error {
+			_, _, err := x.FinishTrack(tr, finishDigest)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if tr.Status == "ok" {
+			if err := b.Change(tr.End+1, "retry", func(x *book.Tx) error {
+				_, duplicate, err := x.FinishTrack(tr, finishDigest)
+				if err != nil || !duplicate {
+					t.Fatalf("identical retry: duplicate=%t err=%v", duplicate, err)
+				}
+				tr.CostMicro++
+				_, _, err = x.FinishTrack(tr, finishDigest)
+				if !errors.Is(err, book.ErrTrackConflict) {
+					t.Fatalf("spoofed retry not rejected: %v", err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := b.Change(now, "code", func(x *book.Tx) error {
+		x.Put(book.Run{ID: "legacy", Task: "alpha", Role: "worker", End: now, TokensIn: 123, CostMicro: 456})
+		x.Put(book.Run{ID: "measured", Task: "alpha", Role: "worker", End: now, TokensKnown: true, TokensIn: 10, TokensOut: 2,
+			CacheKnown: true, CachedTokens: 4, CostKnown: true, CostMicro: 12, UsageSource: "provider", ChargeKnown: true})
+		x.Put(book.Run{ID: "partial", Task: "beta", Role: "worker", End: now, TokensKnown: true, TokensIn: 4, ChargeKnown: true, ChargeMicro: 7})
+		x.Put(book.Run{ID: "cost-only", Task: "alpha", Role: "worker", End: now - 2*day, CostKnown: true, CostMicro: 5})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	state, err := b.View(0)
+	if err != nil || len(state.TrackRuns) != 6 || len(state.Runs) != 4 {
+		t.Fatalf("unexpected snapshot: %v", err)
+	}
+	for _, project := range []string{"", "alpha", "beta", "missing"} {
+		args := []string{"status", "--book", file, "--json"}
+		if project != "" {
+			args = append(args, "--project", project)
+		}
+		var out bytes.Buffer
+		if err := runWithOut(t.Context(), args, &out); err != nil {
+			t.Fatal(err)
+		}
+		var status struct {
+			Counts map[string]int `json:"track_counts"`
+			Runs   []map[string]any
+			Proofs []any
+		}
+		if err := json.Unmarshal(out.Bytes(), &status); err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]int{"total": 0, "running": 0, "ok": 0, "failed": 0, "cancelled": 0, "infra_failed": 0, "unknown": 0}
+		for _, tr := range state.TrackRuns {
+			if project == "" || tr.Project == project {
+				want["total"]++
+				want[tr.Status]++
+			}
+			if strings.Contains(out.String(), tr.ID) || strings.Contains(out.String(), finishDigest) {
+				t.Fatal("status exposed private tracking detail")
+			}
+		}
+		if !maps.Equal(status.Counts, want) || len(status.Proofs) != 0 || len(status.Runs) != map[string]int{"": 3, "alpha": 2, "beta": 1}[project] {
+			t.Fatalf("project %q status: %+v", project, status)
+		}
+		for _, r := range status.Runs {
+			id := r["id"].(string)
+			if _, ok := state.Runs[id]; !ok {
+				t.Fatalf("non-code run in status: %s", id)
+			}
+			if id == "legacy" {
+				for _, k := range []string{"tokens_in", "tokens_out", "cached_tokens", "cost_micro", "charge_micro"} {
+					if value, ok := r[k]; !ok || value != nil {
+						t.Fatalf("legacy value %s not explicitly null: %+v", k, r)
+					}
+				}
+			}
+			if id == "measured" && (r["charge_known"] != true || r["charge_micro"] != 0. || r["cost_micro"] != 12. || r["cached_tokens"] != 4.) ||
+				id == "partial" && (r["tokens_known"] != true || r["cache_known"] != false || r["cost_known"] != false || r["cost_micro"] != nil || r["charge_micro"] != 7.) {
+				t.Fatalf("wrong presence bits: %+v", r)
+			}
+		}
+	}
+
+	app := api.Server{Host: "127.0.0.1:7315", Live: b, Secret: rand.Text() + rand.Text()}
+	get := func(path string, dest any) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Host = app.Host
+		req.Header.Set("Authorization", "Bearer "+app.Secret)
+		w := httptest.NewRecorder()
+		app.ServeHTTP(w, req)
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), dest) != nil {
+			t.Fatalf("GET %s: %d %s", path, w.Code, w.Body.String())
+		}
+	}
+	var snapshot api.Snapshot
+	get("/api/state?mode=live&at="+time.UnixMilli(now).UTC().Format(time.RFC3339Nano), &snapshot)
+	if len(snapshot.TrackRuns) != len(state.TrackRuns) || snapshot.State.TrackRuns != nil {
+		t.Fatal("wrong owner tracking projection")
+	}
+	for id, tr := range state.TrackRuns {
+		row := snapshot.TrackRuns[id]
+		if row.Project != tr.Project || row.Status != tr.Status || !reflect.DeepEqual(row.Exit, tr.Exit) ||
+			row.TokensKnown != tr.TokensKnown || row.CacheKnown != tr.CacheKnown || row.CostKnown != tr.CostKnown || row.ChargeKnown != tr.ChargeKnown ||
+			(row.CostMicro != nil) != tr.CostKnown || (row.ChargeMicro != nil) != tr.ChargeKnown ||
+			tr.CostKnown && *row.CostMicro != int64(tr.CostMicro) || tr.ChargeKnown && *row.ChargeMicro != int64(tr.ChargeMicro) {
+			t.Fatalf("state disagrees with Book: %+v", row)
+		}
+	}
+	for _, tc := range []struct {
+		window                             string
+		code, track, tokens, cost, charges int
+		in, micro, charged                 int64
+	}{
+		{"24h", 3, 2, 3, 2, 3, 17, 27, 7},
+		{"7d", 4, 3, 3, 3, 4, 17, 32, 7},
+		{"30d", 4, 4, 4, 4, 5, 20, 43, 16},
+		{"all", 4, 5, 4, 4, 5, 20, 43, 16},
+	} {
+		var out bytes.Buffer
+		if err := runWithOut(t.Context(), []string{"scorecard", "--book", file, "--window", tc.window, "--json"}, &out); err != nil {
+			t.Fatal(err)
+		}
+		var cli scorecard.Report
+		if err := json.Unmarshal(out.Bytes(), &cli); err != nil {
+			t.Fatal(err)
+		}
+		cut := time.UnixMilli(cli.AtMs).UTC().Format(time.RFC3339Nano)
+		path := "/api/scorecard?mode=live&window=" + tc.window + "&at=" + cut
+		var httpReport scorecard.Report
+		get(path, &httpReport)
+		if !reflect.DeepEqual(cli, httpReport) {
+			t.Fatalf("%s: API and CLI differ at %s: %+v", tc.window, cut, httpReport)
+		}
+		var alpha, beta scorecard.Report
+		get(path+"&project=alpha", &alpha)
+		get(path+"&project=beta", &beta)
+		a, b := alpha.FinOps.Combined, beta.FinOps.Combined
+		if a.TotalRuns+b.TotalRuns != tc.code+tc.track || a.KnownCostRuns != tc.cost || a.CostMicro == nil || *a.CostMicro != tc.micro ||
+			b.CostMicro != nil || b.KnownCacheRuns != 0 || b.KnownTokenRuns != 1 || b.ChargeMicro == nil || *b.ChargeMicro != 7 ||
+			a.ChargeMicro == nil || *a.ChargeMicro != tc.charged-7 || a.UnresolvedRuns != 0 || b.UnresolvedRuns != 1 {
+			t.Fatalf("%s: project split disagrees with Book: %+v %+v", tc.window, a, b)
+		}
+		f := cli.FinOps
+		u := f.Combined
+		if cli.Summary.TotalRuns != tc.code || f.Track.TotalRuns != tc.track || u.TotalRuns != tc.code+tc.track ||
+			u.KnownTokenRuns != tc.tokens || u.KnownCacheRuns != tc.tokens-1 || u.KnownCostRuns != tc.cost || u.KnownChargeRuns != tc.charges ||
+			u.TokensIn == nil || *u.TokensIn != tc.in || u.CachedTokens == nil || *u.CachedTokens != 4 || u.CostMicro == nil || *u.CostMicro != tc.micro ||
+			u.ChargeMicro == nil || *u.ChargeMicro != tc.charged || f.Track.UnresolvedRuns != 1 {
+			t.Fatalf("%s: wrong Book coverage: %+v", tc.window, f)
+		}
+	}
+}
+
+func TestStatusRecentWindowUsesOneInclusiveCut(t *testing.T) {
+	cut := time.Now().Add(2 * 24 * time.Hour).UnixMilli()
+	from := cut - (24 * time.Hour).Milliseconds()
+	s := book.State{Last: cut, Runs: map[string]book.Run{
+		"a": {ID: "a", End: from - 1}, "b": {ID: "b", End: from}, "c": {ID: "c", End: cut},
+		"d": {ID: "d", End: cut + 1}, "e": {ID: "e"},
+	}}
+	var out bytes.Buffer
+	if err := writeStatus(&out, s, "", book.Queue{}, ""); err != nil {
+		t.Fatal(err)
+	}
+	var got struct{ Runs []struct{ ID string } }
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil || len(got.Runs) != 3 || got.Runs[0].ID != "b" || got.Runs[1].ID != "c" || got.Runs[2].ID != "e" {
+		t.Fatalf("inclusive 24h plus active: %+v %v", got, err)
 	}
 }
 

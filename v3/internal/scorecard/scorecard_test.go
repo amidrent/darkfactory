@@ -118,7 +118,7 @@ func TestExactJSONSchemaEmptyAndPopulated(t *testing.T) {
 	if err := json.Unmarshal(rawEmpty, &top); err != nil {
 		t.Fatal(err)
 	}
-	wantTopKeys := []string{"at_ms", "from_ms", "models", "summary", "summary_24h", "summary_7d", "window"}
+	wantTopKeys := []string{"at_ms", "finops", "from_ms", "models", "summary", "summary_24h", "summary_7d", "window"}
 	if got := keysOf(t, top); !reflect.DeepEqual(got, wantTopKeys) {
 		t.Fatalf("top keys = %v, want %v", got, wantTopKeys)
 	}
@@ -127,43 +127,56 @@ func TestExactJSONSchemaEmptyAndPopulated(t *testing.T) {
 		t.Fatalf("empty models must serialize as [], got %#v (%s)", top["models"], string(rawEmpty))
 	}
 
-	wantSummaryKeys := []string{
+	fin := top["finops"].(map[string]any)
+	if !slices.Equal(keysOf(t, fin), []string{"code", "combined", "series", "track"}) || !reflect.DeepEqual(fin["series"], []any{}) {
+		t.Fatalf("empty finops schema: %#v", fin)
+	}
+	amounts := []string{"tokens_in", "tokens_out", "cached_tokens", "cost_micro", "charge_micro"}
+	usageKeys := []string{"cached_tokens", "charge_micro", "cost_micro", "known_cache_runs", "known_charge_runs", "known_cost_runs", "known_token_runs", "tokens_in", "tokens_out", "total_runs"}
+	withUsage := func(keys ...string) []string {
+		all := slices.Concat(usageKeys, keys)
+		slices.Sort(all)
+		return all
+	}
+	for _, name := range []string{"code", "track", "combined"} {
+		bucket := fin[name].(map[string]any)
+		if !slices.Equal(keysOf(t, bucket), withUsage("groups", "unresolved_runs")) || !reflect.DeepEqual(bucket["groups"], []any{}) {
+			t.Fatalf("empty %s schema: %#v", name, bucket)
+		}
+		for _, k := range amounts {
+			if bucket[k] != nil {
+				t.Errorf("%s.%s must be null", name, k)
+			}
+		}
+	}
+	wantSummaryKeys := withUsage(
 		"accepted_in_book",
 		"attributed_terminal",
-		"cost_micro",
 		"done_first_pass",
 		"failed_without_rework",
 		"failed_without_rework_rate",
 		"first_pass_rate",
 		"intermediate_workers_done",
-		"known_cost_runs",
-		"known_token_runs",
 		"published",
 		"rework_rate",
 		"reworked",
 		"stopped",
 		"stopped_rate",
-		"tokens_in",
-		"tokens_out",
-		"total_runs",
 		"unattributed",
-	}
-	if len(wantSummaryKeys) != 19 {
-		t.Fatalf("expected 19 summary keys, got %d", len(wantSummaryKeys))
-	}
+	)
 	for _, field := range []string{"summary", "summary_24h", "summary_7d"} {
 		obj := top[field].(map[string]any)
 		if got := keysOf(t, obj); !reflect.DeepEqual(got, wantSummaryKeys) {
 			t.Fatalf("%s keys = %v, want %v", field, got, wantSummaryKeys)
 		}
-		for _, nullable := range []string{"first_pass_rate", "rework_rate", "failed_without_rework_rate", "stopped_rate", "tokens_in", "tokens_out", "cost_micro"} {
+		for _, nullable := range slices.Concat(amounts, []string{"first_pass_rate", "rework_rate", "failed_without_rework_rate", "stopped_rate"}) {
 			if obj[nullable] != nil {
 				t.Fatalf("%s.%s = %#v, want null", field, nullable, obj[nullable])
 			}
 		}
 	}
 
-	// 2. Populated model row: verify exact 7 ModelRow, 15 WorkerBucket, and 15 ReviewBucket keys.
+	// 2. Populated model row and the exact additive measurement schema.
 	st := book.State{
 		Runs: map[string]book.Run{
 			"r1": {
@@ -190,53 +203,181 @@ func TestExactJSONSchemaEmptyAndPopulated(t *testing.T) {
 		t.Fatalf("ModelRow keys = %v, want %v", got, wantRowKeys)
 	}
 
-	wantWorkerKeys := []string{
-		"attributed_terminal",
-		"cost_micro",
-		"done_first_pass",
-		"failed_without_rework",
-		"failed_without_rework_rate",
-		"first_pass_rate",
-		"known_cost_runs",
-		"known_token_runs",
-		"rework_rate",
-		"reworked",
-		"stopped",
-		"stopped_rate",
-		"tokens_in",
-		"tokens_out",
-		"total_runs",
+	popFin := topPop["finops"].(map[string]any)
+	point := popFin["series"].([]any)[0].(map[string]any)
+	group := popFin["code"].(map[string]any)["groups"].([]any)[0].(map[string]any)
+	if !slices.Equal(keysOf(t, point), withUsage("at_ms")) || !slices.Equal(keysOf(t, group), withUsage("project", "provider", "family", "model", "unresolved_runs")) {
+		t.Fatalf("unexpected series/group schema: %#v %#v", point, group)
 	}
-	if len(wantWorkerKeys) != 15 {
-		t.Fatalf("expected 15 WorkerBucket keys, got %d", len(wantWorkerKeys))
-	}
+	wantWorkerKeys := withUsage("attributed_terminal", "done_first_pass", "failed_without_rework", "failed_without_rework_rate",
+		"first_pass_rate", "rework_rate", "reworked", "stopped", "stopped_rate")
 	if got := keysOf(t, row["worker"].(map[string]any)); !reflect.DeepEqual(got, wantWorkerKeys) {
 		t.Fatalf("WorkerBucket keys = %v, want %v", got, wantWorkerKeys)
 	}
 
-	wantReviewKeys := []string{
-		"approve_count",
-		"approve_rate",
-		"cost_micro",
-		"deadlock_count",
-		"deadlock_rate",
-		"error_rate",
-		"error_runs",
-		"known_cost_runs",
-		"known_token_runs",
-		"ok_runs",
-		"request_changes_count",
-		"request_changes_rate",
-		"tokens_in",
-		"tokens_out",
-		"total_runs",
-	}
-	if len(wantReviewKeys) != 15 {
-		t.Fatalf("expected 15 ReviewBucket keys, got %d", len(wantReviewKeys))
-	}
+	wantReviewKeys := withUsage("approve_count", "approve_rate", "deadlock_count", "deadlock_rate", "error_rate",
+		"error_runs", "ok_runs", "request_changes_count", "request_changes_rate")
 	for _, bucket := range []string{"critic", "spec_critic", "arbiter"} {
 		if got := keysOf(t, row[bucket].(map[string]any)); !reflect.DeepEqual(got, wantReviewKeys) {
 			t.Fatalf("%s ReviewBucket keys = %v, want %v", bucket, got, wantReviewKeys)
+		}
+	}
+}
+
+func TestUnifiedFinOpsAndScopedCodeQuality(t *testing.T) {
+	at := time.Date(2026, 5, 22, 21, 30, 0, 0, time.UTC).UnixMilli()
+	s := book.State{
+		Projects: map[string]book.Project{"alpha": {ID: "alpha"}, "beta": {ID: "beta"}, "empty": {ID: "empty"}},
+		Tasks: map[string]book.Task{
+			"a": {ID: "a", Project: "alpha", Role: "worker", Status: "done", Rework: 1},
+			"b": {ID: "b", Project: "beta", Role: "worker", Status: "done"},
+		},
+		Changes: []book.Transition{{ID: "a", Status: "done", At: at}, {ID: "b", Status: "done", At: at}},
+		Runs: map[string]book.Run{
+			"a1": {ID: "a1", Task: "a", Provider: "pi", Family: "google", Model: "gemini-helium", Role: "worker", Status: "ok", Verdict: "DONE", End: at - 2,
+				TokensKnown: true, TokensIn: 25, TokensOut: 4, CacheKnown: true, CachedTokens: 10, ChargeKnown: true},
+			"a2": {ID: "a2", Task: "a", Provider: "pi", Family: "google", Model: "gemini-helium", Role: "critic", Status: "timeout", End: at,
+				UsageSource: "provider", CostKnown: true, CostMicro: 1, ChargeKnown: true, ChargeMicro: 1},
+			"legacy":    {ID: "legacy", Task: "a", Role: "check", End: at, TokensIn: 1234, CostMicro: 998},
+			"b1":        {ID: "b1", Task: "b", Provider: "other", Model: "other", Role: "worker", Status: "ok", Verdict: "DONE", End: at, CostKnown: true, CostMicro: 200},
+			"unbound":   {ID: "unbound", Role: "teamlead", End: at, TokensKnown: true, TokensIn: 500},
+			"panel1":    {ID: "panel1", Role: "spec_review", End: at - duration24h - 1, CostKnown: true, CostMicro: 3},
+			"panel2":    {ID: "panel2", Role: "spec_review", End: at - duration24h - 1, CostKnown: true, CostMicro: 4},
+			"ambiguous": {ID: "ambiguous", Role: "spec_review", End: at, CostKnown: true, CostMicro: 5},
+		},
+		SpecReviews: map[string]book.SpecReview{
+			"sr":  {Project: "alpha", RunID: "panel1", Members: []book.SpecReviewMember{{RunID: "panel1"}, {RunID: "panel2"}}},
+			"sr2": {Project: "alpha", RunID: "ambiguous"}, "sr3": {Project: "beta", RunID: "ambiguous"},
+		},
+	}
+	before, err := ComputeProject(s, Window24h, at, "alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.TrackRuns = map[string]book.TrackRun{
+		"research": {Project: "alpha", Kind: "research", Provider: "pi", Family: "google", Model: "gemini-helium", Status: "failed", End: at - 1,
+			TokensKnown: true, TokensIn: 0, TokensOut: 0, CostKnown: true, CostMicro: 9, UsageSource: "provider"},
+		"unknown": {Project: "alpha", Kind: "research", Provider: "pi", Family: "google", Model: "gemini-helium", Status: "unknown", End: at,
+			ChargeKnown: true, ChargeMicro: 0},
+		"bench": {Project: "alpha", Kind: "benchmark", Provider: "pi", Family: "google", Model: "gemini-helium", Status: "cancelled", End: at},
+		"other": {Project: "beta", Kind: "colab", Status: "ok", End: at, TokensKnown: true, TokensIn: 500},
+		"open":  {Project: "alpha", Kind: "research", Status: "running", Start: at - 1},
+	}
+	r, err := ComputeProject(s, Window24h, at, "alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Project != "alpha" || !reflect.DeepEqual(r.Models, before.Models) || !reflect.DeepEqual(r.Summary, before.Summary) ||
+		!reflect.DeepEqual(r.Summary24h, before.Summary24h) || !reflect.DeepEqual(r.Summary7d, before.Summary7d) ||
+		r.Summary.AttributedTerminal != 1 || r.Summary.Reworked != 1 || r.Summary.DoneFirstPass != 0 || r.Summary7d.TotalRuns != 5 {
+		t.Fatalf("tracking affected code denominators or project scope: %+v", r)
+	}
+	assertFloatPtr(t, "rework rate", r.Summary.ReworkRate, 1)
+	assertInt64Ptr(t, "panel + current cost", r.Summary7d.CostMicro, 8)
+	if len(r.Models) != 1 || r.Models[0].Worker.KnownCacheRuns != 1 || r.Models[0].Critic.KnownChargeRuns != 1 || r.Models[0].Critic.KnownTokenRuns != 0 {
+		t.Fatalf("role measurements: %+v", r.Models)
+	}
+	assertInt64Ptr(t, "worker charge", r.Models[0].Worker.ChargeMicro, 0)
+	assertInt64Ptr(t, "critic charge", r.Models[0].Critic.ChargeMicro, 1)
+	assertInt64Nil(t, "critic cache", r.Models[0].Critic.CachedTokens)
+	f := r.FinOps
+	want := Telemetry{TotalRuns: 6, KnownTokenRuns: 2, KnownCacheRuns: 1, KnownCostRuns: 2, KnownChargeRuns: 3,
+		TokensIn: new(int64(25)), TokensOut: new(int64(4)), CachedTokens: new(int64(10)), CostMicro: new(int64(10)), ChargeMicro: new(int64(1))}
+	if !reflect.DeepEqual(f.Code.Telemetry, r.Summary.Telemetry) || f.Code.TotalRuns != 3 || f.Track.TotalRuns != 3 ||
+		!reflect.DeepEqual(f.Combined.Telemetry, want) || len(f.Series) != 1 || !reflect.DeepEqual(f.Series[0].Telemetry, want) {
+		t.Fatalf("independent partial sums: %+v", f)
+	}
+	if len(f.Track.Groups) != 2 || f.Track.Groups[0].Kind != "benchmark" || f.Track.Groups[1].Kind != "research" ||
+		f.Track.Groups[1].Project != "alpha" || f.Track.Groups[1].TotalRuns != 2 || f.Track.Groups[1].UnresolvedRuns != 1 ||
+		f.Track.UnresolvedRuns != 1 || f.Combined.UnresolvedRuns != 1 || len(f.Combined.Groups) != 2 || f.Combined.Groups[1].TotalRuns != 5 {
+		t.Fatalf("project, kind, model or unresolved group: %+v", f)
+	}
+	assertInt64Nil(t, "track cache", f.Track.CachedTokens)
+	assertInt64Ptr(t, "track measured zero", f.Track.TokensIn, 0)
+	assertInt64Ptr(t, "track measured zero charge", f.Track.ChargeMicro, 0)
+	var text bytes.Buffer
+	if err := FormatText(&text, r); err != nil {
+		t.Fatal(err)
+	}
+	for _, label := range []string{"Project: alpha", "FinOps track: total_runs=3", "FinOps combined: total_runs=6", "cached_tokens=10 (partial 1/6)",
+		"cost=$0.000010 (partial 2/6)", "charge=$0.000001 (partial 3/6)", "unresolved_runs=1",
+		"Track project=alpha kind=research provider=pi family=google model=gemini-helium: total_runs=2"} {
+		if !strings.Contains(text.String(), label) {
+			t.Errorf("missing %q in %s", label, text.String())
+		}
+	}
+	all, err := Compute(s, WindowAll, at)
+	if err != nil || all.Summary.TotalRuns != 8 || all.FinOps.Combined.TotalRuns != 12 || all.Summary.AttributedTerminal != 2 {
+		t.Fatalf("portfolio: %+v %v", all, err)
+	}
+	empty, err := ComputeProject(s, WindowAll, at, "empty")
+	if err != nil || empty.FinOps.Combined.TotalRuns != 0 || len(empty.Models) != 0 || empty.Summary7d.TotalRuns != 0 {
+		t.Fatalf("empty enrolled project: %+v %v", empty, err)
+	}
+	if _, err := ComputeProject(s, Window7d, at, "ALPHA"); !errors.Is(err, ErrInvalidProject) {
+		t.Fatalf("unenrolled filter: %v", err)
+	}
+}
+
+func TestFinOpsUTCSeriesClosedBoundaries(t *testing.T) {
+	// Cross midnight, a leap day and a month boundary. Both sources end
+	// together at the inclusive upper cut, irrespective of their start time.
+	at := time.Date(2028, 3, 1, 0, 0, 0, 0, time.UTC)
+	end := at.UnixMilli()
+	for _, tc := range []struct {
+		window          Window
+		first, previous time.Time
+	}{
+		{Window24h, at.Add(-24 * time.Hour), at.Add(-time.Hour)},
+		{Window7d, at.AddDate(0, 0, -7), at.AddDate(0, 0, -1)},
+		{Window30d, at.AddDate(0, 0, -30), at.AddDate(0, 0, -1)},
+		{WindowAll, time.UnixMilli(0).UTC(), at.AddDate(0, -1, 0)},
+	} {
+		t.Run(string(tc.window), func(t *testing.T) {
+			lower := tc.first.UnixMilli()
+			s := book.State{
+				Runs: map[string]book.Run{
+					"low": {End: max(1, lower)}, "before": {End: lower - 1}, "future": {End: end + 1}, "open": {},
+					"high": {End: end, TokensKnown: true, TokensIn: 5, CacheKnown: true},
+				},
+				TrackRuns: map[string]book.TrackRun{
+					"low": {Status: "unknown", End: max(1, lower)}, "before": {Status: "failed", End: lower - 1},
+					"future": {Status: "cancelled", End: end + 1}, "open": {Status: "running", Start: end - 1},
+					"middle": {Status: "infra_failed", End: end - 1, ChargeKnown: true, ChargeMicro: 2},
+					"high":   {Status: "ok", End: end, TokensKnown: true, TokensIn: 7, CostKnown: true, UsageSource: "provider"},
+				},
+			}
+			r, err := Compute(s, tc.window, end)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []SeriesPoint{
+				{lower, Telemetry{TotalRuns: 2}},
+				{tc.previous.UnixMilli(), Telemetry{TotalRuns: 1, KnownChargeRuns: 1, ChargeMicro: new(int64(2))}},
+				{end, Telemetry{TotalRuns: 2, KnownTokenRuns: 2, KnownCacheRuns: 1, KnownCostRuns: 1, TokensIn: new(int64(12)),
+					TokensOut: new(int64(0)), CachedTokens: new(int64(0)), CostMicro: new(int64(0))}},
+			}
+			if r.FromMs != lower || r.Summary.TotalRuns != 2 || r.FinOps.Track.TotalRuns != 3 || !reflect.DeepEqual(r.FinOps.Series, want) {
+				t.Fatalf("wrong UTC intervals or incomplete run admitted: %+v", r.FinOps)
+			}
+		})
+	}
+}
+
+func TestMalformedMeasurementsAndOverflow(t *testing.T) {
+	u := RunUsage(book.Run{TokensKnown: true, TokensIn: 2, CacheKnown: true, CachedTokens: 3, CostKnown: true, CostMicro: -1, ChargeKnown: true})
+	if u.KnownTokenRuns != 1 || u.CachedTokens != nil || u.KnownCacheRuns != 0 || u.CostMicro != nil || u.KnownChargeRuns != 1 {
+		t.Fatalf("malformed amount contaminated independent dimensions: %+v", u)
+	}
+	if math.MaxInt == math.MaxInt64 {
+		s := book.State{Runs: map[string]book.Run{"r": {End: 1, TokensKnown: true, TokensIn: math.MaxInt}},
+			TrackRuns: map[string]book.TrackRun{"t": {End: 2, Status: "ok", TokensKnown: true, TokensIn: 1}}}
+		if _, err := Compute(s, WindowAll, 2); !errors.Is(err, errOverflow) {
+			t.Fatalf("combined overflow should fail instead of wrapping: %v", err)
+		}
+		s.Runs["extra"] = book.Run{End: 2, TokensKnown: true, TokensIn: 1}
+		if _, err := Compute(s, WindowAll, 2); !errors.Is(err, errOverflow) {
+			t.Fatalf("code overflow should fail instead of wrapping: %v", err)
 		}
 	}
 }
@@ -736,6 +877,7 @@ func TestGoldenTelemetryNullZeroPartialAndReviewerArbiterRates(t *testing.T) {
 				ID: "m3_a1", Task: "T3", Role: "arbiter", Provider: "devin", Family: "anthropic", Model: "claude-opus-5.5",
 				Status: "ok", Verdict: "APPROVE", Start: atMs - 3000, End: atMs - 2500,
 				TokensKnown: true, TokensIn: 4000, TokensOut: 1000, CostKnown: true, CostMicro: 36000,
+				CacheKnown: true, CachedTokens: 143, ChargeKnown: true, ChargeMicro: 21, UsageSource: "provider",
 			},
 			"m3_a2": {
 				ID: "m3_a2", Task: "T4", Role: "arbiter", Provider: "devin", Family: "anthropic", Model: "claude-opus-5.5",
@@ -752,6 +894,7 @@ func TestGoldenTelemetryNullZeroPartialAndReviewerArbiterRates(t *testing.T) {
 				ID: "m4_sc1", Task: "T1", Role: "spec_critic", Provider: "devin", Family: "devin", Model: "swe-2.1",
 				Status: "ok", Verdict: "APPROVE", Start: atMs - 1400, End: atMs - 1000,
 				TokensKnown: true, TokensIn: 0, TokensOut: 0, CostKnown: true, CostMicro: 0,
+				CacheKnown: true, ChargeKnown: true, UsageSource: "provider",
 			},
 		},
 	}
@@ -852,6 +995,13 @@ func TestGoldenTelemetryNullZeroPartialAndReviewerArbiterRates(t *testing.T) {
 	assertInt64Ptr(t, "swe.sc.tokens_out", sweSC.TokensOut, 0)
 	assertInt64Ptr(t, "swe.sc.cost_micro", sweSC.CostMicro, 0)
 	assertFloatPtr(t, "swe.sc.error_rate", sweSC.ErrorRate, 0.0)
+	if rep.Summary.KnownCacheRuns != 2 || rep.Summary.KnownChargeRuns != 2 || opusA.KnownCacheRuns != 1 || sweSC.KnownChargeRuns != 1 {
+		t.Fatalf("wrong independent review coverage: %+v", rep.Summary)
+	}
+	assertInt64Ptr(t, "arbiter.cached_tokens", opusA.CachedTokens, 143)
+	assertInt64Ptr(t, "arbiter.charge_micro", opusA.ChargeMicro, 21)
+	assertInt64Ptr(t, "spec.cached_tokens", sweSC.CachedTokens, 0)
+	assertInt64Ptr(t, "spec.charge_micro", sweSC.ChargeMicro, 0)
 }
 
 func TestLoadReadOnlyParityAndSecurity(t *testing.T) {
@@ -1075,7 +1225,7 @@ func TestFormatTextStates(t *testing.T) {
 		t.Fatal(err)
 	}
 	txt := buf.String()
-	for _, want := range []string{"window=all", "from=genesis", "unmetered subscription", "Models: none"} {
+	for _, want := range []string{"window=all", "from=genesis", "cost=unknown charge=unknown", "Models: none"} {
 		if !strings.Contains(txt, want) {
 			t.Fatalf("empty text missing %q:\n%s", want, txt)
 		}
@@ -1361,8 +1511,24 @@ func TestGoldenJSONOutput(t *testing.T) {
     }
   ]
 }`
-	if string(gotBytes) != wantJSON {
-		t.Fatalf("golden JSON mismatch:\n--- GOT ---\n%s\n--- WANT ---\n%s", string(gotBytes), wantJSON)
+	// Preserve the legacy golden values. Missing cache/charge in this
+	// fixture must still round-trip as unknown in the additive schema.
+	var want Report
+	if err := json.Unmarshal([]byte(wantJSON), &want); err != nil {
+		t.Fatal(err)
+	}
+	code := FinOpsBucket{Telemetry: want.Summary.Telemetry}
+	for _, row := range want.Models {
+		code.Groups = append(code.Groups, UsageGroup{
+			Dimensions: Dimensions{Provider: row.Provider, Family: row.Family, Model: row.Model},
+			Telemetry:  row.Worker.Telemetry,
+		})
+	}
+	want.FinOps = FinOps{Code: code, Track: FinOpsBucket{Groups: []UsageGroup{}}, Combined: code,
+		Series: []SeriesPoint{{AtMs: 1789999200000, Telemetry: code.Telemetry}}}
+	wantBytes, err := json.MarshalIndent(want, "", "  ")
+	if err != nil || !bytes.Equal(gotBytes, wantBytes) {
+		t.Fatalf("golden JSON mismatch (%v):\n--- GOT ---\n%s\n--- WANT ---\n%s", err, gotBytes, wantBytes)
 	}
 }
 

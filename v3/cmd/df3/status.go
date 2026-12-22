@@ -6,6 +6,7 @@ import (
 	"df3/internal/fault"
 	"df3/internal/notify"
 	"df3/internal/release"
+	"df3/internal/scorecard"
 	"df3/internal/telemetry"
 	"encoding/json"
 	"errors"
@@ -133,13 +134,40 @@ func writeStatusWithHeartbeats(out io.Writer, s book.State, head string, queue b
 			questions = append(questions, map[string]any{"id": q.ID, "task": q.Task, "project": q.Project, "kind": q.Kind, "text": fault.Summary(q.Text, 320), "sha": q.SHA, "auto_ms": q.Auto})
 		}
 	}
+	var runProjects map[string]string
+	if project != "" {
+		runProjects = scorecard.RunProjects(s)
+	}
+	// Pin one inclusive recent window, using the same clock as scorecard.
+	cut := max(time.Now().UnixMilli(), s.Last)
+	from := cut - (24 * time.Hour).Milliseconds()
 	for _, id := range slices.Sorted(maps.Keys(s.Runs)) {
 		r := s.Runs[id]
-		if project != "" && s.Tasks[r.Task].Project != project {
+		if project != "" && runProjects[id] != project {
 			continue
 		}
-		if r.End == 0 || time.Since(time.UnixMilli(r.End)) < 24*time.Hour {
-			runs = append(runs, map[string]any{"id": r.ID, "task": r.Task, "role": r.Role, "provider": r.Provider, "family": r.Family, "status": r.Status, "verdict": r.Verdict, "sha": r.SHA, "detail": fault.Summary(r.Error, 360)})
+		if r.End == 0 || r.End >= from && r.End <= cut {
+			u := scorecard.RunUsage(r)
+			runs = append(runs, map[string]any{
+				"id": r.ID, "task": r.Task, "role": r.Role, "provider": r.Provider, "family": r.Family,
+				"status": r.Status, "verdict": r.Verdict, "sha": r.SHA, "detail": fault.Summary(r.Error, 360),
+				"tokens_known": u.TokensIn != nil, "cache_known": u.CachedTokens != nil,
+				"cost_known": u.CostMicro != nil, "charge_known": u.ChargeMicro != nil,
+				"tokens_in": u.TokensIn, "tokens_out": u.TokensOut, "cached_tokens": u.CachedTokens,
+				"cost_micro": u.CostMicro, "charge_micro": u.ChargeMicro,
+			})
+		}
+	}
+	// Snapshot counts cover all invocations, including still-running ones.
+	// Never append tracking records to the recent code runs or proof list.
+	trackCounts := map[string]int{
+		"total": 0, book.TrackStatusRunning: 0, book.TrackStatusOK: 0, book.TrackStatusFailed: 0,
+		book.TrackStatusCancelled: 0, book.TrackStatusInfraFailed: 0, book.TrackStatusUnknown: 0,
+	}
+	for _, r := range s.TrackRuns {
+		if project == "" || project == r.Project {
+			trackCounts["total"]++
+			trackCounts[r.Status]++
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(s.Proofs)) {
@@ -156,6 +184,7 @@ func writeStatusWithHeartbeats(out io.Writer, s book.State, head string, queue b
 		}
 	}
 	result := map[string]any{"seq": s.Seq, "at_ms": s.Last, "head": head, "projects": projects, "requests": requests, "tasks": tasks, "runs": runs, "open_questions": questions, "proofs": proofs, "queue": queue.Rows, "slots": queue.Slots, "free_mib": queue.Free, "quota": queue.Quota, "probes": probes}
+	result["track_counts"] = trackCounts
 	if project != "" {
 		rows := []book.Candidate{}
 		for _, row := range queue.Rows {

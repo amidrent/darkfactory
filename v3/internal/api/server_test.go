@@ -1191,6 +1191,10 @@ func TestAPIScorecardEndpoint(t *testing.T) {
 	}{
 		{"unauth_live", http.MethodGet, "/api/scorecard?mode=live", srv.Host, "", "", ""},
 		{"unauth_invalid_window", http.MethodGet, "/api/scorecard?mode=live&window=bogus", srv.Host, "", "", ""},
+		{"unauth_invalid_project", http.MethodGet, "/api/scorecard?mode=live&project=missing", srv.Host, "", "", ""},
+		{"state_project", http.MethodGet, "/api/state?mode=live&project=darkfactory", srv.Host, "", "Bearer " + key, ""},
+		{"events_project", http.MethodGet, "/api/factory-events?mode=live&project=darkfactory", srv.Host, "", "Bearer " + key, ""},
+		{"post_project", http.MethodPost, "/api/scorecard?mode=live&project=darkfactory", srv.Host, "", "Bearer " + key, ""},
 		{"post_forbidden", http.MethodPost, "/api/scorecard?mode=live", srv.Host, "", "Bearer " + key, ""},
 		{"from_forbidden", http.MethodGet, "/api/scorecard?mode=live&from=" + time.UnixMilli(recentAt).UTC().Format(time.RFC3339), srv.Host, "", "Bearer " + key, ""},
 		{"unknown_param_forbidden", http.MethodGet, "/api/scorecard?mode=live&extra=1", srv.Host, "", "Bearer " + key, ""},
@@ -1223,6 +1227,13 @@ func TestAPIScorecardEndpoint(t *testing.T) {
 		}
 		if len(errBody) != 1 || errBody["error"] != "INVALID_WINDOW" {
 			t.Fatalf("GET %s body = %v, want {error: INVALID_WINDOW}", target, errBody)
+		}
+	}
+
+	for _, project := range []string{"", "missing", "Darkfactory", "darkfactory%20", "darkfactory&project=darkfactory", "darkfactory&project=agent-catalog"} {
+		w := doReq(http.MethodGet, "/api/scorecard?mode=live&project="+project, srv.Host, "", "Bearer "+key, "")
+		if w.Code != http.StatusBadRequest || strings.TrimSpace(w.Body.String()) != `{"error":"INVALID_PROJECT"}` {
+			t.Errorf("invalid project %q: %d %s", project, w.Code, w.Body.String())
 		}
 	}
 
@@ -1316,7 +1327,97 @@ func TestAPIScorecardEndpoint(t *testing.T) {
 		t.Fatalf("all summary_24h/summary_7d should stay windowed: 24h=%+v 7d=%+v", repAll.Summary24h, repAll.Summary7d)
 	}
 
-	// 5. Demo mode serves GET /api/scorecard without owner credentials.
+	// 5. Scope every denominator, historical cut, model, proof and group.
+	trackIDs := []string{strings.Repeat("a", 32), strings.Repeat("b", 32)}
+	if err := live.Change(recentAt+1000, "track_start", func(x *book.Tx) error {
+		for i, p := range []string{"darkfactory", publishedProject} {
+			_, _, err := x.StartTrack(book.TrackRun{ID: trackIDs[i], Project: p, Kind: book.TrackKindResearch,
+				Provider: "pi", Family: "google", Model: "gemini-helium", Start: x.At}, strings.Repeat("c", 64))
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := live.Change(recentAt+2000, "track_finish", func(x *book.Tx) error {
+		_, _, err := x.FinishTrack(book.TrackRun{ID: trackIDs[0], Project: "darkfactory", End: x.At, DurationMS: 1000,
+			Status: book.TrackStatusUnknown, SummaryCode: book.TrackSummaryLost, ChargeKnown: true}, strings.Repeat("d", 64))
+		if err != nil {
+			return err
+		}
+		_, _, err = x.FinishTrack(book.TrackRun{ID: trackIDs[1], Project: publishedProject, End: x.At, DurationMS: 1000,
+			Status: book.TrackStatusOK, SummaryCode: book.TrackSummaryCompleted, TokensKnown: true, TokensIn: 24, TokensOut: 2,
+			CacheKnown: true, CachedTokens: 9, CostKnown: true, CostMicro: 50, UsageSource: "tariff", RateVersion: "private-price",
+			TariffDigest: strings.Repeat("e", 64)}, strings.Repeat("f", 64))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var after scorecard.Report
+	body := observatoryGet(t, srv, "/api/scorecard?mode=live", &after)
+	if after.FinOps.Combined.TotalRuns != 8 || after.FinOps.Track.TotalRuns != 2 || after.FinOps.Track.UnresolvedRuns != 1 ||
+		after.FinOps.Combined.KnownChargeRuns != 1 || after.FinOps.Combined.KnownCacheRuns != 1 ||
+		!reflect.DeepEqual(after.FinOps.Code.Telemetry, rep7.Summary.Telemetry) || !reflect.DeepEqual(after.Summary, rep7.Summary) ||
+		!reflect.DeepEqual(after.Models, rep7.Models) {
+		t.Fatalf("tracking changed code quality or proofs: %+v", after)
+	}
+	for _, forbidden := range []string{trackIDs[0], trackIDs[1], "private-price", strings.Repeat("e", 64), strings.Repeat("f", 64), "TrackRuns", "PhaseDigests"} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("scorecard exposed raw tracking fact %q", forbidden)
+		}
+	}
+	cut := time.UnixMilli(recentAt + 2000).UTC().Format(time.RFC3339Nano)
+	for _, tc := range []struct {
+		project, other                             string
+		code, recent, accepted, rework, unresolved int
+	}{
+		{"darkfactory", publishedProject, 2, 1, 0, 1, 1},
+		{publishedProject, "darkfactory", 3, 3, 1, 0, 0},
+	} {
+		path := "/api/scorecard?mode=live&window=all&at=" + cut + "&project=" + tc.project
+		var scoped scorecard.Report
+		body := observatoryGet(t, srv, path, &scoped)
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(body), &raw); err != nil || strings.Contains(body, tc.other) {
+			t.Fatalf("scoped response %s: %v %s", tc.project, err, body)
+		}
+		for _, k := range strings.Fields("window project at_ms from_ms summary summary_24h summary_7d models finops as_of_ms telemetry_as_of_ms revision stale lost quota_series") {
+			if _, ok := raw[k]; !ok {
+				t.Fatalf("missing scorecard key %s", k)
+			}
+			delete(raw, k)
+		}
+		if len(raw) != 0 {
+			t.Fatalf("unexpected scorecard keys: %v", raw)
+		}
+		f := scoped.FinOps
+		if scoped.Project != tc.project || scoped.AtMs != recentAt+2000 || scoped.Summary.TotalRuns != tc.code ||
+			scoped.Summary24h.TotalRuns != tc.recent || scoped.Summary7d.TotalRuns != tc.recent ||
+			scoped.Summary.AcceptedInBook != tc.accepted || scoped.Summary.Published != tc.accepted || scoped.Summary.Reworked != tc.rework ||
+			scoped.Summary24h.AttributedTerminal != 1 || scoped.Summary7d.Unattributed != tc.rework ||
+			f.Code.TotalRuns != tc.code || f.Track.TotalRuns != 1 || f.Combined.TotalRuns != tc.code+1 ||
+			f.Track.UnresolvedRuns != tc.unresolved || len(f.Track.Groups) != 1 || f.Track.Groups[0].Kind != "research" || f.Track.Groups[0].Project != tc.project {
+			t.Fatalf("mixed scoped/global denominator: %+v", scoped)
+		}
+		if tc.project == publishedProject {
+			if f.Combined.CostMicro == nil || *f.Combined.CostMicro != 50 || f.Combined.ChargeMicro != nil ||
+				f.Combined.CachedTokens == nil || *f.Combined.CachedTokens != 9 || f.Combined.TokensIn == nil || *f.Combined.TokensIn != 1024 {
+				t.Fatalf("published project measurements: %+v", f)
+			}
+		} else if f.Track.CostMicro != nil || f.Track.TokensIn != nil || f.Track.ChargeMicro == nil || *f.Track.ChargeMicro != 0 {
+			t.Fatalf("unresolved charge-only evidence lost: %+v", f)
+		}
+	}
+	past := time.UnixMilli(recentAt + 1000).UTC().Format(time.RFC3339Nano)
+	var running scorecard.Report
+	observatoryGet(t, srv, "/api/scorecard?mode=live&project=darkfactory&at="+past, &running)
+	if running.FinOps.Track.TotalRuns != 0 || running.FinOps.Combined.TotalRuns != 1 || running.FinOps.Combined.ChargeMicro != nil {
+		t.Fatalf("running track or future measurements reached historical cut: %+v", running)
+	}
+
+	// 6. Demo mode serves GET /api/scorecard without owner credentials.
 	demoBook, err := book.Open(filepath.Join(t.TempDir(), "priv", "demo.db"))
 	if err != nil {
 		t.Fatal(err)

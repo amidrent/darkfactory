@@ -5,18 +5,20 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"df3/internal/book"
+	"df3/internal/telemetry"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 )
 
-func TestTrackRunsAndMigrationReceiptsRedactedFromLiveAndMiniStateViews(t *testing.T) {
+func TestTrackRunOwnerAllowlistAndPrivateReceiptRedaction(t *testing.T) {
 	b, err := book.Open(filepath.Join(t.TempDir(), "private", "book.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -25,12 +27,21 @@ func TestTrackRunsAndMigrationReceiptsRedactedFromLiveAndMiniStateViews(t *testi
 	const (
 		project   = "autoresearcher"
 		trackID   = "0123456789abcdef0123456789abcdef"
+		childID   = "0123456789abcdef0123456789abcdee"
 		digestIn  = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 		digestOut = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 		artifact  = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 	)
-	if err := b.Change(10, "seed", func(x *book.Tx) error {
-		x.Put(book.Project{ID: project, Name: project})
+	logDigest, tariff := strings.Repeat("f", 64), strings.Repeat("1", 64)
+	const rate = "private-host-rate-version"
+	if err := b.Change(100, "seed", func(x *book.Tx) error {
+		x.Put(book.Project{ID: project, Name: project, Space: "private-space"})
+		x.Put(book.Run{ID: "legacy", Start: 1, End: 2, TokensIn: 991, TokensOut: 992, CostMicro: 993})
+		// Code machines independently populate the operational Hosts map.
+		// Tracking metadata must not appear there or anywhere on the wire.
+		x.Put(book.Run{ID: "measured", Start: 3, End: 4, Machine: "lab", Tab: "private-tab",
+			TokensKnown: true, CacheKnown: true, CostKnown: true, CostMicro: 7, ChargeKnown: true,
+			UsageSource: "tariff", RateVersion: rate, TariffDigest: tariff})
 		_, _, err := x.StartTrack(book.TrackRun{
 			ID: trackID, Project: project, Kind: book.TrackKindResearch,
 			Provider: "codex", Family: "openai", Model: "gpt-6.3-astra", Start: 100,
@@ -39,30 +50,43 @@ func TestTrackRunsAndMigrationReceiptsRedactedFromLiveAndMiniStateViews(t *testi
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Change(20, "finish", func(x *book.Tx) error {
+	if err := b.Change(200, "finish", func(x *book.Tx) error {
 		_, _, err := x.FinishTrack(book.TrackRun{
 			ID: trackID, Project: project, End: 200, DurationMS: 100,
 			Status: book.TrackStatusOK, SummaryCode: book.TrackSummaryCompleted,
-			ArtifactSHA256: artifact,
+			Exit: new(0), ArtifactSHA256: artifact, LogSHA256: logDigest,
+			TokensKnown: true, TokensIn: 23, TokensOut: 8, CacheKnown: true, CachedTokens: 3,
+			CostKnown: true, CostMicro: 9, ChargeKnown: true, ChargeMicro: 0,
+			UsageSource: "tariff", RateVersion: rate, TariffDigest: tariff,
 		}, digestOut)
 		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
 
+	if err := b.Change(300, "continuation", func(x *book.Tx) error {
+		_, _, err := x.StartTrack(book.TrackRun{
+			ID: childID, ParentID: trackID, Project: project, Kind: book.TrackKindBenchmark,
+			Provider: "none", Family: "none", Model: "none", Start: 300,
+		}, digestIn)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	head, backup := strings.Repeat("d", 64), strings.Repeat("e", 64)
-	if err := b.Change(30, "migration_receipt", func(x *book.Tx) error {
+	if err := b.Change(400, "migration_receipt", func(x *book.Tx) error {
 		x.Put(book.MigrationReceipt{ID: head, SourceHeadSHA256: head, BackupSHA256: backup,
-			SourceSeq: 3, KeptRows: 2, DroppedTelemetryRows: 1, PolicyVersion: "private-policy", AtMs: x.At})
+			SourceSeq: 4, KeptRows: 3, DroppedTelemetryRows: 1, PolicyVersion: "private-policy", AtMs: x.At})
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 	const miniOrigin = "https://mini.example.test"
 	app := Server{
-		Host: "127.0.0.1:7315", Live: b,
-		Secret: rand.Text() + rand.Text(),
-		Owner:  1, Token: "1:" + rand.Text(),
+		Host: "127.0.0.1:7315", Live: b, Demo: b,
+		AuthProbe: func(time.Time) []telemetry.AuthWarning { return nil },
+		Secret:    rand.Text() + rand.Text(),
+		Owner:     1, Token: "1:" + rand.Text(),
 		MiniOrigin: miniOrigin,
 	}
 	mac := func(key []byte, text string) []byte {
@@ -99,7 +123,8 @@ func TestTrackRunsAndMigrationReceiptsRedactedFromLiveAndMiniStateViews(t *testi
 		}
 		// The event-history IDs are intentionally part of the existing projection;
 		// raw TrackRun fields, phase digests and artifact digests must be absent.
-		for _, forbidden := range []string{`"TrackRuns"`, `"PhaseDigests"`, digestIn, digestOut, artifact,
+		for _, forbidden := range []string{`"PhaseDigests"`, `"ArtifactSHA256"`, `"LogSHA256"`, digestIn, digestOut, artifact, logDigest,
+			`"TariffDigest"`, `"UsageSource"`, `"RateVersion"`, tariff, rate, "private-host", "private-tab", "private-space",
 			`"MigrationReceipts"`, `"migration_receipt"`, `"source_head_sha256"`, `"backup_sha256"`, head, backup, "private-policy"} {
 			if strings.Contains(body, forbidden) {
 				t.Fatalf("%s raw JSON leaked %q: %s", name, forbidden, body)
@@ -110,12 +135,50 @@ func TestTrackRunsAndMigrationReceiptsRedactedFromLiveAndMiniStateViews(t *testi
 		}
 	}
 
-	// Live owner view succeeds and omits raw TrackRuns entirely.
 	owner := do("/api/state?mode=live", "", "Bearer "+app.Secret)
 	assertRedacted("owner live", owner)
-	// Mini view through the authenticated Telegram route also omits the key.
-	mini := do("/miniapp/api/state?mode=live", miniOrigin, miniAuth)
-	assertRedacted("authenticated mini", mini)
+	var wire struct {
+		TrackRuns, Runs map[string]map[string]any
+	}
+	if err := json.Unmarshal(owner.Body.Bytes(), &wire); err != nil {
+		t.Fatal(err)
+	}
+	// Compare the entire object, including optional and null fields. Merely
+	// decoding into the Go DTO would silently discard unexpected private keys.
+	want := map[string]map[string]any{
+		trackID: {
+			"ID": trackID, "Project": project, "Kind": "research", "Provider": "codex", "Family": "openai", "Model": "gpt-6.3-astra",
+			"Start": 100., "End": 200., "DurationMS": 100., "Status": "ok", "Exit": 0., "SummaryCode": "completed",
+			"TokensKnown": true, "CacheKnown": true, "CostKnown": true, "ChargeKnown": true,
+			"TokensIn": 23., "TokensOut": 8., "CachedTokens": 3., "CostMicro": 9., "ChargeMicro": 0.,
+		},
+		childID: {
+			"ID": childID, "ParentID": trackID, "Project": project, "Kind": "benchmark", "Provider": "none", "Family": "none", "Model": "none",
+			"Start": 300., "End": 0., "DurationMS": 0., "Status": "running", "Exit": nil,
+			"TokensKnown": false, "CacheKnown": false, "CostKnown": false, "ChargeKnown": false,
+			"TokensIn": nil, "TokensOut": nil, "CachedTokens": nil, "CostMicro": nil, "ChargeMicro": nil,
+		},
+	}
+	if strings.Count(owner.Body.String(), `"TrackRuns":`) != 1 || !reflect.DeepEqual(wire.TrackRuns, want) {
+		t.Fatalf("owner TrackRuns outside allowlist: %#v", wire.TrackRuns)
+	}
+	if wire.Runs["measured"]["Machine"] != "" || wire.Runs["measured"]["Tab"] != "" {
+		t.Fatal("code run retained host bindings")
+	}
+	for k, measured := range map[string]float64{"TokensIn": 0, "TokensOut": 0, "CachedTokens": 0, "CostMicro": 7, "ChargeMicro": 0} {
+		if value, ok := wire.Runs["legacy"][k]; !ok || value != nil || wire.Runs["measured"][k] != measured {
+			t.Errorf("legacy/measured %s did not preserve null vs zero: %#v", k, wire.Runs)
+		}
+	}
+	for name, w := range map[string]*httptest.ResponseRecorder{
+		"authenticated mini": do("/miniapp/api/state?mode=live", miniOrigin, miniAuth),
+		"demo":               do("/api/state?mode=demo", "", "Bearer "+app.Secret),
+	} {
+		assertRedacted(name, w)
+		if strings.Contains(w.Body.String(), `"TrackRuns"`) || strings.Contains(w.Body.String(), `"SummaryCode"`) {
+			t.Fatalf("%s exposed owner tracking projection", name)
+		}
+	}
 	// A denied invalid literal mode is not redaction evidence, and the
 	// owner-only route still requires authentication.
 	if w := do("/api/state?mode=mini", "", "Bearer "+app.Secret); w.Code != http.StatusForbidden {
@@ -130,18 +193,34 @@ func TestTrackRunsAndMigrationReceiptsRedactedFromLiveAndMiniStateViews(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Run("shared snapshot", func(t *testing.T) {
+		for _, mode := range []struct{ demo, mini bool }{{}, {}, {mini: true}, {demo: true}, {demo: true, mini: true}} {
+			t.Run(fmt.Sprintf("demo=%t/mini=%t", mode.demo, mode.mini), func(t *testing.T) {
+				t.Parallel()
+				v := Project(state, 400, 0, mode.demo, mode.mini)
+				if v.State.TrackRuns != nil || v.State.MigrationReceipts != nil {
+					t.Fatal("raw Book maps shadowed instead of cleared")
+				}
+				if mode.demo || mode.mini {
+					if v.TrackRuns != nil {
+						t.Fatal("owner exception present outside live owner view")
+					}
+					return
+				}
+				*v.TrackRuns[trackID].Exit = 17
+				*v.TrackRuns[trackID].TokensIn = 99
+				delete(v.TrackRuns, childID)
+			})
+		}
+	})
 	if state.MigrationReceipts[head].BackupSHA256 != backup || state.History[len(state.History)-1].ID != head {
 		t.Fatal("source receipt or history altered")
 	}
 	tr, ok := state.TrackRuns[trackID]
 	if !ok || tr.Status != book.TrackStatusOK || tr.Project != project ||
 		tr.PhaseDigests["start"] != digestIn || tr.PhaseDigests["finish"] != digestOut ||
-		tr.ArtifactSHA256 != artifact {
-		t.Fatalf("source TrackRuns altered: %+v", state.TrackRuns)
-	}
-	// Positive owner-only exception: the full owner live view still exposes
-	// ordinary project facts while mini also keeps the project projection.
-	if !strings.Contains(owner.Body.String(), `"autoresearcher"`) {
-		t.Fatalf("owner live lost ordinary project data: %s", owner.Body.String())
+		tr.ArtifactSHA256 != artifact || tr.LogSHA256 != logDigest || tr.TariffDigest != tariff || tr.RateVersion != rate ||
+		tr.Exit == nil || *tr.Exit != 0 || tr.TokensIn != 23 || len(state.TrackRuns) != 2 || state.Runs["measured"].TariffDigest != tariff {
+		t.Fatal("projection mutated private Book facts")
 	}
 }

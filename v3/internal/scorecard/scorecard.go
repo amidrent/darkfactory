@@ -3,6 +3,7 @@
 package scorecard
 
 import (
+	"cmp"
 	"context"
 	"df3/internal/book"
 	"df3/internal/fault"
@@ -11,6 +12,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -77,9 +80,27 @@ type Report struct {
 	Summary24h WindowSummary `json:"summary_24h"`
 	Summary7d  WindowSummary `json:"summary_7d"`
 	Models     []ModelRow    `json:"models"`
+	Project    string        `json:"project,omitempty"`
+	FinOps     FinOps        `json:"finops"`
 }
 
-// WindowSummary holds the 19 canonical aggregate fields for a scorecard window.
+// Telemetry counts closed runs, not tasks. Each sum covers exactly its own
+// known runs; total_runs - known_*_runs is the corresponding measurement gap.
+// A nil sum means no observations, never a measured zero.
+type Telemetry struct {
+	TotalRuns       int    `json:"total_runs"`
+	KnownTokenRuns  int    `json:"known_token_runs"`
+	KnownCacheRuns  int    `json:"known_cache_runs"`
+	KnownCostRuns   int    `json:"known_cost_runs"`
+	KnownChargeRuns int    `json:"known_charge_runs"`
+	TokensIn        *int64 `json:"tokens_in"`
+	TokensOut       *int64 `json:"tokens_out"`
+	CachedTokens    *int64 `json:"cached_tokens"`
+	CostMicro       *int64 `json:"cost_micro"`
+	ChargeMicro     *int64 `json:"charge_micro"`
+}
+
+// WindowSummary and ModelRow are code-only, even in a unified scorecard.
 type WindowSummary struct {
 	AcceptedInBook          int      `json:"accepted_in_book"`
 	IntermediateWorkersDone int      `json:"intermediate_workers_done"`
@@ -94,12 +115,7 @@ type WindowSummary struct {
 	ReworkRate              *float64 `json:"rework_rate"`
 	FailedWithoutReworkRate *float64 `json:"failed_without_rework_rate"`
 	StoppedRate             *float64 `json:"stopped_rate"`
-	TotalRuns               int      `json:"total_runs"`
-	KnownTokenRuns          int      `json:"known_token_runs"`
-	KnownCostRuns           int      `json:"known_cost_runs"`
-	TokensIn                *int64   `json:"tokens_in"`
-	TokensOut               *int64   `json:"tokens_out"`
-	CostMicro               *int64   `json:"cost_micro"`
+	Telemetry
 }
 
 // ModelRow holds per-role scorecard buckets for a single (provider, family, model) tuple.
@@ -113,7 +129,7 @@ type ModelRow struct {
 	Arbiter    ReviewBucket `json:"arbiter"`
 }
 
-// WorkerBucket holds the 15 canonical worker outcome and telemetry fields for a model.
+// WorkerBucket holds worker outcome and telemetry fields for a model.
 type WorkerBucket struct {
 	AttributedTerminal      int      `json:"attributed_terminal"`
 	DoneFirstPass           int      `json:"done_first_pass"`
@@ -124,17 +140,12 @@ type WorkerBucket struct {
 	ReworkRate              *float64 `json:"rework_rate"`
 	FailedWithoutReworkRate *float64 `json:"failed_without_rework_rate"`
 	StoppedRate             *float64 `json:"stopped_rate"`
-	TotalRuns               int      `json:"total_runs"`
-	KnownTokenRuns          int      `json:"known_token_runs"`
-	KnownCostRuns           int      `json:"known_cost_runs"`
-	TokensIn                *int64   `json:"tokens_in"`
-	TokensOut               *int64   `json:"tokens_out"`
-	CostMicro               *int64   `json:"cost_micro"`
+	Telemetry
 }
 
-// ReviewBucket holds the 15 canonical non-punitive reviewer/arbiter fields for a model.
+// ReviewBucket holds non-punitive reviewer/arbiter fields for a model.
 type ReviewBucket struct {
-	TotalRuns           int      `json:"total_runs"`
+	Telemetry
 	OkRuns              int      `json:"ok_runs"`
 	ApproveCount        int      `json:"approve_count"`
 	RequestChangesCount int      `json:"request_changes_count"`
@@ -144,11 +155,6 @@ type ReviewBucket struct {
 	RequestChangesRate  *float64 `json:"request_changes_rate"`
 	DeadlockRate        *float64 `json:"deadlock_rate"`
 	ErrorRate           *float64 `json:"error_rate"`
-	KnownTokenRuns      int      `json:"known_token_runs"`
-	KnownCostRuns       int      `json:"known_cost_runs"`
-	TokensIn            *int64   `json:"tokens_in"`
-	TokensOut           *int64   `json:"tokens_out"`
-	CostMicro           *int64   `json:"cost_micro"`
 }
 
 type modelKey struct {
@@ -157,43 +163,179 @@ type modelKey struct {
 	model    string
 }
 
+// RunUsage projects one validated Book fact. Legacy integers without presence
+// bits are not measurements. Cost never supplies a missing incremental charge.
+func RunUsage(r book.Run) Telemetry {
+	return usage(r.TokensKnown, r.TokensIn, r.TokensOut, r.CacheKnown, r.CachedTokens,
+		r.CostKnown, r.CostMicro, r.ChargeKnown, r.ChargeMicro)
+}
+
+// TrackUsage applies the same presence rules without converting a track to a code run.
+func TrackUsage(r book.TrackRun) Telemetry {
+	return usage(r.TokensKnown, r.TokensIn, r.TokensOut, r.CacheKnown, r.CachedTokens,
+		r.CostKnown, r.CostMicro, r.ChargeKnown, r.ChargeMicro)
+}
+
+func usage(tokens bool, in, out int, cache bool, cached int, cost bool, micro int, charge bool, charged int) Telemetry {
+	u := Telemetry{TotalRuns: 1}
+	if tokens && in >= 0 && out >= 0 {
+		u.KnownTokenRuns, u.TokensIn, u.TokensOut = 1, new(int64(in)), new(int64(out))
+		if cache && cached >= 0 && cached <= in {
+			u.KnownCacheRuns, u.CachedTokens = 1, new(int64(cached))
+		}
+	}
+	if cost && micro >= 0 {
+		u.KnownCostRuns, u.CostMicro = 1, new(int64(micro))
+	}
+	if charge && charged >= 0 {
+		u.KnownChargeRuns, u.ChargeMicro = 1, new(int64(charged))
+	}
+	return u
+}
+
 type telemetryAcc struct {
-	totalRuns      int
-	knownTokenRuns int
-	knownCostRuns  int
-	tokensIn       int64
-	tokensOut      int64
-	costMicro      int64
+	Telemetry
+	overflow bool
 }
 
-func (a *telemetryAcc) add(r book.Run) {
-	a.totalRuns++
-	if r.TokensKnown {
-		a.knownTokenRuns++
-		a.tokensIn += int64(r.TokensIn)
-		a.tokensOut += int64(r.TokensOut)
+func (a *telemetryAcc) add(u Telemetry) {
+	a.TotalRuns += u.TotalRuns
+	a.KnownTokenRuns += u.KnownTokenRuns
+	a.KnownCacheRuns += u.KnownCacheRuns
+	a.KnownCostRuns += u.KnownCostRuns
+	a.KnownChargeRuns += u.KnownChargeRuns
+	add := func(dst **int64, value *int64) {
+		if value == nil {
+			return
+		}
+		if *dst == nil {
+			*dst = new(int64)
+		}
+		if *value > math.MaxInt64-**dst {
+			a.overflow = true
+			return
+		}
+		**dst += *value
 	}
-	if r.CostKnown {
-		a.knownCostRuns++
-		a.costMicro += int64(r.CostMicro)
+	add(&a.TokensIn, u.TokensIn)
+	add(&a.TokensOut, u.TokensOut)
+	add(&a.CachedTokens, u.CachedTokens)
+	add(&a.CostMicro, u.CostMicro)
+	add(&a.ChargeMicro, u.ChargeMicro)
+}
+
+var errOverflow = fault.New("SCORECARD_OVERFLOW", "Measurement sum exceeds the reporting range")
+
+// FinOps is separate from role attribution, throughput and proof evaluation.
+// Series contains only observed UTC buckets, in chronological order.
+type FinOps struct {
+	Code     FinOpsBucket  `json:"code"`
+	Track    FinOpsBucket  `json:"track"`
+	Combined FinOpsBucket  `json:"combined"`
+	Series   []SeriesPoint `json:"series"`
+}
+
+type SeriesPoint struct {
+	AtMs int64 `json:"at_ms"`
+	Telemetry
+}
+
+type FinOpsBucket struct {
+	Telemetry
+	UnresolvedRuns int          `json:"unresolved_runs"`
+	Groups         []UsageGroup `json:"groups"`
+}
+
+// Empty project identifies unbound legacy code runs only in the global view.
+// The track breakdown also splits by kind; combined merges both sources.
+type Dimensions struct {
+	Project  string `json:"project"`
+	Provider string `json:"provider"`
+	Family   string `json:"family"`
+	Model    string `json:"model"`
+	Kind     string `json:"kind,omitempty"`
+}
+
+type UsageGroup struct {
+	Dimensions
+	Telemetry
+	UnresolvedRuns int `json:"unresolved_runs"`
+}
+
+type groupAcc struct {
+	telemetryAcc
+	unresolved int
+}
+
+type bucketAcc struct {
+	groupAcc
+	groups map[Dimensions]*groupAcc
+}
+
+func (b *bucketAcc) add(key Dimensions, u Telemetry, unresolved bool) {
+	if b.groups == nil {
+		b.groups = make(map[Dimensions]*groupAcc)
+	}
+	g := b.groups[key]
+	if g == nil {
+		g = &groupAcc{}
+		b.groups[key] = g
+	}
+	g.add(u)
+	b.telemetryAcc.add(u)
+	if unresolved {
+		g.unresolved++
+		b.unresolved++
 	}
 }
 
-func (a telemetryAcc) tokensPtrs() (*int64, *int64) {
-	if a.knownTokenRuns == 0 {
-		return nil, nil
+func (b bucketAcc) build() FinOpsBucket {
+	groups := make([]UsageGroup, 0, len(b.groups))
+	for k, g := range b.groups {
+		groups = append(groups, UsageGroup{k, g.Telemetry, g.unresolved})
 	}
-	inVal := a.tokensIn
-	outVal := a.tokensOut
-	return &inVal, &outVal
+	slices.SortFunc(groups, func(a, b UsageGroup) int {
+		return cmp.Or(strings.Compare(a.Project, b.Project), strings.Compare(a.Kind, b.Kind),
+			strings.Compare(a.Provider, b.Provider), strings.Compare(a.Family, b.Family), strings.Compare(a.Model, b.Model))
+	})
+	return FinOpsBucket{b.Telemetry, b.unresolved, groups}
 }
 
-func (a telemetryAcc) costPtr() *int64 {
-	if a.knownCostRuns == 0 {
-		return nil
+func bucketStart(window Window, end int64) int64 {
+	t := time.UnixMilli(end).UTC()
+	switch window {
+	case Window24h:
+		return t.Truncate(time.Hour).UnixMilli()
+	case WindowAll:
+		return time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, time.UTC).UnixMilli()
+	default:
+		return t.Truncate(24 * time.Hour).UnixMilli()
 	}
-	c := a.costMicro
-	return &c
+}
+
+type finOpsAcc struct {
+	window                Window
+	code, track, combined bucketAcc
+	series                map[int64]*telemetryAcc
+}
+
+func (a *finOpsAcc) add(bucket *bucketAcc, key Dimensions, end int64, u Telemetry, unresolved bool) {
+	bucket.add(key, u, unresolved)
+	key.Kind = ""
+	a.combined.add(key, u, unresolved)
+	start := bucketStart(a.window, end)
+	if a.series[start] == nil {
+		a.series[start] = &telemetryAcc{}
+	}
+	a.series[start].add(u)
+}
+
+func (a finOpsAcc) build() FinOps {
+	series := make([]SeriesPoint, 0, len(a.series))
+	for _, at := range slices.Sorted(maps.Keys(a.series)) {
+		series = append(series, SeriesPoint{at, a.series[at].Telemetry})
+	}
+	return FinOps{a.code.build(), a.track.build(), a.combined.build(), series}
 }
 
 type outcomeAcc struct {
@@ -237,8 +379,8 @@ type reviewAcc struct {
 	errorRuns           int
 }
 
-func (a *reviewAcc) add(r book.Run) {
-	a.tel.add(r)
+func (a *reviewAcc) add(r book.Run, usage Telemetry) {
+	a.tel.add(usage)
 	if r.Status == "ok" {
 		a.okRuns++
 		switch r.Verdict {
@@ -255,9 +397,8 @@ func (a *reviewAcc) add(r book.Run) {
 }
 
 func (a reviewAcc) build() ReviewBucket {
-	tokIn, tokOut := a.tel.tokensPtrs()
 	return ReviewBucket{
-		TotalRuns:           a.tel.totalRuns,
+		Telemetry:           a.tel.Telemetry,
 		OkRuns:              a.okRuns,
 		ApproveCount:        a.approveCount,
 		RequestChangesCount: a.requestChangesCount,
@@ -266,12 +407,7 @@ func (a reviewAcc) build() ReviewBucket {
 		ApproveRate:         ratioPtr(a.approveCount, a.okRuns),
 		RequestChangesRate:  ratioPtr(a.requestChangesCount, a.okRuns),
 		DeadlockRate:        ratioPtr(a.deadlockCount, a.okRuns),
-		ErrorRate:           ratioPtr(a.errorRuns, a.tel.totalRuns),
-		KnownTokenRuns:      a.tel.knownTokenRuns,
-		KnownCostRuns:       a.tel.knownCostRuns,
-		TokensIn:            tokIn,
-		TokensOut:           tokOut,
-		CostMicro:           a.tel.costPtr(),
+		ErrorRate:           ratioPtr(a.errorRuns, a.tel.TotalRuns),
 	}
 }
 
@@ -285,7 +421,6 @@ type modelAcc struct {
 }
 
 func (m *modelAcc) build() ModelRow {
-	wIn, wOut := m.workerTel.tokensPtrs()
 	return ModelRow{
 		Provider: m.key.provider,
 		Family:   m.key.family,
@@ -300,12 +435,7 @@ func (m *modelAcc) build() ModelRow {
 			ReworkRate:              ratioPtr(m.workerOut.reworked, m.workerOut.attributedTerminal),
 			FailedWithoutReworkRate: ratioPtr(m.workerOut.failedWithoutRework, m.workerOut.attributedTerminal),
 			StoppedRate:             ratioPtr(m.workerOut.stopped, m.workerOut.attributedTerminal),
-			TotalRuns:               m.workerTel.totalRuns,
-			KnownTokenRuns:          m.workerTel.knownTokenRuns,
-			KnownCostRuns:           m.workerTel.knownCostRuns,
-			TokensIn:                wIn,
-			TokensOut:               wOut,
-			CostMicro:               m.workerTel.costPtr(),
+			Telemetry:               m.workerTel.Telemetry,
 		},
 		Critic:     m.critic.build(),
 		SpecCritic: m.specCritic.build(),
@@ -344,14 +474,44 @@ func earlierRun(a, b book.Run) bool {
 	return a.ID < b.ID
 }
 
+// RunProjects binds taskless Stage 3 panel runs to their actual project via
+// the recorded review. Ambiguous or missing bindings stay global only.
+func RunProjects(state book.State) map[string]string {
+	projects := make(map[string]string, len(state.Runs))
+	for id, r := range state.Runs {
+		if r.Task != "" {
+			projects[id] = state.Tasks[r.Task].Project
+		}
+	}
+	bind := func(id, project string) {
+		r := state.Runs[id]
+		if id == "" || r.Role != "spec_review" || r.Task != "" {
+			return
+		}
+		if prev, ok := projects[id]; ok && prev != project {
+			project = ""
+		}
+		projects[id] = project
+	}
+	for _, sr := range state.SpecReviews {
+		bind(sr.RunID, sr.Project)
+		for _, m := range sr.Members {
+			bind(m.RunID, sr.Project)
+		}
+	}
+	return projects
+}
+
 type stateIndex struct {
+	project          string
+	runProjects      map[string]string
 	latestTermAt     map[string]int64
 	firstPassAuthor  map[string]modelKey
 	greenProofTasks  map[string]bool
 	verifiedProofAts []int64
 }
 
-func buildIndex(state book.State, atMs int64) stateIndex {
+func buildIndex(state book.State, atMs int64, project string) stateIndex {
 	latestTermAt := make(map[string]int64, len(state.Tasks))
 	for _, tr := range state.Changes {
 		if !isTerminalStatus(tr.Status) {
@@ -386,6 +546,9 @@ func buildIndex(state book.State, atMs int64) stateIndex {
 	greenProofTasks := make(map[string]bool)
 	var verifiedProofAts []int64
 	for _, p := range state.Proofs {
+		if project != "" && state.Tasks[p.Task].Project != project {
+			continue
+		}
 		if p.At > 0 && release.Verified(state, p) {
 			verifiedProofAts = append(verifiedProofAts, p.At)
 		}
@@ -405,6 +568,8 @@ func buildIndex(state book.State, atMs int64) stateIndex {
 	}
 
 	return stateIndex{
+		project:          project,
+		runProjects:      RunProjects(state),
 		latestTermAt:     latestTermAt,
 		firstPassAuthor:  firstPassAuthor,
 		greenProofTasks:  greenProofTasks,
@@ -412,7 +577,7 @@ func buildIndex(state book.State, atMs int64) stateIndex {
 	}
 }
 
-func computeWindow(state book.State, idx stateIndex, fromMs, atMs int64, buildModels bool) (WindowSummary, []ModelRow) {
+func computeWindow(state book.State, idx stateIndex, fromMs, atMs int64, fin *finOpsAcc) (WindowSummary, []ModelRow, error) {
 	var (
 		acceptedInBook          int
 		intermediateWorkersDone int
@@ -422,7 +587,7 @@ func computeWindow(state book.State, idx stateIndex, fromMs, atMs int64, buildMo
 		sumTel                  telemetryAcc
 		byModel                 map[modelKey]*modelAcc
 	)
-	if buildModels {
+	if fin != nil {
 		byModel = make(map[modelKey]*modelAcc)
 	}
 	getModel := func(k modelKey) *modelAcc {
@@ -434,12 +599,21 @@ func computeWindow(state book.State, idx stateIndex, fromMs, atMs int64, buildMo
 		return acc
 	}
 
-	for _, r := range state.Runs {
+	for id, r := range state.Runs {
 		if r.End <= 0 || r.End < fromMs || r.End > atMs {
 			continue
 		}
-		sumTel.add(r)
-		if !buildModels || !isModelRowRole(r.Role) || (r.Provider == "" && r.Model == "") {
+		project := idx.runProjects[id]
+		if idx.project != "" && project != idx.project {
+			continue
+		}
+		u := RunUsage(r)
+		sumTel.add(u)
+		if fin == nil {
+			continue
+		}
+		fin.add(&fin.code, Dimensions{project, r.Provider, r.Family, r.Model, ""}, r.End, u, false)
+		if !isModelRowRole(r.Role) || (r.Provider == "" && r.Model == "") {
 			continue
 		}
 		acc := getModel(modelKey{
@@ -449,18 +623,18 @@ func computeWindow(state book.State, idx stateIndex, fromMs, atMs int64, buildMo
 		})
 		switch r.Role {
 		case "worker":
-			acc.workerTel.add(r)
+			acc.workerTel.add(u)
 		case "critic":
-			acc.critic.add(r)
+			acc.critic.add(r, u)
 		case "spec_critic":
-			acc.specCritic.add(r)
+			acc.specCritic.add(r, u)
 		case "arbiter":
-			acc.arbiter.add(r)
+			acc.arbiter.add(r, u)
 		}
 	}
 
 	for id, t := range state.Tasks {
-		if !isTerminalStatus(t.Status) {
+		if idx.project != "" && t.Project != idx.project || !isTerminalStatus(t.Status) {
 			continue
 		}
 		termAt, ok := idx.latestTermAt[id]
@@ -480,7 +654,7 @@ func computeWindow(state book.State, idx stateIndex, fromMs, atMs int64, buildMo
 			continue
 		}
 		sumOut.add(t)
-		if buildModels {
+		if fin != nil {
 			getModel(author).workerOut.add(t)
 		}
 	}
@@ -491,7 +665,9 @@ func computeWindow(state book.State, idx stateIndex, fromMs, atMs int64, buildMo
 		}
 	}
 
-	tokIn, tokOut := sumTel.tokensPtrs()
+	if sumTel.overflow {
+		return WindowSummary{}, nil, errOverflow
+	}
 	summary := WindowSummary{
 		AcceptedInBook:          acceptedInBook,
 		IntermediateWorkersDone: intermediateWorkersDone,
@@ -506,16 +682,11 @@ func computeWindow(state book.State, idx stateIndex, fromMs, atMs int64, buildMo
 		ReworkRate:              ratioPtr(sumOut.reworked, sumOut.attributedTerminal),
 		FailedWithoutReworkRate: ratioPtr(sumOut.failedWithoutRework, sumOut.attributedTerminal),
 		StoppedRate:             ratioPtr(sumOut.stopped, sumOut.attributedTerminal),
-		TotalRuns:               sumTel.totalRuns,
-		KnownTokenRuns:          sumTel.knownTokenRuns,
-		KnownCostRuns:           sumTel.knownCostRuns,
-		TokensIn:                tokIn,
-		TokensOut:               tokOut,
-		CostMicro:               sumTel.costPtr(),
+		Telemetry:               sumTel.Telemetry,
 	}
 
-	if !buildModels {
-		return summary, nil
+	if fin == nil {
+		return summary, nil, nil
 	}
 
 	models := make([]ModelRow, 0, len(byModel))
@@ -531,21 +702,56 @@ func computeWindow(state book.State, idx stateIndex, fromMs, atMs int64, buildMo
 		}
 		return strings.Compare(a.Family, b.Family)
 	})
-	return summary, models
+	return summary, models, nil
 }
 
 // Compute computes the full Model Scorecard report for state at timestamp atMs
 // (Unix milliseconds) for the requested window, always including 24h and 7d summaries.
 func Compute(state book.State, window Window, atMs int64) (Report, error) {
+	return ComputeProject(state, window, atMs, "")
+}
+
+var ErrInvalidProject = fault.New("INVALID_PROJECT", "Select an enrolled project")
+
+// ComputeProject scopes all denominators to one enrolled project. An empty
+// project selects the portfolio. Proof checks always use the intact snapshot.
+func ComputeProject(state book.State, window Window, atMs int64, project string) (Report, error) {
 	fromMs, err := WindowStart(window, atMs)
 	if err != nil {
 		return Report{}, err
 	}
-	idx := buildIndex(state, atMs)
-	summary, models := computeWindow(state, idx, fromMs, atMs, true)
-	summary24h, _ := computeWindow(state, idx, atMs-duration24h, atMs, false)
-	summary7d, _ := computeWindow(state, idx, atMs-duration7d, atMs, false)
+	if project != "" && state.Projects[project].ID != project {
+		return Report{}, ErrInvalidProject
+	}
+	idx := buildIndex(state, atMs, project)
+	fin := finOpsAcc{window: window, series: make(map[int64]*telemetryAcc)}
+	summary, models, err := computeWindow(state, idx, fromMs, atMs, &fin)
+	if err != nil {
+		return Report{}, err
+	}
+	summary24h, _, err := computeWindow(state, idx, atMs-duration24h, atMs, nil)
+	if err != nil {
+		return Report{}, err
+	}
+	summary7d, _, err := computeWindow(state, idx, atMs-duration7d, atMs, nil)
+	if err != nil {
+		return Report{}, err
+	}
+	// A terminal unknown can carry measured usage, but is never a success.
+	// Still-running invocations appear in status, not closed-run coverage.
+	for _, r := range state.TrackRuns {
+		if !r.Terminal() || r.End <= 0 || r.End < fromMs || r.End > atMs || project != "" && r.Project != project {
+			continue
+		}
+		fin.add(&fin.track, Dimensions{r.Project, r.Provider, r.Family, r.Model, r.Kind}, r.End, TrackUsage(r), r.Status == book.TrackStatusUnknown)
+	}
+	// Every group, role and point is a subset of a nonnegative window sum.
+	if fin.combined.overflow {
+		return Report{}, errOverflow
+	}
 	return Report{
+		Project:    project,
+		FinOps:     fin.build(),
 		Window:     window,
 		AtMs:       atMs,
 		FromMs:     fromMs,
@@ -615,11 +821,25 @@ func FormatText(w io.Writer, rep Report) error {
 		s.Stopped, fmtPct(s.StoppedRate)); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(w, "Runs & Telemetry: total_runs=%d tokens=%s cost=%s\n",
-		s.TotalRuns,
-		fmtTokens(s.TokensIn, s.TokensOut, s.KnownTokenRuns, s.TotalRuns),
-		fmtCost(s.CostMicro, s.KnownCostRuns, s.TotalRuns)); err != nil {
-		return err
+	if rep.Project != "" {
+		if _, err := fmt.Fprintf(w, "Project: %s\n", rep.Project); err != nil {
+			return err
+		}
+	}
+	for _, row := range []struct {
+		name   string
+		bucket FinOpsBucket
+	}{{"code", rep.FinOps.Code}, {"track", rep.FinOps.Track}, {"combined", rep.FinOps.Combined}} {
+		b := row.bucket
+		if _, err := fmt.Fprintf(w, "FinOps %s: %s unresolved_runs=%d\n", row.name, fmtUsage(b.Telemetry), b.UnresolvedRuns); err != nil {
+			return err
+		}
+	}
+	for _, g := range rep.FinOps.Track.Groups {
+		if _, err := fmt.Fprintf(w, "Track project=%s kind=%s provider=%s family=%s model=%s: %s unresolved_runs=%d\n",
+			g.Project, g.Kind, g.Provider, g.Family, g.Model, fmtUsage(g.Telemetry), g.UnresolvedRuns); err != nil {
+			return err
+		}
 	}
 	if len(rep.Models) == 0 {
 		_, err := fmt.Fprintln(w, "Models: none")
@@ -630,42 +850,18 @@ func FormatText(w io.Writer, rep Report) error {
 		return err
 	}
 	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-	if _, err := fmt.Fprintln(tw, "MODEL\tFAMILY\tW_TERM\tW_1ST\tW_RWK\tW_FAIL\tW_STOP\tW_RUNS\tCRITIC\tSPEC_CRITIC\tARBITER\tTOKENS\tCOST"); err != nil {
+	if _, err := fmt.Fprintln(tw, "MODEL\tFAMILY\tW_TERM\tW_1ST\tW_RWK\tW_FAIL\tW_STOP\tW_RUNS\tCRITIC\tSPEC_CRITIC\tARBITER\tTOKENS\tCACHE\tCOST\tCHARGE"); err != nil {
 		return err
 	}
 	for _, m := range rep.Models {
-		totRuns := m.Worker.TotalRuns + m.Critic.TotalRuns + m.SpecCritic.TotalRuns + m.Arbiter.TotalRuns
-		knownTok := m.Worker.KnownTokenRuns + m.Critic.KnownTokenRuns + m.SpecCritic.KnownTokenRuns + m.Arbiter.KnownTokenRuns
-		knownCost := m.Worker.KnownCostRuns + m.Critic.KnownCostRuns + m.SpecCritic.KnownCostRuns + m.Arbiter.KnownCostRuns
-		var tokIn, tokOut, costMicro int64
-		for _, pair := range [][2]*int64{
-			{m.Worker.TokensIn, m.Worker.TokensOut},
-			{m.Critic.TokensIn, m.Critic.TokensOut},
-			{m.SpecCritic.TokensIn, m.SpecCritic.TokensOut},
-			{m.Arbiter.TokensIn, m.Arbiter.TokensOut},
-		} {
-			if pair[0] != nil {
-				tokIn += *pair[0]
-			}
-			if pair[1] != nil {
-				tokOut += *pair[1]
-			}
+		var u telemetryAcc
+		for _, bucket := range []Telemetry{m.Worker.Telemetry, m.Critic.Telemetry, m.SpecCritic.Telemetry, m.Arbiter.Telemetry} {
+			u.add(bucket)
 		}
-		for _, c := range []*int64{m.Worker.CostMicro, m.Critic.CostMicro, m.SpecCritic.CostMicro, m.Arbiter.CostMicro} {
-			if c != nil {
-				costMicro += *c
-			}
+		if u.overflow {
+			return errOverflow
 		}
-		var tokInPtr, tokOutPtr, costPtr *int64
-		if knownTok > 0 {
-			tokInPtr = &tokIn
-			tokOutPtr = &tokOut
-		}
-		if knownCost > 0 {
-			costPtr = &costMicro
-		}
-
-		if _, err := fmt.Fprintf(tw, "%s/%s\t%s\t%d\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\n",
+		if _, err := fmt.Fprintf(tw, "%s/%s\t%s\t%d\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			m.Provider, m.Model, m.Family,
 			m.Worker.AttributedTerminal,
 			fmtPct(m.Worker.FirstPassRate),
@@ -676,8 +872,10 @@ func FormatText(w io.Writer, rep Report) error {
 			fmtReviewCell(m.Critic),
 			fmtReviewCell(m.SpecCritic),
 			fmtReviewCell(m.Arbiter),
-			fmtTokens(tokInPtr, tokOutPtr, knownTok, totRuns),
-			fmtCost(costPtr, knownCost, totRuns),
+			fmtTokens(u.TokensIn, u.TokensOut, u.KnownTokenRuns, u.TotalRuns),
+			fmtCache(u.CachedTokens, u.KnownCacheRuns, u.TotalRuns),
+			fmtCost(u.CostMicro, u.KnownCostRuns, u.TotalRuns),
+			fmtCost(u.ChargeMicro, u.KnownChargeRuns, u.TotalRuns),
 		); err != nil {
 			return err
 		}
@@ -692,6 +890,12 @@ func fmtPct(p *float64) string {
 	return fmt.Sprintf("%.1f%%", *p*100)
 }
 
+func fmtUsage(u Telemetry) string {
+	return fmt.Sprintf("total_runs=%d tokens=%s cached_tokens=%s cost=%s charge=%s", u.TotalRuns,
+		fmtTokens(u.TokensIn, u.TokensOut, u.KnownTokenRuns, u.TotalRuns), fmtCache(u.CachedTokens, u.KnownCacheRuns, u.TotalRuns),
+		fmtCost(u.CostMicro, u.KnownCostRuns, u.TotalRuns), fmtCost(u.ChargeMicro, u.KnownChargeRuns, u.TotalRuns))
+}
+
 func fmtTokens(in, out *int64, known, total int) string {
 	if known == 0 || in == nil || out == nil {
 		return "unmetered"
@@ -703,11 +907,22 @@ func fmtTokens(in, out *int64, known, total int) string {
 	return base
 }
 
+func fmtCache(cached *int64, known, total int) string {
+	if known == 0 || cached == nil {
+		return "unmetered"
+	}
+	if known < total {
+		return fmt.Sprintf("%d (partial %d/%d)", *cached, known, total)
+	}
+	return fmt.Sprint(*cached)
+}
+
 func fmtCost(costMicro *int64, known, total int) string {
 	if known == 0 || costMicro == nil {
-		return "unmetered subscription"
+		return "unknown"
 	}
-	base := fmt.Sprintf("$%.4f", float64(*costMicro)/1_000_000.0)
+	base := fmt.Sprintf("$%d.%06d", *costMicro/1_000_000, *costMicro%1_000_000)
+	base = strings.TrimSuffix(base, "00")
 	if known < total {
 		return fmt.Sprintf("%s (partial %d/%d)", base, known, total)
 	}
