@@ -1,5 +1,5 @@
 [Unit]
-Description=Darkfactory v3 Live Observatory (authenticated loopback Book API + live meter on 127.0.0.1:7313)
+Description=Darkfactory v3 Live Observatory (local Book and meter + pinned private mTLS listener)
 After=df3-daemon.service network-online.target
 Conflicts=df3-shadow-serve.service
 
@@ -7,10 +7,10 @@ Conflicts=df3-shadow-serve.service
 Type=simple
 UMask=0077
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-# serve.env holds DF3_OWNER_KEY and optional DF3_PUBLIC_ORIGIN (https://<tailnet-host>:7313)
-# loaded automatically by `df3 serve` without embedding any hostname in this tracked unit.
+# Install only after preflight. The key stays local; any legacy origin/login
+# in serve.env must assert (not override) the private worker configuration.
 EnvironmentFile=%h/.local/state/df3-live/serve.env
-ExecStart=%h/.local/bin/df3 serve --book %h/.local/state/df3-live/book.db --addr 127.0.0.1:7313 --write --meter-keys-file %h/.config/df3/meter-keys.json
+ExecStart=%h/.local/bin/df3 serve --book %h/.local/state/df3-live/book.db --addr 127.0.0.1:7313 --write --meter-keys-file %h/.config/df3/meter-keys.json --tailnet-config %h/.config/darkfactory/tailnet-worker.json
 Restart=on-failure
 RestartSec=3
 KillMode=mixed
