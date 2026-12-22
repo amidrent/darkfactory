@@ -268,6 +268,86 @@ func TestPulseStoreFailureAndRestart(t *testing.T) {
 	}
 }
 
+func TestPulseMissCommitBeforeSpool(t *testing.T) {
+	setup := func(t *testing.T) (*book.Book, string, []Member, int64) {
+		t.Helper()
+		dir := t.TempDir()
+		b := leaseBook(t, dir)
+		spool := t.TempDir()
+		members := []Member{{Engine: &Engine{B: b, Policy: Policy{Project: "p"}}, Spool: spool}}
+		at := time.Now().UnixMilli()
+		return b, filepath.Join(dir, "data", "book.db"), members, at
+	}
+	// Renaming the Book path makes the next Change fail deterministically
+	// before SQLite runs, simulating a transient commit failure.
+	failTick := func(t *testing.T, b *book.Book, db string, w *pulseWriter, members []Member, at int64) {
+		t.Helper()
+		away := db + ".away"
+		if err := os.Rename(db, away); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := os.Rename(away, db); err != nil {
+				t.Fatal(err)
+			}
+		}()
+		if err := w.tick(b, members, at); err == nil {
+			t.Fatal("tick succeeded while the Book commit was impossible")
+		}
+	}
+	t.Run("same_writer_retry", func(t *testing.T) {
+		b, db, members, at := setup(t)
+		spool := members[0].Spool
+		var w pulseWriter
+		defer w.close()
+		if err := w.tick(b, members, at); err != nil {
+			t.Fatal(err)
+		}
+		failTick(t, b, db, &w, members, at+31_000)
+		if got := spoolPulse(spool); got != at {
+			t.Fatalf("failed miss commit advanced spool to %d, want %d", got, at)
+		}
+		if s := dispatchState(t, b); len(s.Signals) != 0 {
+			t.Fatalf("unexpected signals after failed commit: %+v", s.Signals)
+		}
+		if err := w.tick(b, members, at+31_000); err != nil {
+			t.Fatal(err)
+		}
+		if got := spoolPulse(spool); got != at+31_000 {
+			t.Fatalf("retry spool=%d want %d", got, at+31_000)
+		}
+		if s := dispatchState(t, b); misses(s, "p") != 1 {
+			t.Fatalf("retry lost miss: %+v", s.Signals)
+		}
+	})
+	t.Run("fresh_writer_restart", func(t *testing.T) {
+		b, db, members, at := setup(t)
+		spool := members[0].Spool
+		var w1 pulseWriter
+		if err := w1.tick(b, members, at); err != nil {
+			w1.close()
+			t.Fatal(err)
+		}
+		failTick(t, b, db, &w1, members, at+31_000)
+		if got := spoolPulse(spool); got != at {
+			w1.close()
+			t.Fatalf("failed miss commit advanced spool to %d, want %d", got, at)
+		}
+		w1.close()
+		var w2 pulseWriter
+		defer w2.close()
+		if err := w2.tick(b, members, at+31_000); err != nil {
+			t.Fatal(err)
+		}
+		if got := spoolPulse(spool); got != at+31_000 {
+			t.Fatalf("restart spool=%d want %d", got, at+31_000)
+		}
+		if s := dispatchState(t, b); misses(s, "p") != 1 {
+			t.Fatalf("restart lost miss: %+v", s.Signals)
+		}
+	})
+}
+
 func TestPortfolioDispatchBookIdentity(t *testing.T) {
 	root, base, b := setupProfileEnv(t, false)
 	e := makeProfileEngine(root, base, b, &profileHarness{}, false)

@@ -51,7 +51,7 @@ func (w *pulseWriter) degraded(err error) {
 	log.Printf("%s: pulse telemetry degraded; retrying on the next tick", code)
 	// Keep pending loss accounting on transient failures. Release a broken
 	// handle so a recovered store can be opened without restarting dispatch.
-	if w.store != nil && code != telemetry.ErrFull && code != telemetry.ErrBusy && code != telemetry.ErrInvalid {
+	if w.store != nil && code != telemetry.ErrFull && code != telemetry.ErrBusy && code != telemetry.ErrInvalid && !errors.Is(err, context.DeadlineExceeded) {
 		w.releaseStore()
 	}
 }
@@ -138,15 +138,14 @@ func (w *pulseWriter) tick(b *book.Book, members []Member, at int64) error {
 	}
 	var missed []string
 	for _, m := range members {
-		if err := runtime.Atomic(filepath.Join(m.Spool, "heartbeat"), strconv.AppendInt(nil, at, 10)); err != nil {
-			return fault.Wrap("HEARTBEAT", "Cannot write the project heartbeat", err)
-		}
 		id := m.Engine.Project
 		if prev := w.last[id]; prev > 0 && at-prev > 30_000 {
 			missed = append(missed, id)
 		}
-		w.last[id] = at
 	}
+	// Commit the durable miss facts before touching the spool or the local
+	// baseline: a failed commit or crash must leave both untouched so retry
+	// and restart still observe the real gap.
 	if len(missed) != 0 {
 		if err := b.Change(0, "miss", func(x *book.Tx) error {
 			for _, id := range missed {
@@ -156,6 +155,12 @@ func (w *pulseWriter) tick(b *book.Book, members []Member, at int64) error {
 		}); err != nil {
 			return err
 		}
+	}
+	for _, m := range members {
+		if err := runtime.Atomic(filepath.Join(m.Spool, "heartbeat"), strconv.AppendInt(nil, at, 10)); err != nil {
+			return fault.Wrap("HEARTBEAT", "Cannot write the project heartbeat", err)
+		}
+		w.last[m.Engine.Project] = at
 	}
 	for _, m := range members {
 		if err := m.Engine.Reconcile(m.Spool); err != nil {
