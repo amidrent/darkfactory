@@ -293,3 +293,22 @@ func TestTrackRunOwnerAllowlistAndPrivateReceiptRedaction(t *testing.T) {
 		t.Fatal("projection mutated private Book facts")
 	}
 }
+
+func TestProjectRedactsFailureDigestWithoutReleaseSteps(t *testing.T) {
+	digest := strings.Repeat("7", 64)
+	state := book.State{Proofs: map[string]book.Proof{
+		"P1": {ID: "P1", Task: "T1", FailureDigest: digest, RollbackCommit: strings.Repeat("a", 40)},
+	}}
+	for _, demo := range []bool{false, true} {
+		v := Project(state, 100, 0, demo, false)
+		if got := v.State.Proofs["P1"].FailureDigest; got != "" {
+			t.Fatalf("demo=%t leaked FailureDigest with empty ReleaseSteps: %q", demo, got)
+		}
+		if v.State.Proofs["P1"].ID != "P1" {
+			t.Fatal("projection dropped an unrelated proof field")
+		}
+	}
+	if state.Proofs["P1"].FailureDigest != digest {
+		t.Fatal("projection mutated source proof")
+	}
+}

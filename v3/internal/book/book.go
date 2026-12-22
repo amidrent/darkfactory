@@ -1830,7 +1830,7 @@ func (b *Book) openProjectionWithUsageCheck(create bool) error {
 			return errBookState
 		}
 	}
-	if !validReleaseProjection(b.live) || !validTrackContinuationGraph(b.live.TrackRuns) || len(b.live.MigrationReceipts) > 1 {
+	if !validReleaseProjection(b.live) || !validReleaseProofSnapshot(b.live) || !validTrackContinuationGraph(b.live.TrackRuns) || len(b.live.MigrationReceipts) > 1 {
 		return errBookState
 	}
 	for id, r := range b.live.MigrationReceipts {

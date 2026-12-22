@@ -443,6 +443,34 @@ func (s State) ReleaseProof(b ReleaseBinding) (Proof, error) {
 	return p, nil
 }
 
+func validReleaseProofSnapshot(s State) bool {
+	for id, p := range s.Proofs {
+		if p.FailureDigest == "" && p.RollbackCommit == "" {
+			continue
+		}
+		bound := false
+		for _, v := range s.ReleaseSteps {
+			if v.Stage != ReleaseAccepted || v.Task != p.Task {
+				continue
+			}
+			bound = true
+			last := s.LastReleaseStep(v.Project)
+			if last.ReleaseBinding != v.ReleaseBinding || p.At <= last.At || p.ID != id || id == "" {
+				return false
+			}
+			want, err := s.ReleaseProof(v.ReleaseBinding)
+			want.ID, want.At = id, p.At
+			if err != nil || p != want {
+				return false
+			}
+		}
+		if !bound {
+			return false
+		}
+	}
+	return true
+}
+
 func validReleaseProofs(s State, proofs map[string]Proof, at int64) bool {
 	for id, p := range proofs {
 		if _, exists := s.Proofs[id]; exists && len(s.ReleaseSteps) > 0 {

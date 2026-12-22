@@ -289,7 +289,7 @@ func Project(s book.State, at, from int64, demoMode, mini bool) Snapshot {
 		})
 	}
 	// Failed proofs repeat the private output digest for recovery binding.
-	if !mini && len(s.ReleaseSteps) != 0 {
+	if !mini {
 		s.Proofs = maps.Clone(s.Proofs)
 		for id, p := range s.Proofs {
 			p.FailureDigest = ""

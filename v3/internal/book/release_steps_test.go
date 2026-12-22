@@ -257,3 +257,40 @@ func TestReleaseRollbackProofReplayVerifyAndMigrate(t *testing.T) {
 		t.Fatalf("migrated receipts differ: %v", err)
 	}
 }
+
+func TestReleaseProofFailureFieldsRequireAcceptedRootOnColdOpen(t *testing.T) {
+	for name, mutate := range map[string]func(*Proof){
+		"FailureDigest":  func(p *Proof) { p.FailureDigest = strings.Repeat("1", 64) },
+		"RollbackCommit": func(p *Proof) { p.RollbackCommit = strings.Repeat("a", 40) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			b, path, _ := seedReleaseSteps(t)
+			state := cloneState(b.live)
+			if len(state.ReleaseSteps) != 0 {
+				t.Fatal("stale snapshot unexpectedly retained release steps")
+			}
+			p := state.Proofs["P1"]
+			mutate(&p)
+			state.Proofs["P1"] = p
+			raw, err := marshalProjection(state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := b.db.Exec(`UPDATE book_state SET state_json=?,state_sha256=?`,
+				raw, projectionDigest(projectionFormat, state.Seq, b.verified.hash, state.Last, raw)); err != nil {
+				t.Fatal(err)
+			}
+			b.Close()
+			rejectProjectionOpen(t, path)
+		})
+	}
+	t.Run("legacy empty fields remain readable", func(t *testing.T) {
+		b, path, _ := seedReleaseSteps(t)
+		b.Close()
+		opened, err := OpenExisting(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		opened.Close()
+	})
+}
