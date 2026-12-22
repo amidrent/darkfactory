@@ -687,15 +687,26 @@ func (s *spool) encode(p pending) []byte {
 	return canonical(p)
 }
 
+func (s *spool) parsePending(raw []byte, id, phase string) (pending, Record, bool) {
+	raw = bytes.TrimSpace(raw)
+	var p pending
+	if !exact(raw, &p) || p.Since <= 0 || p.Attempt < 0 || p.Attempt > 10 || !hmac.Equal(raw, s.encode(p)) {
+		return pending{}, Record{}, false
+	}
+	rec, err := s.reporter.Verify(p.Body)
+	if err != nil || rec.ID() != id || rec.phase != phase {
+		return pending{}, Record{}, false
+	}
+	return p, rec, true
+}
+
 func (s *spool) load(phase, id string) (pending, Record, error) {
 	raw, err := readPrivate(s.fd(phase), id, slotSize)
 	if errors.Is(err, unix.ENOENT) {
 		return pending{}, Record{}, nil
 	}
-	var p pending
-	if err == nil && exact(raw, &p) && p.Since > 0 && p.Attempt >= 0 && p.Attempt <= 10 && hmac.Equal(bytes.TrimSpace(raw), s.encode(p)) {
-		rec, err := s.reporter.Verify(p.Body)
-		if err == nil && rec.ID() == id && rec.phase == phase {
+	if err == nil {
+		if p, rec, ok := s.parsePending(raw, id, phase); ok {
 			return p, rec, nil
 		}
 	}
@@ -703,6 +714,38 @@ func (s *spool) load(phase, id string) (pending, Record, error) {
 		return pending{}, Record{}, ErrSpool
 	}
 	return pending{}, Record{}, ErrGap
+}
+
+// enqueue(finish) overwrites reserve/<id> in place with the sealed finish
+// wrapper and then moves it to finish/<id>. If the process dies or the move
+// fails in that window, complete the interrupted move instead of treating the
+// authenticated completion as a bad start reservation.
+func (s *spool) recoverReservedFinish(id string) (bool, error) {
+	raw, err := readPrivate(s.fd(reserve), id, slotSize)
+	if err != nil {
+		return false, nil
+	}
+	p, _, ok := s.parsePending(raw, id, finish)
+	if !ok {
+		return false, nil
+	}
+	done, err := readPrivate(s.fd(finish), id, slotSize)
+	if errors.Is(err, unix.ENOENT) {
+		if err := s.move(reserve, id, finish, id); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if err != nil {
+		return false, nil
+	}
+	if fp, _, ok := s.parsePending(done, id, finish); ok && bytes.Equal(fp.Body, p.Body) {
+		if err := s.remove(reserve, id); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 func (s *spool) space(extra int) error {
@@ -762,6 +805,11 @@ func (s *spool) reservation(rec Record) (bool, error) {
 	if err != nil || !has {
 		return false, err
 	}
+	if recovered, err := s.recoverReservedFinish(id); err != nil {
+		return false, err
+	} else if recovered {
+		return false, nil
+	}
 	body, err := readPrivate(s.fd(reserve), id, slotSize)
 	if err != nil {
 		return false, ErrSpool
@@ -801,6 +849,9 @@ func (s *spool) allocate(id string, body []byte) error {
 
 func (s *spool) enqueue(rec Record) (bool, error) {
 	id, phase := rec.ID(), rec.phase
+	if _, err := s.recoverReservedFinish(id); err != nil {
+		return false, err
+	}
 	p, _, err := s.load(phase, id)
 	if err != nil {
 		return false, err
@@ -820,6 +871,16 @@ func (s *spool) enqueue(rec Record) (bool, error) {
 	has, err := s.reservation(rec)
 	if err != nil {
 		return false, err
+	}
+	if phase == finish {
+		if p, _, err := s.load(finish, id); err != nil {
+			return false, err
+		} else if p.Body != nil {
+			if !bytes.Equal(body, p.Body) {
+				return false, book.ErrTrackConflict
+			}
+			return true, nil
+		}
 	}
 	if phase == finish && has {
 		// The reservation itself is the temporary file. No extra allocation
@@ -981,6 +1042,43 @@ func (s *spool) scan() ([]string, Stats, error) {
 	var stats Stats
 	var ids []string
 	seen := map[string]bool{}
+	// Complete interrupted finish moves before inventorying start/finish. Valid
+	// start reservations remain; corrupt or foreign files are quarantined.
+	reserved, err := s.names(reserve)
+	if err != nil {
+		return nil, stats, err
+	}
+	for _, id := range reserved {
+		var st unix.Stat_t
+		if unix.Fstatat(s.fd(reserve), id, &st, unix.AT_SYMLINK_NOFOLLOW) != nil {
+			return nil, stats, ErrSpool
+		}
+		if !opaqueID.MatchString(id) || st.Mode != unix.S_IFREG|0600 || st.Uid != uint32(os.Geteuid()) || st.Nlink != 1 || st.Size != slotSize || st.Blocks*512 < slotSize {
+			if err := s.move(reserve, id, quarantine, randomID()); err != nil {
+				return nil, stats, err
+			}
+			continue
+		}
+		raw, err := readPrivate(s.fd(reserve), id, slotSize)
+		if err != nil {
+			if err := s.move(reserve, id, quarantine, randomID()); err != nil {
+				return nil, stats, err
+			}
+			continue
+		}
+		if _, _, ok := s.parsePending(raw, id, finish); ok {
+			if _, err := s.recoverReservedFinish(id); err != nil {
+				return nil, stats, err
+			}
+			continue
+		}
+		if launch, err := s.reporter.Verify(bytes.TrimSpace(raw)); err == nil && launch.phase == start && launch.ID() == id {
+			continue
+		}
+		if err := s.move(reserve, id, quarantine, randomID()); err != nil {
+			return nil, stats, err
+		}
+	}
 	for _, phase := range []string{start, finish} {
 		names, err := s.names(phase)
 		if err != nil {

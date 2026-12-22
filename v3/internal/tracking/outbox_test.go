@@ -741,3 +741,148 @@ func TestChangedCopyNotUnlinkedAfterAck(t *testing.T) {
 		t.Fatal("wrong evidence")
 	}
 }
+
+func writeSlot(t *testing.T, path string, data []byte, since int64) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE, 0600)
+	check(t, err)
+	check(t, writeAndSync(f, data, since))
+}
+
+// Reproduce the durable state left when the process dies right after
+// enqueue(finish) fsyncs the sealed finish wrapper over reserve/<id> and
+// before moving it to finish/<id>. The start record is already committed.
+func crashedFinish(t *testing.T) (*Outbox, string, string, string, []byte, pending) {
+	t.Helper()
+	b, db := newBook(t)
+	b.Close()
+	dir, id := filepath.Join(t.TempDir(), "queue"), randomID()
+	o, err := Local(dir, db, []string{testProject})
+	check(t, err)
+	ack, stats, err := o.Submit(t.Context(), start, testProject, testStart(id))
+	if err != nil || ack.Status != book.TrackStatusRunning || stats != (Stats{}) {
+		t.Fatalf("start: %+v %+v %v", ack, stats, err)
+	}
+	// Load the persisted local signing key into the Outbox reporter so the
+	// simulated crash writes the same sealed bytes enqueue(finish) would.
+	keyed := &spool{Outbox: o}
+	check(t, keyed.open())
+	keyed.close()
+	rec, err := o.reporter.parse(finish, testFinish(id))
+	check(t, err)
+	body := o.reporter.sign(rec)
+	since := time.Now().Add(-time.Second).UnixMilli()
+	p := pending{Body: body, Since: since}
+	sp := &spool{Outbox: o}
+	data := sp.encode(p)
+	if len(data) == 0 || len(data) > slotSize {
+		t.Fatal("finish wrapper too large")
+	}
+	writeSlot(t, filepath.Join(dir, reserve, id), padded(data), since)
+	if _, err := os.Stat(filepath.Join(dir, finish, id)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("finish unexpectedly present: %v", err)
+	}
+	return o, dir, id, db, body, p
+}
+
+func TestInterruptedFinishReservationRecovery(t *testing.T) {
+	checkBook := func(t *testing.T, db, id string, want string) {
+		t.Helper()
+		b, err := book.OpenExisting(db)
+		check(t, err)
+		defer b.Close()
+		s, err := b.View(0)
+		check(t, err)
+		if len(s.TrackRuns) != 1 || s.TrackRuns[id].ID != id || s.TrackRuns[id].Status != want {
+			t.Fatalf("book state: %+v", s.TrackRuns)
+		}
+	}
+	t.Run("flush", func(t *testing.T) {
+		o, dir, id, db, _, _ := crashedFinish(t)
+		stats, err := o.Flush(t.Context())
+		if err != nil || stats != (Stats{}) {
+			t.Fatalf("flush recovery: %+v %v", stats, err)
+		}
+		empty(t, dir, start, finish, reserve, quarantine)
+		checkBook(t, db, id, book.TrackStatusOK)
+		ack, stats, err := o.Submit(t.Context(), finish, testProject, testFinish(id))
+		if err != nil || !ack.Duplicate || ack.ID != id || ack.Status != book.TrackStatusOK || stats != (Stats{}) {
+			t.Fatalf("finish replay: %+v %+v %v", ack, stats, err)
+		}
+		checkBook(t, db, id, book.TrackStatusOK)
+	})
+	t.Run("retry", func(t *testing.T) {
+		o, dir, id, db, _, _ := crashedFinish(t)
+		ack, stats, err := o.Submit(t.Context(), finish, testProject, testFinish(id))
+		if err != nil || ack.Duplicate || ack.ID != id || ack.Status != book.TrackStatusOK || stats != (Stats{}) {
+			t.Fatalf("retry recovery: %+v %+v %v", ack, stats, err)
+		}
+		empty(t, dir, start, finish, reserve, quarantine)
+		checkBook(t, db, id, book.TrackStatusOK)
+		if stats, err := o.Flush(t.Context()); err != nil || stats != (Stats{}) {
+			t.Fatalf("post-recovery flush: %+v %v", stats, err)
+		}
+	})
+	t.Run("equivalent finish exists", func(t *testing.T) {
+		o, dir, id, db, _, p := crashedFinish(t)
+		sp := &spool{Outbox: o}
+		other := sp.encode(pending{Body: p.Body, Since: p.Since + 5000})
+		writeSlot(t, filepath.Join(dir, finish, id), padded(other), p.Since+5000)
+		stats, err := o.Flush(t.Context())
+		if err != nil || stats != (Stats{}) {
+			t.Fatalf("duplicate finish recovery: %+v %v", stats, err)
+		}
+		empty(t, dir, start, finish, reserve, quarantine)
+		checkBook(t, db, id, book.TrackStatusOK)
+	})
+	// A valid wrapper seal over a forged inner signature, as well as a plain
+	// corrupted wrapper, must still be quarantined with ErrGap.
+	for _, tc := range []struct {
+		name string
+		bad  func(*spool, []byte, pending) []byte
+	}{
+		{"tampered inner", func(sp *spool, body []byte, p pending) []byte {
+			forged := bytes.Replace(body, []byte(`"status":"ok"`), []byte(`"status":"failed"`), 1)
+			if bytes.Equal(forged, body) {
+				panic("tamper anchor missing")
+			}
+			return padded(sp.encode(pending{Body: forged, Since: p.Since}))
+		}},
+		{"tampered wrapper", func(_ *spool, _ []byte, p pending) []byte {
+			data := []byte(`{"attempt":0,`)
+			return padded(data)
+		}},
+	} {
+		t.Run(tc.name+"/flush", func(t *testing.T) {
+			o, dir, id, db, body, p := crashedFinish(t)
+			sp := &spool{Outbox: o}
+			writeSlot(t, filepath.Join(dir, reserve, id), tc.bad(sp, body, p), p.Since)
+			stats, err := o.Flush(t.Context())
+			if err != ErrGap || stats.Gaps != 1 || stats.Pending != 0 {
+				t.Fatalf("tampered flush: %+v %v", stats, err)
+			}
+			empty(t, dir, start, finish, reserve)
+			names, err := os.ReadDir(filepath.Join(dir, quarantine))
+			check(t, err)
+			if len(names) != 1 {
+				t.Fatalf("quarantine: %d", len(names))
+			}
+			checkBook(t, db, id, book.TrackStatusRunning)
+		})
+		t.Run(tc.name+"/retry", func(t *testing.T) {
+			o, dir, id, db, body, p := crashedFinish(t)
+			sp := &spool{Outbox: o}
+			writeSlot(t, filepath.Join(dir, reserve, id), tc.bad(sp, body, p), p.Since)
+			if _, stats, err := o.Submit(t.Context(), finish, testProject, testFinish(id)); err != ErrGap || stats.Gaps != 1 || stats.Pending != 0 {
+				t.Fatalf("tampered retry: %+v %v", stats, err)
+			}
+			empty(t, dir, start, finish, reserve)
+			names, err := os.ReadDir(filepath.Join(dir, quarantine))
+			check(t, err)
+			if len(names) != 1 {
+				t.Fatalf("quarantine: %d", len(names))
+			}
+			checkBook(t, db, id, book.TrackStatusRunning)
+		})
+	}
+}
