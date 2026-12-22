@@ -160,12 +160,7 @@ func (s *Store) ReplaceQuota(ctx context.Context, observations map[runtime.Seat]
 	if err := checkStoreIdentity(s.path, s.fileID); err != nil {
 		return err
 	}
-	key, err := quotaKey(s.dir, true)
-	if err != nil {
-		return err
-	}
-	defer clear(key)
-	return s.withWrite(ctx, int64(len(rows)), size, func(tx *sql.Tx) (bool, error) {
+	return s.replaceQuotaWrite(ctx, int64(len(rows)), size, func(key []byte, tx *sql.Tx) (bool, error) {
 		// A delayed result must not replace a newer observation and diverge
 		// from the latest bucket. Reject the whole set on clock regression.
 		for _, r := range rows {
@@ -200,6 +195,55 @@ func (s *Store) ReplaceQuota(ctx context.Context, observations map[runtime.Seat]
 		}
 		return deleted != 0 || len(rows) != 0, nil
 	})
+}
+
+// replaceQuotaWrite serializes key rotation and the quota transaction under
+// the store's write mutex so concurrent ReplaceQuota calls cannot invert key
+// rotation order against SQL commit order. Rotation still happens before the
+// SQL write, so a failed refresh revokes the previous set.
+func (s *Store) replaceQuotaWrite(ctx context.Context, weight, estBytes int64, fn func([]byte, *sql.Tx) (bool, error)) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	if s.readOnly || s.writer == nil {
+		return ErrReadOnly
+	}
+	key, err := quotaKey(s.dir, true)
+	if err != nil {
+		return err
+	}
+	defer clear(key)
+	main, wal, shm, err := s.storeSizesLocked()
+	if err != nil {
+		return err
+	}
+	growth, walGrowth := writeHeadroom(estBytes)
+	switch {
+	case main >= s.highWaterMain || wal >= s.highWaterWAL:
+		err = s.maintainLocked(ctx, false)
+	case wal > 0 && (wal+walGrowth > s.maxWALBytes || main+growth+wal+walGrowth+shm > s.maxTotalBytes):
+		// A large batch may need a checkpoint even below high water.
+		err = s.checkpointLocked(ctx, "TRUNCATE")
+	}
+	if err != nil && !errors.Is(err, ErrBusy) && !errors.Is(err, ErrFull) {
+		return err
+	}
+	err = s.runTxLocked(ctx, false, estBytes, func(tx *sql.Tx) (bool, error) {
+		return fn(key, tx)
+	})
+	if errors.Is(err, ErrFull) {
+		s.pendingLost += weight
+		s.noteAlertLocked()
+	}
+	return err
 }
 
 // VerifiedSubscriptions returns detached, authenticated observations only.

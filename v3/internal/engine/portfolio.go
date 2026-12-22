@@ -7,6 +7,8 @@ import (
 	"df3/internal/runtime"
 	"df3/internal/scheduler"
 	"df3/internal/telemetry"
+	"errors"
+	"log"
 	"maps"
 	"os"
 	"path/filepath"
@@ -25,6 +27,8 @@ type Portfolio struct {
 	Probes  map[string]Probe
 	Stop    string
 	pulses  pulseWriter
+	// quotaEvery overrides QuotaInterval for deterministic tests.
+	quotaEvery time.Duration
 }
 
 func stopped(path string) bool {
@@ -150,6 +154,99 @@ func (p *Portfolio) pulse() error {
 	return p.pulses.tick(p.B, p.Members, time.Now().UnixMilli())
 }
 
+// quotaRunner owns the portfolio quota writer. Telemetry is advisory
+// infrastructure: losing it must degrade quota capacity to empty without
+// stopping supervision, reconciliation or active workers.
+type quotaRunner struct {
+	book   *book.Book
+	probes map[string]Probe
+	seats  []runtime.Seat
+	store  *telemetry.Store
+}
+
+func quotaErrorCode(ctx context.Context, err error) (error, bool) {
+	if err == nil {
+		return nil, false
+	}
+	for _, known := range []error{
+		telemetry.ErrFull, telemetry.ErrBusy, telemetry.ErrCorrupt,
+		telemetry.ErrGeneration, telemetry.ErrInvalid, telemetry.ErrUnavailable,
+		telemetry.ErrReadOnly,
+	} {
+		if errors.Is(err, known) {
+			return known, true
+		}
+	}
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		return context.DeadlineExceeded, true
+	}
+	return nil, false
+}
+
+func (q *quotaRunner) releaseStore() {
+	if q.store == nil {
+		return
+	}
+	if err := q.store.Close(); err != nil {
+		log.Print("TELEMETRY_UNAVAILABLE: quota store close failed")
+	}
+	q.store = nil
+}
+
+func (q *quotaRunner) close() {
+	q.releaseStore()
+}
+
+func (q *quotaRunner) degraded(code error) {
+	log.Printf("%s: quota telemetry degraded; retrying on the next tick", code)
+	// Keep pending loss accounting on transient failures. Release a broken
+	// handle so a recovered store can be opened on the next tick.
+	if q.store != nil && code != telemetry.ErrFull && code != telemetry.ErrBusy &&
+		code != telemetry.ErrInvalid && !errors.Is(code, context.DeadlineExceeded) {
+		q.releaseStore()
+	}
+}
+
+// refresh returns only durable Book failures or parent context errors.
+// Operational telemetry failures degrade quota capacity to empty while the
+// portfolio loop keeps running.
+func (q *quotaRunner) refresh(ctx context.Context) error {
+	if q.store == nil {
+		path, err := telemetry.BookStorePath(q.book)
+		if err != nil {
+			return err
+		}
+		store, err := telemetry.OpenStore(path, "")
+		if err != nil {
+			code, ok := quotaErrorCode(ctx, err)
+			if !ok {
+				if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+					return err
+				}
+				// Opening the telemetry store only touches telemetry files;
+				// any other failure is an unavailable store, not a Book fault.
+				code = telemetry.ErrUnavailable
+			}
+			q.degraded(code)
+			return nil
+		}
+		q.store = store
+	}
+	c := Collector{Book: q.book, Telemetry: q.store, Probes: q.probes, Seats: q.seats}
+	if err := c.Refresh(ctx); err != nil {
+		var bookErr *quotaRefreshBookError
+		if errors.As(err, &bookErr) {
+			return bookErr.err
+		}
+		code, ok := quotaErrorCode(ctx, err)
+		if !ok {
+			return err
+		}
+		q.degraded(code)
+	}
+	return nil
+}
+
 // GC is best effort: a failed snapshot or repository inspection can wait for
 // the next pass and must not stop dispatch for other projects.
 func (p *Portfolio) pruneWorktrees(ctx context.Context) {
@@ -174,14 +271,13 @@ func (p *Portfolio) Run(parent context.Context) error {
 	if err := p.validate(); err != nil {
 		return err
 	}
-	// The pulse writer can release and reopen its own handle on degradation.
-	// Keep the collector's handle pinned until all refreshes have stopped.
-	store, err := openQuotaStore(p.B)
-	if err != nil {
-		return err
-	}
-	defer store.Close()
 	ctx, cancel := context.WithCancel(parent)
+	quota := &quotaRunner{book: p.B, probes: p.Probes}
+	for _, m := range p.Members {
+		quota.seats = append(quota.seats, m.Engine.Seats...)
+	}
+	// The quota store is closed only after all refreshes and workers stopped.
+	defer quota.close()
 	defer p.pulses.close()
 	var wg sync.WaitGroup
 	defer func() { cancel(); wg.Wait() }()
@@ -204,11 +300,7 @@ func (p *Portfolio) Run(parent context.Context) error {
 		e.active.Store(l.Token, true)
 		wg.Go(func() { defer e.active.Delete(l.Token); notify(e.work(ctx, l)) })
 	}
-	collector := Collector{Book: p.B, Telemetry: store, Probes: p.Probes}
-	for _, m := range p.Members {
-		collector.Seats = append(collector.Seats, m.Engine.Seats...)
-	}
-	if err := collector.Refresh(ctx); err != nil {
+	if err := quota.refresh(ctx); err != nil {
 		return err
 	}
 	p.pruneWorktrees(ctx)
@@ -224,8 +316,12 @@ func (p *Portfolio) Run(parent context.Context) error {
 			}
 		}
 	})
+	quotaEvery := p.quotaEvery
+	if quotaEvery <= 0 {
+		quotaEvery = QuotaInterval
+	}
 	wg.Go(func() {
-		timer := time.NewTicker(QuotaInterval)
+		timer := time.NewTicker(quotaEvery)
 		defer timer.Stop()
 		for {
 			select {
@@ -233,7 +329,7 @@ func (p *Portfolio) Run(parent context.Context) error {
 				return
 			case <-timer.C:
 			}
-			notify(collector.Refresh(ctx))
+			notify(quota.refresh(ctx))
 		}
 	})
 	tick := time.NewTicker(time.Second)

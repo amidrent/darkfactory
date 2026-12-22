@@ -472,6 +472,13 @@ func openQuotaStore(b *book.Book) (*telemetry.Store, error) {
 	return telemetry.OpenStore(path, "")
 }
 
+// quotaRefreshBookError marks a durable Book write failure so callers such as
+// Portfolio.Run can distinguish it from operational telemetry degradation.
+type quotaRefreshBookError struct{ err error }
+
+func (e *quotaRefreshBookError) Error() string { return e.err.Error() }
+func (e *quotaRefreshBookError) Unwrap() error { return e.err }
+
 func (c Collector) Refresh(ctx context.Context) error {
 	if c.Book == nil {
 		return fault.New("QUOTA_BOOK", "Open a Book before collecting quota")
@@ -485,6 +492,9 @@ func (c Collector) Refresh(ctx context.Context) error {
 		c.Telemetry = store
 	}
 	if err := c.Telemetry.CheckQuotaBook(c.Book); err != nil {
+		if _, pathErr := telemetry.BookStorePath(c.Book); pathErr != nil {
+			return &quotaRefreshBookError{pathErr}
+		}
 		return err
 	}
 	type probeResult struct {
@@ -525,7 +535,7 @@ func (c Collector) Refresh(ctx context.Context) error {
 	if err := c.Telemetry.ReplaceQuota(ctx, observations); err != nil {
 		return err
 	}
-	return c.Book.Change(0, "probe_change", func(x *book.Tx) error {
+	if err := c.Book.Change(0, "probe_change", func(x *book.Tx) error {
 		for _, provider := range slices.Sorted(maps.Keys(providers)) {
 			status := "observed"
 			if len(providers[provider].values) == 0 {
@@ -537,5 +547,8 @@ func (c Collector) Refresh(ctx context.Context) error {
 			}
 		}
 		return nil
-	})
+	}); err != nil {
+		return &quotaRefreshBookError{err}
+	}
+	return nil
 }

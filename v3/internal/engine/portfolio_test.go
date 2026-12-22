@@ -1,10 +1,13 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"df3/internal/book"
 	"df3/internal/runtime"
 	"df3/internal/scheduler"
+	"df3/internal/telemetry"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -271,6 +274,213 @@ func TestPortfolioQuotaTimerWithoutBookWake(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+type quotaHoldAdapter struct {
+	started, returned chan string
+}
+
+func (a quotaHoldAdapter) Call(ctx context.Context, j runtime.Job) (runtime.Result, error) {
+	defer func() {
+		select {
+		case a.returned <- j.ID:
+		default:
+		}
+	}()
+	select {
+	case a.started <- j.ID:
+	case <-ctx.Done():
+		return runtime.Result{}, ctx.Err()
+	}
+	<-ctx.Done()
+	return runtime.Result{}, ctx.Err()
+}
+
+func TestQuotaTelemetryErrorClassification(t *testing.T) {
+	ctx := t.Context()
+	for _, err := range []error{
+		telemetry.ErrFull, telemetry.ErrBusy, telemetry.ErrCorrupt,
+		telemetry.ErrGeneration, telemetry.ErrInvalid, telemetry.ErrUnavailable,
+		telemetry.ErrClosed, telemetry.ErrReadOnly,
+		fmt.Errorf("wrapped: %w", telemetry.ErrBusy),
+	} {
+		if code, ok := quotaErrorCode(ctx, err); !ok || !errors.Is(err, code) {
+			t.Fatalf("%v classified as %v, ok=%v", err, code, ok)
+		}
+	}
+	if code, ok := quotaErrorCode(ctx, context.DeadlineExceeded); !ok || code != context.DeadlineExceeded {
+		t.Fatalf("live deadline classified as %v, ok=%v", code, ok)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if code, ok := quotaErrorCode(canceled, context.DeadlineExceeded); ok || code != nil {
+		t.Fatalf("parent deadline classified as %v, ok=%v", code, ok)
+	}
+	if code, ok := quotaErrorCode(ctx, context.Canceled); ok || code != nil {
+		t.Fatalf("canceled classified as %v, ok=%v", code, ok)
+	}
+	if code, ok := quotaErrorCode(ctx, errors.New("book fault")); ok || code != nil {
+		t.Fatalf("book fault classified as %v, ok=%v", code, ok)
+	}
+}
+
+func TestPortfolioRunDegradesOnQuotaTelemetryOutage(t *testing.T) {
+	dir := t.TempDir()
+	repo := filepath.Join(dir, "repo")
+	if err := os.Mkdir(repo, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"init", "-b", "main"}, {"commit", "--allow-empty", "-m", "base"}} {
+		if _, err := runtime.Git(repo, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := book.Open(filepath.Join(dir, "data", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	dataDir, err := b.PinnedDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(dataDir, "quota.key")
+	if err := os.WriteFile(keyPath, bytes.Repeat([]byte{7}, 32), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Startup store outage: telemetry.db is a directory so opening it fails.
+	storePath := filepath.Join(dataDir, "telemetry.db")
+	if err := os.Mkdir(storePath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	feed := filepath.Join(dir, "agy.json")
+	writeFeed := func(pct int) {
+		t.Helper()
+		if err := os.WriteFile(feed, fmt.Appendf(nil, `{"Remaining":{%q:%d}}`, key(agentB), pct), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(feed, time.Now(), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	adapter := quotaHoldAdapter{started: make(chan string, 1), returned: make(chan string, 1)}
+	e := &Engine{B: b, Adapter: adapter, Policy: Policy{
+		Project: "p", Repo: repo, Root: dir, Home: dir, Machine: "m", Defaults: true,
+		L1Cmd: "true", Seats: []runtime.Seat{agentB}, QuotaFile: filepath.Join(dir, "caps.json"),
+		Limits: scheduler.Limits{Slots: 1, SlotMiB: 1},
+	}}
+	if err := b.Change(1, "intake", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "p", Slots: 1})
+		_, err := x.Intake("p", "sample", "done", "", 2)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const every = 500 * time.Millisecond
+	p := Portfolio{B: b, Limits: e.Limits, Probes: map[string]Probe{"agy": {File: feed}}, Members: []Member{{Engine: e, Spool: t.TempDir()}}, quotaEvery: every}
+	writeFeed(40)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- p.Run(ctx) }()
+	waitFor := func(what string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if cond() {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", what)
+	}
+	alive := func(phase string) {
+		t.Helper()
+		select {
+		case err := <-done:
+			t.Fatalf("portfolio exited during %s: %v", phase, err)
+		default:
+		}
+	}
+	notCanceled := func(phase string) {
+		t.Helper()
+		select {
+		case job := <-adapter.returned:
+			t.Fatalf("%s: worker %s was cancelled", phase, job)
+		default:
+		}
+	}
+	inFlight := func(phase string, token string) book.Lease {
+		t.Helper()
+		alive(phase)
+		s := dispatchState(t, b)
+		var live []book.Lease
+		for _, l := range s.Leases {
+			if l.Token != "" {
+				live = append(live, l)
+			}
+		}
+		if len(live) != 1 {
+			t.Fatalf("%s: active leases=%d state=%+v", phase, len(live), s.Leases)
+		}
+		if status := s.Tasks[live[0].ID].Status; status != "running" {
+			t.Fatalf("%s: task %s status %q", phase, live[0].ID, status)
+		}
+		if token != "" && live[0].Token != token {
+			t.Fatalf("%s: lease token changed", phase)
+		}
+		notCanceled(phase)
+		return live[0]
+	}
+	// Startup outage must degrade to empty quota without stopping Run.
+	time.Sleep(2 * every)
+	alive("startup store outage")
+	if q := e.quota(); len(q) != 0 {
+		t.Fatalf("startup store outage granted quota: %v", q)
+	}
+	// Recover the store: the next tick accepts quota and launches a worker.
+	if err := os.Remove(storePath); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("startup recovery quota", func() bool { return e.quota()[key(agentB)] == 40 })
+	select {
+	case <-adapter.started:
+	case err := <-done:
+		t.Fatalf("portfolio exited before worker start: %v", err)
+	case <-time.After(5 * time.Second):
+		s := dispatchState(t, b)
+		t.Fatalf("worker did not start after quota recovery: leases=%+v questions=%+v", s.Leases, s.Questions)
+	}
+	lease := inFlight("startup recovery", "")
+	// Break quota.key while the worker is active: refresh fails closed
+	// (ErrUnavailable) while Run and the in-flight worker stay alive.
+	if err := os.Chmod(keyPath, 0644); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * every)
+	alive("refresh outage")
+	if q := e.quota(); len(q) != 0 {
+		t.Fatalf("refresh outage did not fail closed: %v", q)
+	}
+	inFlight("refresh outage", lease.Token)
+	// Restore the key and update the probe: the next tick recovers cleanly.
+	if err := os.Chmod(keyPath, 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeFeed(65)
+	waitFor("refresh recovery quota", func() bool { return e.quota()[key(agentB)] == 65 })
+	time.Sleep(2 * every)
+	alive("refresh recovery")
+	inFlight("refresh recovery", lease.Token)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("portfolio did not stop after cancel")
+	}
 }
 
 func TestPortfolioProviderRefresh(t *testing.T) {
