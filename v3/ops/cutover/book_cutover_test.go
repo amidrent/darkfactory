@@ -221,18 +221,26 @@ type gateReport struct {
 	} `json:"metrics"`
 }
 
-func (f *gateFixture) run(t *testing.T, mode, fault, wantErr string, extras ...string) gateReport {
-	t.Helper()
+func (f *gateFixture) args(mode string, extras ...string) []string {
 	args := []string{mode, "--book", f.db, "--telemetry", f.telem, "--backup-dir", f.backups, "--state-dir", f.state,
 		"--generation", f.head, "--dfc", filepath.Join(f.bin, "dfc"), "--probe", filepath.Join(f.bin, "probe"),
 		"--systemctl", filepath.Join(f.bin, "systemctl"), "--timer", "aux.timer"}
 	if f.legacy {
 		args = append(args, "--legacy")
 	}
-	cmd := exec.CommandContext(t.Context(), filepath.Join(f.bin, "book-cutover.sh"), append(args, extras...)...)
-	cmd.Dir = f.home
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + f.home, "XDG_RUNTIME_DIR=" + f.home,
+	return append(args, extras...)
+}
+
+func (f *gateFixture) env(fault string) []string {
+	return []string{"PATH=/usr/bin:/bin", "HOME=" + f.home, "XDG_RUNTIME_DIR=" + f.home,
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=" + filepath.Join(f.home, "no-bus"), "FAULT=" + fault}
+}
+
+func (f *gateFixture) run(t *testing.T, mode, fault, wantErr string, extras ...string) gateReport {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), filepath.Join(f.bin, "book-cutover.sh"), f.args(mode, extras...)...)
+	cmd.Dir = f.home
+	cmd.Env = f.env(fault)
 	start := time.Now()
 	out, err := cmd.CombinedOutput()
 	if bytes.Contains(out, []byte(f.home)) || bytes.Contains(out, []byte("PT00")) || bytes.Contains(out, []byte("l1_cmd")) {
@@ -267,6 +275,17 @@ func (f *gateFixture) run(t *testing.T, mode, fault, wantErr string, extras ...s
 			mode, v.Seq, p.DroppedTelemetryRows, p.SplitMembers, v.Proofs, m.Bytes, time.Duration(m.View.Median), time.Duration(m.View.Tail), *report.Rollback)
 	}
 	return report
+}
+
+func embeddedCutoverPython(t *testing.T, script string) string {
+	t.Helper()
+	const marker = "<<'PY'\n"
+	start := strings.Index(script, marker)
+	end := strings.LastIndex(script, "\nPY\n")
+	if start < 0 || end < 0 || end <= start+len(marker) {
+		t.Fatal("embedded python source not found")
+	}
+	return script[start+len(marker) : end]
 }
 
 func TestBookCutover(t *testing.T) {
@@ -406,6 +425,156 @@ func TestBookCutover(t *testing.T) {
 			t.Fatal("tail overwritten")
 		}
 	})
+	t.Run("telemetry-space-with-reserve", func(t *testing.T) {
+		f := newGateFixture(t, bin, false)
+		var existing int64
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			st, err := os.Lstat(f.telem + suffix)
+			if os.IsNotExist(err) {
+				continue
+			}
+			must(t, err)
+			existing += st.Size()
+		}
+		if existing <= 0 || existing >= 20<<20 {
+			t.Fatalf("unexpected existing telemetry bytes: %d", existing)
+		}
+		// Simulate an enforced 20 MiB project quota whose remaining space is
+		// exactly the quota minus the existing telemetry file set. With
+		// reserve_bytes > 0 the telemetry check must still pass (no reserve
+		// added to a hard cap), while other roots still enforce reserve_bytes.
+		avail := int64(20<<20) - existing
+		py := embeddedCutoverPython(t, string(readFile(t, filepath.Join(bin, "book-cutover.sh"))))
+		wrapper := fmt.Sprintf(`import os as _os
+_os.umask(0o077)
+_real_statvfs = _os.statvfs
+def _statvfs(path):
+    if _os.fspath(path) == %q:
+        return _os.statvfs_result((1, 1, 0, 0, %d, 0, 0, 0, 0, 255))
+    return _real_statvfs(path)
+_os.statvfs = _statvfs
+`, filepath.Dir(f.telem), avail)
+		scriptArgs := append([]string{"-I", "-", bin}, f.args("--dry-run", "--reserve-bytes", "1")...)
+		cmd := exec.CommandContext(t.Context(), "/usr/bin/python3", scriptArgs...)
+		cmd.Stdin = strings.NewReader(wrapper + py)
+		cmd.Dir = f.home
+		cmd.Env = f.env("")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("quota-capped dry-run failed: %v\n%s", err, out)
+		}
+		var report gateReport
+		if json.Unmarshal(out, &report) != nil || !report.OK || report.Phase != "rehearsed" {
+			t.Fatalf("invalid quota-capped report: %s", out)
+		}
+	})
+	t.Run("overlapping-roots-two-way", func(t *testing.T) {
+		roles := []string{"book", "telemetry", "backup", "state"}
+		for _, child := range roles {
+			for _, parent := range roles {
+				if child == parent {
+					continue
+				}
+				t.Run(child+"-in-"+parent, func(t *testing.T) {
+					root := t.TempDir()
+					must(t, os.Chmod(root, 0700))
+					paths := map[string]string{
+						"book":      filepath.Join(root, "book"),
+						"telemetry": filepath.Join(root, "telemetry"),
+						"backup":    filepath.Join(root, "backup"),
+						"state":     filepath.Join(root, "state"),
+					}
+					for _, role := range roles {
+						must(t, os.Mkdir(paths[role], 0700))
+					}
+					nested := filepath.Join(paths[parent], "nested")
+					must(t, os.Mkdir(nested, 0700))
+					paths[child] = nested
+					cmd := exec.CommandContext(t.Context(), filepath.Join(bin, "book-cutover.sh"), "--dry-run",
+						"--book", filepath.Join(paths["book"], "book.db"),
+						"--telemetry", filepath.Join(paths["telemetry"], "telemetry.db"),
+						"--backup-dir", paths["backup"], "--state-dir", paths["state"],
+						"--generation", strings.Repeat("a", 64),
+						"--dfc", filepath.Join(bin, "dfc"), "--probe", filepath.Join(bin, "probe"),
+						"--systemctl", filepath.Join(bin, "systemctl"))
+					cmd.Dir = root
+					cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + root}
+					out, err := cmd.CombinedOutput()
+					if err == nil || !bytes.Contains(out, []byte("OVERLAPPING_ROOTS")) {
+						t.Fatalf("want OVERLAPPING_ROOTS, got %v: %s", err, out)
+					}
+				})
+			}
+		}
+	})
+}
+
+func TestBookVerifyLiveWALAndServiceUnit(t *testing.T) {
+	unit := string(readFile(t, "systemd/df-book-verify.service"))
+	var readWrite []string
+	for _, line := range strings.Split(unit, "\n") {
+		if value, ok := strings.CutPrefix(line, "ReadWritePaths="); ok {
+			readWrite = append(readWrite, strings.Fields(value)...)
+		}
+	}
+	for _, want := range []string{"%h/.local/state/df-book-gate/guard", "%h/.local/state/df-live"} {
+		if !slices.Contains(readWrite, want) {
+			t.Fatalf("df-book-verify.service ReadWritePaths missing %s: %v", want, readWrite)
+		}
+	}
+	if strings.Contains(unit, "|| :") || !strings.Contains(unit, "test -d") {
+		t.Fatal("df-book-verify.service must not silently swallow quarantine latch errors")
+	}
+
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "dfc")
+	if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", bin, "../../cmd/df3").CombinedOutput(); err != nil {
+		t.Fatalf("build dfc: %v\n%s", err, out)
+	}
+	must(t, os.Chmod(bin, 0700))
+	live := filepath.Join(dir, "live")
+	must(t, os.Mkdir(live, 0700))
+	dbPath := filepath.Join(live, "book.db")
+	writer, err := book.Open(dbPath)
+	must(t, err)
+	defer writer.Close()
+	must(t, writer.Change(0, "word", func(x *book.Tx) error {
+		x.Put(book.Word{ID: "live-wal", Text: "uncheckpointed", At: x.At})
+		return nil
+	}))
+	// Keep the writer connection open with active uncheckpointed WAL frames,
+	// matching a live df-daemon process during nightly verification.
+	wal, err := os.Stat(dbPath + "-wal")
+	must(t, err)
+	if wal.Size() <= 32 {
+		t.Fatalf("expected active WAL frames, got %d bytes", wal.Size())
+	}
+	shm, err := os.Stat(dbPath + "-shm")
+	must(t, err)
+	if shm.Size() == 0 {
+		t.Fatal("expected active WAL shm index")
+	}
+	cmd := exec.CommandContext(t.Context(), bin, "book", "verify", "--book", dbPath, "--json")
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + dir}
+	out, err := cmd.Output()
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			out = append(out, ee.Stderr...)
+		}
+		t.Fatalf("dfc book verify on live WAL failed: %v\n%s", err, out)
+	}
+	var res struct {
+		OK          bool   `json:"ok"`
+		Format      int    `json:"format"`
+		Seq         int    `json:"seq"`
+		HeadSHA256  string `json:"head_sha256"`
+		Proofs      int    `json:"proofs"`
+		GreenProofs int    `json:"green_proofs"`
+	}
+	must(t, json.Unmarshal(out, &res))
+	if !res.OK || res.Format != 1 || res.Seq != 1 || len(res.HeadSHA256) != 64 || res.Proofs != res.GreenProofs {
+		t.Fatalf("invalid live WAL verification JSON: %s", out)
+	}
 }
 
 // Model abrupt power loss, not a cancellable migration (which undoes itself).

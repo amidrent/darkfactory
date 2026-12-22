@@ -2,7 +2,7 @@
 
 **Offline, authorized operator only.** The gate observes user units; it never installs, stops or starts them. Keep a persistent external startup/ingress fence through `--live`. Neither a successful rehearsal nor the CLI's `.migration.enabled` releases writers. No second controller.
 
-**Deployment stop at this revision:** `telemetry-budget.sh` requires a dedicated quota directory, but `telemetry.BookStorePath` and `status` resolve a sibling `telemetry.db`; `engine/pulse.go` and `telemetry/quota.go` still expect the empty generation. Before live use, prove that daemon, quota, serve and status use the **same quota-bound store and source-head generation** on the deployed build. Do not substitute a second store, symlink, mocked quota check or unverified generation. A lab pass is not D-118.
+**Deployment stop at this revision:** `telemetry-budget.sh` requires a dedicated 20 MiB project-quota directory, while `telemetry.BookStorePath` and `status` resolve a sibling `telemetry.db` next to the Book. Before live use, prove that daemon, quota, serve and status resolve that **same quota-bound store** (dedicated 20 MiB quota directory vs sibling `telemetry.db` path). Pulse, collector, portfolio and `telemetry.RoutingQuota` already bind to the migrated `SourceHeadSHA256` generation via `OpenForBook`/`bookGeneration` (post-M1-20b `61960509`). Do not substitute a second store, symlink, mocked quota check or unverified generation. A lab pass is not D-118.
 
 ## Pre-flight
 

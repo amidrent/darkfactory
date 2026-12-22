@@ -105,11 +105,19 @@ def load(path):
 def publish(path, data):
     if os.path.lexists(path):
         private(path)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        f.write(json.dumps(data, sort_keys=True).encode())
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(f.name, path)
+    name = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+            name = f.name
+            f.write(json.dumps(data, sort_keys=True).encode())
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(name, path)
+    except BaseException:
+        if name is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(name)
+        raise
     os.fsync(state_fd)
 
 
@@ -162,11 +170,21 @@ def quiescent():
 
 def space():
     size = private(a.book).st_size
+    # Telemetry is a hard-capped 20 MiB project-quota directory: statvfs there
+    # already reports remaining quota, so subtract existing bytes and never add
+    # reserve_bytes or other roots' charges to that cap.
+    existing = 0
+    for suffix in ('', '-wal', '-shm'):
+        p = Path(str(a.telemetry) + suffix)
+        if os.path.lexists(p):
+            existing += private(p).st_size
+    fs = os.statvfs(a.telemetry.parent)
+    require(fs.f_bavail * fs.f_frsize >= max(0, 20*MIB - existing), 'INSUFFICIENT_SPACE')
     # Charge shared devices cumulatively, including the detached rehearsal,
     # its restore and the probe image. dfc repeats its own check under lock.
     work = a.state_dir if a.mode == 'dry-run' else a.book.parent
     costs = [(work, 4*size + 8*MIB), (a.backup_dir, 2*size + MIB),
-             (a.telemetry.parent, 20*MIB), (a.state_dir, size + 20*MIB)]
+             (a.state_dir, size + 20*MIB)]
     if a.mode == 'dry-run':
         costs.append((work, size + 40*MIB))
     reserved = {}
@@ -384,8 +402,9 @@ try:
         private(root, True)
     if a.mode != 'rollback':  # restoring the retained original must not depend on a remote volume
         private(a.backup_dir, True)
-    require(not a.state_dir.is_relative_to(a.book.parent) and a.state_dir not in (a.telemetry.parent, a.backup_dir)
-            and a.backup_dir not in (a.book.parent, a.telemetry.parent), 'OVERLAPPING_ROOTS')
+    roots = (a.book.parent, a.telemetry.parent, a.backup_dir, a.state_dir)
+    require(all(not x.is_relative_to(y) and not y.is_relative_to(x)
+                for i, x in enumerate(roots) for y in roots[i + 1:]), 'OVERLAPPING_ROOTS')
     state_fd = os.open(a.state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     fcntl.flock(state_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     result = cutover()
