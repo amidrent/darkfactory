@@ -4,9 +4,11 @@ import (
 	"context"
 	"df3/internal/book"
 	"df3/internal/runtime"
+	"df3/internal/usage"
 	"encoding/json"
 	"errors"
 	"math"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -372,6 +374,152 @@ func TestAccountingInteractiveSubscriptionReceipts(t *testing.T) {
 		}
 		checkMeasurement(t, closed, want)
 	})
+	t.Run("unclassified_positive_cost_stops_with_measurement", func(t *testing.T) {
+		a := accountingAttempt(t, "subscription", 0, 0)
+		var want runtime.Result
+		a.Adapter = interactiveLeaseCall{leaseCall: func(_ context.Context, j runtime.Job) (runtime.Result, error) {
+			want = measuredResult(j)
+			want.ChargeKnown, want.ChargeMicro = false, 0
+			want.CostKnown, want.CostMicro = true, 7
+			want.UsageSource, want.RateVersion, want.TariffDigest = "", "", ""
+			return want, nil
+		}}
+		r, _, _, err := a.callWithOpts(t.Context(), callOpts{role: "worker", diff: "change"})
+		if err != errCostCap {
+			t.Fatalf("unclassified positive cost not stopped: run=%+v err=%v", r, err)
+		}
+		closed := dispatchState(t, a.B).Runs[r.ID]
+		if closed.Status != "fail" || !strings.HasPrefix(closed.Error, "COST_CAP") || a.CapMicro != 0 {
+			t.Fatalf("unclassified positive cost bypassed COST_CAP: run=%+v", closed)
+		}
+		// Tokens and cache were measured and remain on the closed run; the
+		// unclassified known cost itself is not valid Book usage provenance.
+		want.CostKnown, want.CostMicro = false, 0
+		checkMeasurement(t, closed, want)
+	})
+	t.Run("submicro_provider_bill_stops_cost_cap", func(t *testing.T) {
+		a := accountingAttempt(t, "subscription", 0, 0)
+		var want runtime.Result
+		a.Adapter = interactiveLeaseCall{leaseCall: func(_ context.Context, j runtime.Job) (runtime.Result, error) {
+			want = measuredResult(j)
+			want.ChargeKnown, want.ChargeMicro = false, 0
+			want.CostKnown, want.CostMicro = true, 0
+			want.UsageSource, want.RateVersion, want.TariffDigest = "provider", "", ""
+			return want, nil
+		}}
+		r, _, _, err := a.callWithOpts(t.Context(), callOpts{role: "worker", diff: "change"})
+		if err != errCostCap {
+			t.Fatalf("sub-micro provider bill not stopped: run=%+v err=%v", r, err)
+		}
+		closed := dispatchState(t, a.B).Runs[r.ID]
+		if closed.Status != "fail" || !strings.HasPrefix(closed.Error, "COST_CAP") || a.CapMicro != 0 {
+			t.Fatalf("sub-micro provider bill bypassed COST_CAP: run=%+v", closed)
+		}
+		checkMeasurement(t, closed, want)
+	})
+	t.Run("untrusted_downgraded_receipt_stops_cost_cap", func(t *testing.T) {
+		a := accountingAttempt(t, "subscription", 0, 0)
+		var want runtime.Result
+		a.Adapter = interactiveLeaseCall{leaseCall: func(_ context.Context, j runtime.Job) (runtime.Result, error) {
+			want = runtime.Result{ID: j.ID, SHA: j.SHA, Verdict: "DONE", Warning: usage.ErrUntrusted.Error()}
+			return want, nil
+		}}
+		r, _, _, err := a.callWithOpts(t.Context(), callOpts{role: "worker", diff: "change"})
+		if err != errCostCap {
+			t.Fatalf("untrusted downgraded receipt not stopped: run=%+v err=%v", r, err)
+		}
+		closed := dispatchState(t, a.B).Runs[r.ID]
+		if closed.Status != "fail" || !strings.HasPrefix(closed.Error, "COST_CAP") || a.CapMicro != 0 {
+			t.Fatalf("untrusted downgraded receipt bypassed COST_CAP: run=%+v", closed)
+		}
+		checkMeasurement(t, closed, want)
+	})
+	t.Run("untrusted_warning_with_tariff_stops_cost_cap", func(t *testing.T) {
+		a := accountingAttempt(t, "subscription", 0, 0)
+		var want runtime.Result
+		a.Adapter = interactiveLeaseCall{leaseCall: func(_ context.Context, j runtime.Job) (runtime.Result, error) {
+			want = measuredResult(j)
+			want.ChargeKnown, want.ChargeMicro = false, 0
+			want.Warning = usage.ErrUntrusted.Error()
+			return want, nil
+		}}
+		r, _, _, err := a.callWithOpts(t.Context(), callOpts{role: "worker", diff: "change"})
+		if err != errCostCap {
+			t.Fatalf("untrusted warning not stopped: run=%+v err=%v", r, err)
+		}
+		closed := dispatchState(t, a.B).Runs[r.ID]
+		if closed.Status != "fail" || !strings.HasPrefix(closed.Error, "COST_CAP") || a.CapMicro != 0 {
+			t.Fatalf("untrusted warning bypassed COST_CAP: run=%+v", closed)
+		}
+		checkMeasurement(t, closed, want)
+	})
+	t.Run("bare_unknown_usage_source_stops_cost_cap", func(t *testing.T) {
+		a := accountingAttempt(t, "subscription", 0, 0)
+		var want runtime.Result
+		a.Adapter = interactiveLeaseCall{leaseCall: func(_ context.Context, j runtime.Job) (runtime.Result, error) {
+			want = measuredResult(j)
+			want.ChargeKnown, want.ChargeMicro = false, 0
+			want.CostKnown, want.CostMicro = false, 0
+			want.UsageSource, want.RateVersion, want.TariffDigest = "", "", ""
+			return want, nil
+		}}
+		r, _, _, err := a.callWithOpts(t.Context(), callOpts{role: "worker", diff: "change"})
+		if err != errCostCap {
+			t.Fatalf("bare usage source not stopped: run=%+v err=%v", r, err)
+		}
+		closed := dispatchState(t, a.B).Runs[r.ID]
+		if closed.Status != "fail" || !strings.HasPrefix(closed.Error, "COST_CAP") || a.CapMicro != 0 {
+			t.Fatalf("bare usage source bypassed COST_CAP: run=%+v", closed)
+		}
+		checkMeasurement(t, closed, want)
+	})
+	t.Run("pty1_nonce_tariff_receipt_completes_without_spend", func(t *testing.T) {
+		a := accountingAttempt(t, "subscription", 0, 0)
+		var want runtime.Result
+		a.Adapter = interactiveLeaseCall{leaseCall: func(_ context.Context, j runtime.Job) (runtime.Result, error) {
+			want = measuredResult(j)
+			want.Nonce = "pty1:nonce-job:" + strings.Repeat("b", 64)
+			want.ChargeKnown, want.ChargeMicro = false, 0
+			want.CostKnown, want.CostMicro, want.UsageSource = true, 1500, "tariff"
+			want.RateVersion, want.TariffDigest = "v1", strings.Repeat("a", 64)
+			return want, nil
+		}}
+		r, _, _, err := a.callWithOpts(t.Context(), callOpts{role: "worker", diff: "change"})
+		if err != nil || r.Status != "ok" || r.Reserved != 0 || a.CapMicro != 0 {
+			t.Fatalf("pty1 interactive subscription receipt rejected: run=%+v err=%v", r, err)
+		}
+		closed := dispatchState(t, a.B).Runs[r.ID]
+		want.ChargeKnown, want.ChargeMicro = true, 0
+		checkMeasurement(t, closed, want)
+	})
+	t.Run("pty1_unsealed_json_roundtrip_stops_cost_cap", func(t *testing.T) {
+		a := accountingAttempt(t, "subscription", 0, 0)
+		var want runtime.Result
+		a.Adapter = interactiveLeaseCall{leaseCall: func(_ context.Context, j runtime.Job) (runtime.Result, error) {
+			raw := measuredResult(j)
+			raw.Nonce = "pty1:nonce-job:" + strings.Repeat("b", 64)
+			raw.ChargeKnown, raw.ChargeMicro = false, 0
+			raw.CostKnown, raw.CostMicro, raw.UsageSource = true, 1500, "tariff"
+			raw.RateVersion, raw.TariffDigest = "v1", strings.Repeat("a", 64)
+			data, err := json.Marshal(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(data, &want); err != nil {
+				t.Fatal(err)
+			}
+			return want, nil
+		}}
+		r, _, _, err := a.callWithOpts(t.Context(), callOpts{role: "worker", diff: "change"})
+		if err != errCostCap {
+			t.Fatalf("unsealed pty1 receipt not stopped: run=%+v err=%v", r, err)
+		}
+		closed := dispatchState(t, a.B).Runs[r.ID]
+		if closed.Status != "fail" || !strings.HasPrefix(closed.Error, "COST_CAP") || a.CapMicro != 0 {
+			t.Fatalf("unsealed pty1 receipt bypassed COST_CAP: run=%+v", closed)
+		}
+		checkMeasurement(t, closed, want)
+	})
 	t.Run("non_interactive_subscription_still_stops", func(t *testing.T) {
 		apiSeat := runtime.Seat{Provider: "api", Family: "openai", Model: "gpt-6.3-astra"}
 		e := Engine{
@@ -395,7 +543,44 @@ func TestAccountingInteractiveSubscriptionReceipts(t *testing.T) {
 	})
 }
 
+func missingHCHome(t *testing.T) {
+	t.Helper()
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "hc"), []byte("#!/bin/sh\nprintf '{\"error\":{\"kind\":\"not_found\"}}\\n'\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+}
+
+func writeReconcileTicket(t *testing.T, spool, runID, nonce string, terminal bool) {
+	t.Helper()
+	ticket := map[string]any{"Job": map[string]any{"ID": runID}, "Nonce": nonce}
+	if terminal {
+		ticket["Terminal"] = map[string]any{"Machine": "cloud-worker", "Dir": spool, "Tab": "tab-" + runID,
+			"Root": spool, "Mode": "interactive", "Argv": []string{"true"}, "Created": time.Now().UnixMilli()}
+	}
+	data, err := json.Marshal(ticket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.Atomic(filepath.Join(spool, runID), data); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeReconcileResult(t *testing.T, spool, runID string, out runtime.Result) {
+	t.Helper()
+	data, err := json.Marshal(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runtime.Atomic(filepath.Join(spool, runID+".result"), data); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestAccountingReconcileInteractiveSubscriptionReceipt(t *testing.T) {
+	missingHCHome(t)
 	d := t.TempDir()
 	b := leaseBook(t, d)
 	now := time.Now()
@@ -405,22 +590,16 @@ func TestAccountingReconcileInteractiveSubscriptionReceipt(t *testing.T) {
 	sha := strings.Repeat("a", 40)
 	leaseChange(t, b, func(x *book.Tx) {
 		x.Put(book.Task{ID: "T", Request: "R", Project: e.Project, Status: "running", SHA: sha, Worktree: d})
-		x.Put(book.Run{ID: "job", Task: "T", Role: "worker", Start: x.At, Status: "running", Provider: agentB.Provider, Model: agentB.Model, Family: agentB.Family})
+		x.Put(book.Run{ID: "job", Task: "T", Role: "worker", Start: x.At, Status: "running", Provider: agentB.Provider, Model: agentB.Model, Family: agentB.Family, Tab: "tab-job"})
 		x.Put(book.Lease{ID: "T", Project: e.Project, Token: "grant", Run: "job", Runs: []string{"job"}, Until: 1})
 	})
-	writeTestReceipt(t, d, "job", "")
 	out := measuredResult(runtime.Job{ID: "job", SHA: sha})
 	out.Nonce = "nonce-job"
 	out.ChargeKnown, out.ChargeMicro = false, 0
 	out.CostKnown, out.CostMicro, out.UsageSource = true, 1500, "tariff"
 	out.RateVersion, out.TariffDigest = "v1", strings.Repeat("a", 64)
-	data, err := json.Marshal(out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := runtime.Atomic(filepath.Join(d, "job.result"), data); err != nil {
-		t.Fatal(err)
-	}
+	writeReconcileTicket(t, d, "job", out.Nonce, true)
+	writeReconcileResult(t, d, "job", out)
 	for range 2 {
 		if err := e.Reconcile(d); err != nil {
 			t.Fatal(err)
@@ -436,6 +615,97 @@ func TestAccountingReconcileInteractiveSubscriptionReceipt(t *testing.T) {
 	want := out
 	want.ChargeKnown, want.ChargeMicro = true, 0
 	checkMeasurement(t, r, want)
+}
+
+func TestAccountingReconcileSubscriptionTabEvidence(t *testing.T) {
+	sha := strings.Repeat("a", 40)
+	setup := func(t *testing.T, tab string) (string, *book.Book, *Engine, time.Time) {
+		t.Helper()
+		missingHCHome(t)
+		d := t.TempDir()
+		b := leaseBook(t, d)
+		now := time.Now()
+		e := &Engine{B: b, Adapter: runtime.Gateway{Dir: d, Interactive: &runtime.Interactive{}}, leaseClock: func() time.Time { return now },
+			Policy: Policy{Project: "demo", Seats: []runtime.Seat{agentB, agentA},
+				BillingModes: map[string]string{key(agentB): "subscription"}}}
+		leaseChange(t, b, func(x *book.Tx) {
+			x.Put(book.Task{ID: "T", Request: "R", Project: e.Project, Status: "running", SHA: sha, Worktree: d})
+			x.Put(book.Run{ID: "job", Task: "T", Role: "worker", Start: x.At, Status: "running", Provider: agentB.Provider, Model: agentB.Model, Family: agentB.Family, Tab: tab})
+			x.Put(book.Lease{ID: "T", Project: e.Project, Token: "grant", Run: "job", Runs: []string{"job"}, Until: 1})
+		})
+		return d, b, e, now
+	}
+	t.Run("batch_run_with_interactive_adapter_stops", func(t *testing.T) {
+		d, b, e, now := setup(t, "")
+		out := measuredResult(runtime.Job{ID: "job", SHA: sha})
+		out.Nonce = "nonce-job"
+		out.ChargeKnown, out.ChargeMicro = false, 0
+		out.CostKnown, out.CostMicro, out.UsageSource = true, 1500, "tariff"
+		out.RateVersion, out.TariffDigest = "v1", strings.Repeat("a", 64)
+		writeReconcileTicket(t, d, "job", out.Nonce, false)
+		writeReconcileResult(t, d, "job", out)
+		for range 2 {
+			if err := e.Reconcile(d); err != nil {
+				t.Fatal(err)
+			}
+			now = now.Add(time.Minute)
+			e.leaseClock = func() time.Time { return now }
+		}
+		s := dispatchState(t, b)
+		r := s.Runs["job"]
+		if r.End == 0 || r.Status != "stopped" || !strings.HasPrefix(r.Error, "COST_CAP") ||
+			!strings.HasPrefix(s.Questions["Q1"].Text, "COST_CAP") {
+			t.Fatalf("batch run recovered with interactive adapter bypassed COST_CAP: run=%+v question=%+v", r, s.Questions["Q1"])
+		}
+		checkMeasurement(t, r, out)
+	})
+	t.Run("untrusted_receipt_roundtrip_stops", func(t *testing.T) {
+		d, b, e, now := setup(t, "tab-job")
+		out := runtime.Result{ID: "job", SHA: sha, Verdict: "DONE", Nonce: "nonce-job", Warning: usage.ErrUntrusted.Error()}
+		writeReconcileTicket(t, d, "job", out.Nonce, true)
+		writeReconcileResult(t, d, "job", out)
+		for range 2 {
+			if err := e.Reconcile(d); err != nil {
+				t.Fatal(err)
+			}
+			now = now.Add(time.Minute)
+			e.leaseClock = func() time.Time { return now }
+		}
+		s := dispatchState(t, b)
+		r := s.Runs["job"]
+		if r.End == 0 || r.Status != "stopped" || !strings.HasPrefix(r.Error, "COST_CAP") ||
+			!strings.HasPrefix(s.Questions["Q1"].Text, "COST_CAP") {
+			t.Fatalf("untrusted reconcile receipt bypassed COST_CAP: run=%+v question=%+v", r, s.Questions["Q1"])
+		}
+		checkMeasurement(t, r, runtime.Result{})
+	})
+}
+
+func TestValidateCallCostsBounds(t *testing.T) {
+	root, base, b := setupProfileEnv(t, false)
+	e := makeProfileEngine(root, base, b, &profileHarness{}, false)
+	e.CapMicro = 20
+	e.CallCosts = map[string]int{key(agentA): 10}
+	if err := e.Validate(); err != nil {
+		t.Fatalf("baseline policy rejected: %v", err)
+	}
+	for _, tc := range []struct {
+		name  string
+		modes map[string]string
+		costs map[string]int
+	}{
+		{"negative", nil, map[string]int{key(agentA): -1}},
+		{"over_cap", nil, map[string]int{key(agentA): 21}},
+		{"metered_negative", map[string]string{key(agentB): "metered"}, map[string]int{key(agentB): -1}},
+		{"metered_over_cap", map[string]string{key(agentB): "metered"}, map[string]int{key(agentB): 21}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e.BillingModes, e.CallCosts = tc.modes, tc.costs
+			if err := e.Validate(); err != errCostCap {
+				t.Fatalf("invalid CallCosts accepted: err=%v costs=%v", err, tc.costs)
+			}
+		})
+	}
 }
 
 func TestAccountingReconcileReceiptsOnce(t *testing.T) {

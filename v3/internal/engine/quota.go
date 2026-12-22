@@ -7,6 +7,7 @@ import (
 	"df3/internal/runtime"
 	"df3/internal/specreview"
 	"df3/internal/telemetry"
+	"df3/internal/usage"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -462,12 +463,13 @@ func (e *Engine) legacyAdapter() bool {
 }
 
 // enrolledInteractiveSeat resolves the run's seat against the controller's
-// enrollment. A seat absent from enrollment or without a native interactive
-// client can never use the interactive subscription exception.
+// enrollment by exact seat ID. A seat absent from enrollment or without a
+// native interactive client can never use the interactive subscription
+// exception.
 func (e *Engine) enrolledInteractiveSeat(r *book.Run) (runtime.Seat, bool) {
 	id := r.Provider + "/" + r.Model
 	for _, s := range e.Seats {
-		if strings.EqualFold(key(s), id) {
+		if key(s) == id {
 			return s, s.Interactive()
 		}
 	}
@@ -476,23 +478,32 @@ func (e *Engine) enrolledInteractiveSeat(r *book.Run) (runtime.Seat, bool) {
 
 // verifiedZeroSubscription recognizes the exact receipt shape emitted by the
 // M1-23 interactive usage collector: a measured allocation without an explicit
-// ChargeKnown flag. Only an enrolled interactive subscription seat (zero
-// reservation routed through an interactive gateway) treats an absent charge
-// as verified zero incremental spend. Provider-reported positive billed USD,
-// explicit nonzero charges, metered/API routes and malformed receipts already
-// fail closed before this check.
-func (e *Engine) verifiedZeroSubscription(r *book.Run, mode string) bool {
-	if mode != "subscription" || r.Role == "check" || r.Reserved != 0 {
+// ChargeKnown flag. Only an enrolled interactive subscription seat with
+// durable interactive transport evidence (the persisted Herdr tab) may treat
+// an absent charge as verified zero incremental spend. Untrusted receipts,
+// provider-billed receipts (including sub-micro counts), bare/unclassified
+// sources, nonzero charges or reservations, and non-tariff/non-empty-unknown
+// provenance all fail closed.
+func (e *Engine) verifiedZeroSubscription(r *book.Run, out runtime.Result, mode string) bool {
+	if mode != "subscription" || e.BillingModes[r.Provider+"/"+r.Model] != "subscription" ||
+		r.Role == "check" || r.Reserved != 0 ||
+		r.ChargeKnown || r.ChargeMicro != 0 || r.Tab == "" {
 		return false
 	}
-	if r.UsageSource == "provider" && r.CostMicro > 0 {
+	if strings.Contains(out.Warning, usage.ErrUntrusted.Error()) {
 		return false
 	}
-	seat, ok := e.enrolledInteractiveSeat(r)
-	if !ok {
+	switch r.UsageSource {
+	case "tariff":
+	case "unknown":
+		if r.CostKnown || r.CostMicro != 0 {
+			return false
+		}
+	default:
 		return false
 	}
-	return interactive(e.Adapter, runtime.Job{ID: r.ID, Role: r.Role, Seat: seat})
+	_, ok := e.enrolledInteractiveSeat(r)
+	return ok
 }
 
 // Validate independent groups before closing: a malformed charge must not
@@ -549,6 +560,9 @@ func (e *Engine) account(r *book.Run, out runtime.Result) error {
 	if mode != "subscription" && r.CostMicro > r.Reserved {
 		return errCostCap
 	}
+	if strings.Contains(out.Warning, usage.ErrUntrusted.Error()) {
+		return errCostCap
+	}
 	if r.ChargeKnown || mode == "free" || r.Role == "check" {
 		return nil
 	}
@@ -556,7 +570,7 @@ func (e *Engine) account(r *book.Run, out runtime.Result) error {
 	// For an enrolled interactive subscription seat (zero reservation, native
 	// terminal transport) an absent charge with no provider-billed USD is a
 	// verified zero incremental charge; measured allocation fields stay intact.
-	if e.verifiedZeroSubscription(r, mode) {
+	if e.verifiedZeroSubscription(r, out, mode) {
 		r.ChargeKnown, r.ChargeMicro = true, 0
 		return nil
 	}
