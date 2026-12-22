@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type APIRequestContext, type Page, type Route } from "@playwright/test";
 import { join } from "node:path";
 import type { State } from "../src/model";
 
@@ -6,6 +6,19 @@ const key = process.env.DF_TEST_KEY!;
 const auth = `Bearer ${key}`;
 const headers = { Authorization: auth };
 const failures = new WeakMap<Page, string[]>();
+const injectedErrors = new WeakMap<Page, string[]>();
+
+// Chromium itself emits one console record per injected HTTP failure. Match
+// the exact URL, status and count; application and CSP errors still fail.
+function failRequest(page: Page, route: Route, status: 403 | 503) {
+  const text = status === 403 ? "Forbidden" : "Service Unavailable";
+  injectedErrors
+    .get(page)!
+    .push(
+      `${route.request().url()}: Failed to load resource: the server responded with a status of ${status} (${text})`,
+    );
+  return route.fulfill({ status });
+}
 
 test.beforeAll(async ({ request }) => {
   // A replacement Playwright worker may reuse the same temporary Book.
@@ -34,9 +47,10 @@ test.beforeAll(async ({ request }) => {
 test.beforeEach(async ({ page }) => {
   const errors: string[] = [];
   failures.set(page, errors);
+  injectedErrors.set(page, []);
   page.on("pageerror", (error) => errors.push(error.message));
   page.on("console", (message) => {
-    if (message.type() === "error") errors.push(message.text());
+    if (message.type() === "error") errors.push(`${message.location().url}: ${message.text()}`);
   });
   page.on("request", (request) => {
     if (request.url().includes(key)) errors.push("Owner key in URL");
@@ -51,7 +65,7 @@ test.beforeEach(async ({ page }) => {
 test.afterEach(async ({ page }) => {
   // Reconnect and SSE can trigger a final refresh. Finish its handler before fixture teardown.
   await page.unrouteAll({ behavior: "wait" });
-  expect(failures.get(page), "console, page and CSP errors").toEqual([]);
+  expect(failures.get(page), "console, page and CSP errors").toEqual(injectedErrors.get(page));
 });
 
 async function login(page: Page) {
@@ -78,7 +92,7 @@ async function audit(page: Page, name?: string) {
   });
   expect(
     await page
-      .locator("style, [style]")
+      .locator("style, [style], select")
       .evaluateAll((els) => els.map((el) => el.outerHTML.slice(0, 200))),
   ).toEqual([]);
   const overflow = await page.evaluate(() => {
@@ -92,7 +106,7 @@ async function audit(page: Page, name?: string) {
   });
   expect(overflow).toBe(0);
   const targets = page.locator(
-    ".project-picker button, .project-list button, .project-search button, .choices label, .scrubber button, .scrubber input, .toolbar button",
+    ".project-picker button, .project-list button, .project-search button, .choices label, .scrubber button, .scrubber input, .toolbar button, .dag-node, .request-row, .record button:visible",
   );
   expect(
     await targets.evaluateAll((controls) =>
@@ -115,10 +129,12 @@ async function audit(page: Page, name?: string) {
 
 for (const [width, height] of [
   [1440, 900],
+  [1024, 900],
   [390, 844],
+  [320, 720],
 ]) {
   for (const theme of ["light", "dark"] as const) {
-    const mobile = width === 390;
+    const mobile = width < 768;
     const prefix = `${width}-${theme}`;
     test.describe(prefix, () => {
       test.use({
@@ -156,6 +172,21 @@ for (const [width, height] of [
           ).toBe(true);
         }
         await audit(page, prefix + "-inbox");
+        const request = page.locator(".request-row").first();
+        if (width === 390) {
+          const box = (await request.boundingBox())!;
+          expect(box.y + box.height).toBeLessThanOrEqual((await nav.boundingBox())!.y);
+        }
+        if (mobile) await request.tap();
+        else await request.press("Enter");
+        const detail = page.getByRole("dialog", { name: /^Заявка / });
+        await expect(detail).toContainText("Критерии приёмки");
+        await detail.locator("summary").filter({ hasText: "Квитанция" }).first().click();
+        await expect(detail.getByText("5B", { exact: true })).toBeVisible();
+        await audit(page);
+        if (mobile) await page.goBack();
+        else await page.keyboard.press("Escape");
+        await expect(request).toBeFocused();
         await page.getByRole("button", { name: "Остановить задачу" }).click();
         await expect(page.getByText("Точно?", { exact: true })).toBeVisible();
         await audit(page, prefix + "-confirm");
@@ -176,7 +207,27 @@ for (const [width, height] of [
         await expect(page.getByRole("heading", { name: "Слоты и квоты" })).toBeVisible();
         await expect(page.locator("progress")).toHaveCount(4);
         await audit(page, prefix + "-pipeline");
-        await page.getByRole("button", { name: /Архив/ }).click();
+        const node = page.locator(".dag-node").filter({ hasText: "Разбор сигнала" });
+        if (mobile) await node.tap();
+        else await node.press("Enter");
+        await expect(page.locator(".dag-inspector h3")).toBeFocused();
+        await expect(page.locator(".dag-stages > li")).toHaveCount(6);
+        await page.keyboard.press("Escape");
+        await expect(node).toBeFocused();
+        await node.press("ArrowRight");
+        await expect(page.locator(".dag-node:focus")).not.toContainText("Разбор сигнала");
+        const listView = page.getByRole("button", { name: "Список", exact: true });
+        expect(
+          await listView.evaluate((button) => {
+            const label = document.createRange();
+            label.selectNodeContents(button.lastChild!);
+            return label.getClientRects().length;
+          }),
+        ).toBe(1);
+        await listView.click();
+        await expect(page.getByRole("list", { name: "Задачи и связи" })).toBeVisible();
+        await audit(page);
+        await page.getByRole("button", { name: /^Архив/ }).click();
         await expect(page.locator(".runs")).not.toContainText("Атлас");
         await nav.getByRole("link", { name: /Книга/ }).click();
         await expect(page.locator(".metrics")).toContainText("С первого раза");
@@ -185,6 +236,16 @@ for (const [width, height] of [
         await page.getByRole("button", { name: "Сбросить фильтр проекта" }).click();
         await expect(page.locator(".ledger")).toContainText("P2");
         await audit(page, prefix + "-book");
+        const figure = page.locator("figure.trend").first();
+        const plot = figure.getByRole("slider");
+        await plot.press("Home");
+        await expect(plot).toHaveAttribute("aria-valuenow", "1");
+        await figure.locator("summary").click();
+        await expect(figure.locator('tr[aria-current="true"]')).toHaveAttribute(
+          "data-at-ms",
+          (await figure.locator("output").getAttribute("data-at-ms"))!,
+        );
+        await audit(page);
         const search = page.getByRole("searchbox");
         await search.fill("P2");
         await expect(page.locator(".proof")).toHaveCount(1);
@@ -269,7 +330,7 @@ for (const width of [320, 390, 1024, 1440]) {
       else await search.press("Enter");
       await expect(trigger).toContainText("Архив");
       await expect(trigger).toBeFocused();
-      await expect(page).toHaveURL(/project=index/);
+      await expect(page).toHaveURL(/project=agent-catalog/);
       await activate(trigger);
       await expect(dialog.getByRole("option", { selected: true })).toContainText("Архив");
       await search.fill("SOUND");
@@ -583,6 +644,9 @@ test("installable static shell and offline retry without cached data", async ({
     if (file.endsWith("webmanifest")) {
       expect(await response.json()).toMatchObject({
         start_url: "/",
+        id: "/",
+        scope: "/",
+        theme_color: "#f4f4f2",
         display: "standalone",
         icons: expect.arrayContaining([
           expect.objectContaining({ purpose: "maskable", sizes: "512x512" }),
@@ -590,6 +654,11 @@ test("installable static shell and offline retry without cached data", async ({
       });
     }
   }
+  await page.goto("/healthz");
+  await page.evaluate(async () => {
+    const old = await caches.open("darkfactory-shell-obsolete");
+    await old.put("/", new Response("obsolete"));
+  });
   await login(page);
   await page.evaluate(() => navigator.serviceWorker.ready.then(() => true));
   await page.waitForFunction(() => !!navigator.serviceWorker.controller);
@@ -599,21 +668,42 @@ test("installable static shell and offline retry without cached data", async ({
   expect((await download).suggestedFilename()).toBe("darkfactory.html");
   await page.keyboard.press("Escape");
   await page.evaluate(() => fetch("/healthz", { credentials: "same-origin" }));
-  const paths = await page.evaluate(async () => {
-    const keys = await caches.keys();
-    const entries = await Promise.all(keys.map(async (name) => (await caches.open(name)).keys()));
-    return entries.flat().map((r) => new URL(r.url).pathname);
+  const inspect = () =>
+    page.evaluate(async () => {
+      const keys = await caches.keys();
+      const entries = await Promise.all(keys.map(async (name) => (await caches.open(name)).keys()));
+      return Promise.all(
+        entries.flat().map(async (r) => {
+          const response = await caches.match(r);
+          return {
+            path: r.url.slice(location.origin.length),
+            method: r.method,
+            auth: r.headers.has("authorization"),
+            status: response?.status,
+            type: response?.headers.get("content-type"),
+          };
+        }),
+      );
+    });
+  const assets = await inspect();
+  expect(await page.evaluate(() => caches.keys())).not.toContain("darkfactory-shell-obsolete");
+  expect(assets.some((r) => r.path.startsWith("/assets/"))).toBe(true);
+  for (const asset of assets) {
+    expect(asset.path).toMatch(/^\/(manifest\.webmanifest|(?:assets|icons)\/[\w.-]+)$/);
+    expect(asset).toMatchObject({ method: "GET", status: 200, auth: false });
+    expect(asset.type).not.toContain("text/html");
+  }
+  const posts: string[] = [];
+  page.on("request", (req) => {
+    if (req.method() === "POST") posts.push(req.url());
   });
-  expect(paths).toContain("/");
-  expect(paths.some((p) => p.startsWith("/assets/"))).toBe(true);
-  expect(
-    paths.every((p) => p === "/" || p === "/manifest.webmanifest" || /^\/(assets|icons)\//.test(p)),
-  ).toBe(true);
   await page.getByRole("button", { name: "Новая задача" }).click();
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel("Описание задачи").fill("Черновик");
   await context.setOffline(true);
   await expect(dialog.getByRole("alert")).toContainText("Нет связи");
+  await dialog.getByLabel("Ожидаемый результат").fill("Сохранить черновик");
+  await dialog.locator("form").evaluate((form) => (form as HTMLFormElement).requestSubmit());
   await context.setOffline(false);
   await expect(dialog.getByRole("alert")).toHaveCount(0);
   await expect(dialog.getByLabel("Описание задачи")).toHaveValue("Черновик");
@@ -624,8 +714,11 @@ test("installable static shell and offline retry without cached data", async ({
   await page.reload();
   await expect(page.getByRole("alert")).toContainText("Нет связи");
   await expect(page.locator(".requests")).toHaveCount(0);
+  await expect(page.locator(".mast")).toHaveCount(0);
   await context.setOffline(false);
-  await expect(page.getByRole("button", { name: "Новая задача" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Новая задача" })).toBeEnabled();
+  expect(await inspect()).toEqual(assets);
+  expect(posts).toEqual([]);
 });
 
 test("narrow screens, reduced motion, real refresh and logout", async ({ page }) => {
@@ -645,6 +738,361 @@ test("narrow screens, reduced motion, real refresh and logout", async ({ page })
   await expect(page.getByText("Только чтение", { exact: true })).toBeVisible();
   expect(await page.evaluate(() => sessionStorage.getItem("df_owner_key") === null)).toBe(true);
   await expect(page.getByRole("button", { name: "Новая задача" })).toHaveCount(0);
+});
+
+test("Focus keeps the archive folded and long requests readable above the phone tabs", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const long = "ДлинноеНазвание".repeat(50);
+  await page.route("**/api/state?mode=demo", async (route) => {
+    const response = await route.fetch();
+    const state = await response.json();
+    Object.assign(state.Requests.R3, { Title: long, Outcome: long, Raw: "never-render-this" });
+    state.SpecReviews = {
+      SR8: {
+        ID: "SR8",
+        Project: "atlas",
+        CaseID: "previous",
+        Round: 1,
+        Status: "block",
+        OpenFindings: 1,
+        SpecPath: "docs/spec.md",
+        At: state.At,
+        Findings: [
+          { ID: "F8", Status: "open", ResolutionMarker: "User decision needed", EvidenceRef: long },
+        ],
+      },
+    };
+    await route.fulfill({ response, json: state });
+  });
+  await login(page);
+  const archive = page.getByRole("button", { name: "Архив прошлых (1)" });
+  await expect(archive).toHaveAttribute("aria-expanded", "false");
+  await expect(page.locator("nav .count")).toHaveText("1");
+  const first = page.getByRole("button", { name: /^Заявка R3:/ });
+  expect((await first.boundingBox())!.y).toBeLessThan((await page.locator("nav").boundingBox())!.y);
+  await expect(first.locator("strong")).toHaveCSS("-webkit-line-clamp", "2");
+  await first.press("Enter");
+  await expect(page.getByRole("dialog")).toContainText(long);
+  await expect(page.locator("body")).not.toContainText("never-render-this");
+  await audit(page);
+  await page.keyboard.press("Escape");
+  await archive.press("Enter");
+  await expect(page.getByRole("article", { name: "Ревью SR8 · F8" })).toContainText(long);
+  await audit(page);
+});
+
+// Exercise the HTTPS profile with the embedded build and isolated dfc data.
+// This reserved origin is fully intercepted, not a deployment or a login bypass.
+const privateOrigin = "https://owner.invalid";
+async function privateShell(page: Page, request: APIRequestContext) {
+  const demo: State = await (await request.get("/api/state?mode=demo")).json();
+  const incident = {
+    id: "a".repeat(32),
+    track_id: "b".repeat(32),
+    project: "atlas",
+    attempts: 3,
+    at_ms: demo.At,
+  };
+  const state = {
+    ...demo,
+    Demo: false,
+    Writable: true,
+    Incidents: { [incident.id]: incident },
+    revision: 1,
+    stale: false,
+    lost: 0,
+    as_of_ms: demo.At,
+    telemetry_as_of_ms: demo.At,
+  };
+  await page.addInitScript(() => sessionStorage.setItem("df_owner_key", "obsolete"));
+  const calls: string[] = [];
+  page.on("request", (req) => {
+    const url = new URL(req.url());
+    if (url.origin !== privateOrigin || req.headers().authorization)
+      failures.get(page)!.push("unexpected authority");
+    if (!url.pathname.startsWith("/api/")) return;
+    calls.push(`${req.method()} ${url.pathname}${url.search}`);
+    if (req.method() === "GET" && url.searchParams.get("mode") !== "live")
+      failures.get(page)!.push("non-live read");
+  });
+  await page.route("**/*", async (route) => {
+    const url = new URL(route.request().url());
+    const path = url.pathname;
+    if (url.origin !== privateOrigin) return route.abort();
+    if (!path.startsWith("/api/")) return route.fulfill({ response: await request.get(path) });
+    const at = url.searchParams.get("at");
+    if (path === "/api/state") {
+      return route.fulfill({
+        json: at ? { ...state, At: Date.parse(at), Writable: false } : state,
+      });
+    }
+    if (path === "/api/scorecard") {
+      url.searchParams.set("mode", "demo");
+      const report = await (await request.get(path + url.search)).json();
+      return route.fulfill({
+        json: { ...report, stale: state.stale, lost: state.lost, revision: state.revision },
+      });
+    }
+    if (path === "/api/events")
+      return route.fulfill({ contentType: "text/event-stream", body: ": closed\n\n" });
+    failures.get(page)!.push(`Unexpected API: ${path}`);
+    await route.abort();
+  });
+  return { state, incident, calls };
+}
+
+test.describe("private owner", () => {
+  test.use({ serviceWorkers: "block" });
+
+  test("no bearer, demo or snapshot fallback; acknowledge exactly one live incident", async ({
+    page,
+    request,
+  }) => {
+    await page.setViewportSize({ width: 320, height: 720 });
+    const { state, incident, calls } = await privateShell(page, request);
+    await page.goto(privateOrigin);
+    const ack = page.getByRole("button", { name: /^Подтвердить получение:/ });
+    await expect(ack).toBeVisible();
+    await expect(page.getByRole("region", { name: "Инциденты оператора" })).toContainText(
+      incident.track_id,
+    );
+    expect(await page.evaluate(() => sessionStorage.getItem("df_owner_key"))).toBeNull();
+    await expect(page.locator('input[type="password"], .demo')).toHaveCount(0);
+    await audit(page, "320-incident");
+    await page.getByRole("button", { name: "Диагностика и время" }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByRole("link", { name: "Скачать снимок" })).toHaveCount(0);
+    const slider = dialog.getByRole("slider");
+    await slider.press("Home");
+    await slider.press("Enter");
+    await expect(dialog).toContainText("Исторический срез");
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("heading", { name: /Инциденты оператора/ })).toBeVisible();
+    await expect(ack).toHaveCount(0);
+    await page.getByRole("button", { name: "Вернуться к текущим данным" }).click();
+    await expect(ack).toBeEnabled();
+    const hold = Promise.withResolvers<void>();
+    await page.route("**/api/incidents/ack", async (route) => {
+      await hold.promise;
+      state.Incidents = {};
+      await route.fulfill({ status: 204 });
+    });
+    const sent = page.waitForRequest("**/api/incidents/ack");
+    try {
+      await ack.press("Enter");
+      await expect(ack).toBeDisabled();
+      const post = await sent;
+      expect(post.headers()).toMatchObject({
+        origin: privateOrigin,
+        "content-type": "application/json",
+      });
+      expect(post.postDataJSON()).toEqual({ id: incident.id, expected_at_ms: incident.at_ms });
+    } finally {
+      hold.resolve();
+    }
+    await expect(page.getByText("Получение подтверждено")).toBeVisible();
+    await expect(page.getByRole("heading", { name: /Инциденты оператора/ })).toHaveCount(0);
+    expect(calls.filter((c) => c.startsWith("POST"))).toEqual(["POST /api/incidents/ack"]);
+  });
+
+  test("named telemetry refreshes both active cuts; hidden tabs pause and disconnection polls", async ({
+    page,
+    request,
+  }) => {
+    await page.clock.install();
+    const { state, calls } = await privateShell(page, request);
+    const send = Promise.withResolvers<void>();
+    await page.route(
+      "**/api/events?mode=live",
+      async (route) => {
+        await send.promise;
+        await route.fulfill({
+          contentType: "text/event-stream",
+          body: 'event: telemetry\r\ndata: {"revision":2}\r\n\r\n',
+        });
+      },
+      { times: 1 },
+    );
+    const first = Promise.withResolvers<void>();
+    await page.route(
+      "**/api/scorecard?*",
+      async (route) => {
+        const report = await (
+          await request.get("/api/scorecard?mode=demo&window=7d&project=sound")
+        ).json();
+        await first.promise;
+        await route.fulfill({ json: { ...report, revision: 1, lost: 0 } });
+      },
+      { times: 1 },
+    );
+    const freshness = page.getByRole("group", { name: "Свежесть телеметрии" });
+    try {
+      const pending = page.waitForRequest("**/api/scorecard?*");
+      const stream = page.waitForResponse("**/api/events?mode=live");
+      await page.goto(`${privateOrigin}/?project=sound#book`);
+      await pending;
+      await expect(freshness).toContainText("Ревизия: 1");
+      Object.assign(state, { revision: 2, stale: true, lost: 3 });
+      send.resolve();
+      await stream;
+      await expect(page.locator(".fresh")).toHaveAccessibleName(/Поток подключён/);
+    } finally {
+      send.resolve();
+      first.resolve();
+    }
+    await expect(freshness).toContainText("Ревизия: 2");
+    await expect(page.locator(".quotas")).toContainText("Потеряно: 3");
+    await expect(page.getByText("Нет связи с сервером.")).toHaveCount(0);
+    const reports = calls.filter((c) => c.startsWith("GET /api/scorecard"));
+    expect(reports).toHaveLength(2);
+    expect(reports[0]).toContain("project=sound");
+    expect(reports[1]).toBe(reports[0]);
+    state.revision = 3;
+    await page.clock.fastForward(30_100);
+    await expect(freshness).toContainText("Ревизия: 3");
+    const hide = (hidden: boolean) =>
+      page.evaluate((value) => {
+        Object.defineProperty(document, "hidden", { configurable: true, value });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, hidden);
+    await hide(true);
+    const paused = calls.length;
+    await page.clock.fastForward(65_000);
+    expect(calls).toHaveLength(paused);
+    state.revision = 4;
+    await hide(false);
+    await expect(freshness).toContainText("Ревизия: 4");
+    expect(calls.filter((c) => c.includes("/events"))).toHaveLength(3);
+    expect(calls.some((c) => c.startsWith("POST"))).toBe(false);
+  });
+
+  test("stale acknowledgement and lost reply are never replayed; service failure is not login", async ({
+    page,
+    request,
+    context,
+  }) => {
+    const { calls } = await privateShell(page, request);
+    await page.goto(privateOrigin);
+    const ack = page.getByRole("button", { name: /^Подтвердить получение:/ });
+    const incident = page.getByRole("region", { name: "Инциденты оператора" });
+    for (const status of [403, 503] as const) {
+      await page.route("**/api/incidents/ack", (route) => failRequest(page, route, status), {
+        times: 1,
+      });
+      await ack.click();
+      await expect(incident.getByRole("alert")).toContainText(
+        status === 403 ? "отклонил" : "получить ответ",
+      );
+      await expect(ack).toBeEnabled();
+    }
+    await page.route("**/api/state?mode=live", (route) => failRequest(page, route, 503), {
+      times: 1,
+    });
+    await page.locator(".fresh").click();
+    await expect(page.locator(".banner")).toContainText("Не удалось обновить данные");
+    await expect(ack).toHaveCount(0);
+    await page.getByRole("button", { name: "Повторить" }).click();
+    await expect(ack).toBeEnabled();
+    await context.setOffline(true);
+    await expect(ack).toHaveCount(0);
+    await context.setOffline(false);
+    await expect(ack).toBeEnabled();
+    expect(calls.filter((c) => c.startsWith("POST"))).toEqual(
+      Array(2).fill("POST /api/incidents/ack"),
+    );
+  });
+
+  test("denied SSE reconnect drops an open draft without a key prompt", async ({
+    page,
+    request,
+    context,
+  }) => {
+    const { calls } = await privateShell(page, request);
+    await page.goto(privateOrigin);
+    await page.getByRole("button", { name: "Новая задача" }).click();
+    await page.getByLabel("Описание задачи").fill("Не отправлять");
+    await context.setOffline(true);
+    await expect(page.getByRole("dialog")).toContainText("Нет связи");
+    await page.route("**/api/events?mode=live", (route) => failRequest(page, route, 403), {
+      times: 1,
+    });
+    await context.setOffline(false);
+    await expect(page.getByRole("alert")).toContainText("частной сети");
+    await expect(
+      page.locator('input[type="password"], nav, .requests, textarea, dialog'),
+    ).toHaveCount(0);
+    expect(calls.some((c) => c.startsWith("POST"))).toBe(false);
+  });
+
+  test("loss of scorecard access clears every screen; retry waits for a new owner read", async ({
+    page,
+    request,
+  }) => {
+    const { state, calls } = await privateShell(page, request);
+    await page.goto(privateOrigin);
+    await expect(page.locator(".requests")).toBeVisible();
+    await page.route("**/api/scorecard?*", (route) => failRequest(page, route, 403), { times: 1 });
+    await page.getByRole("link", { name: /Книга/ }).click();
+    await expect(page.getByRole("alert")).toContainText("частной сети");
+    await expect(
+      page.locator('input[type="password"], nav, .requests, .ledger, dialog'),
+    ).toHaveCount(0);
+    const hold = Promise.withResolvers<void>();
+    state.Writable = false;
+    state.Incidents = {};
+    await page.route(
+      "**/api/state?mode=live",
+      async (route) => {
+        await hold.promise;
+        await route.fulfill({ json: state });
+      },
+      { times: 1 },
+    );
+    try {
+      await page.getByRole("button", { name: "Проверить доступ" }).click();
+      await expect(page.getByRole("status")).toHaveText("Загружаем данные…");
+      await expect(page.locator("nav, .ledger, .requests")).toHaveCount(0);
+    } finally {
+      hold.resolve();
+    }
+    await expect(page.locator(".metrics")).toBeVisible();
+    await expect(page.getByText("Только чтение", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Войти по ключу" })).toHaveCount(0);
+    expect(calls.some((c) => c.startsWith("POST"))).toBe(false);
+  });
+});
+
+test("an ambiguous historical link cannot silently enable current writes", async ({ page }) => {
+  await login(page);
+  const api: string[] = [];
+  page.on("request", (req) => {
+    if (new URL(req.url()).pathname.startsWith("/api/")) api.push(req.method());
+  });
+  await page.goto("/?mode=demo&at=bad&at=");
+  await expect(page.getByRole("status")).toContainText("Неверная дата среза");
+  await expect(page.locator(".create, .requests")).toHaveCount(0);
+  expect(api).toEqual([]);
+  await page.getByRole("button", { name: "Вернуться к текущим данным" }).click();
+  await expect(page.locator(".create")).toBeEnabled();
+  await expect(page).not.toHaveURL(/[?&]at=/);
+});
+
+test("a denied historical read forgets the loopback key and private diagnostics", async ({
+  page,
+}) => {
+  await login(page);
+  await page.route("**/api/state?mode=demo&at=*", (route) => failRequest(page, route, 403), {
+    times: 1,
+  });
+  await page.getByRole("button", { name: "Диагностика и время" }).click();
+  const slider = page.getByRole("slider");
+  await slider.press("Home");
+  await slider.press("Enter");
+  await expect(page.getByLabel("DF_OWNER_KEY")).toHaveAttribute("type", "password");
+  await expect(page.locator("nav, .requests, dialog")).toHaveCount(0);
+  expect(await page.evaluate(() => sessionStorage.getItem("df_owner_key"))).toBeNull();
 });
 
 test("red_stop always confirms; capped review sends one strict choice", async ({ page }) => {

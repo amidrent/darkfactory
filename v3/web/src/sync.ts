@@ -1,85 +1,135 @@
 import { useCallback, useEffect, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
-import { apiURL, get, type Connection } from "./api";
+import { useQueryClient, type Query } from "@tanstack/react-query";
+import { denied, get, type Connection } from "./api";
 
-// EventSource has no custom headers. Read keyed SSE via fetch instead of
-// putting credentials in the URL.
-async function keyedEvents(connection: Connection, signal: AbortSignal, changed: () => void) {
+// Use the same authenticated GET for both profiles. EventSource cannot send a
+// loopback Authorization header or distinguish a 403 from a broken connection.
+async function events(connection: Connection, signal: AbortSignal, changed: () => Promise<void>) {
   const response = await get(connection, "events", signal);
+  if (!response.headers.get("content-type")?.startsWith("text/event-stream")) return;
   const reader = response.body?.pipeThrough(new TextDecoderStream()).getReader();
   if (!reader) return;
   let pending = "";
+  let revision = 0;
   while (!signal.aborted) {
     const { value, done } = await reader.read();
-    if (done) return;
+    if (done || signal.aborted) return;
     const frames = (pending + value).split(/\r?\n\r?\n/);
     pending = frames.pop()!;
-    if (frames.some((frame) => /^data:/m.test(frame))) changed();
+    if (pending.length > 65536) return;
+    let dirty = false;
+    for (const frame of frames) {
+      const name = /^event: *(.*)$/m.exec(frame)?.[1];
+      const data = /^data: *(.*)$/m.exec(frame)?.[1];
+      if (!data) continue;
+      if (!name && /^\d+$/.test(data)) dirty = true;
+      if (name === "telemetry") {
+        // This is a separate clock, not a Book sequence number.
+        const next = JSON.parse(data)?.revision;
+        if (Number.isSafeInteger(next) && next > revision) {
+          revision = next;
+          dirty = true;
+        }
+      }
+    }
+    if (dirty) await changed();
   }
 }
 
-export function useSync(connection: Connection, enabled: boolean) {
+const fallbackMs = 30_000;
+
+export function useSync(connection: Connection, ready: boolean, at: number, reject: () => void) {
   const client = useQueryClient();
-  const refresh = useCallback(() => client.invalidateQueries(), [client]);
   const [offline, setOffline] = useState(!navigator.onLine);
+  const [hidden, setHidden] = useState(document.hidden);
   const [streaming, setStreaming] = useState(false);
+  // Never move a historical cut or refetch a static comparison on a live tick.
+  const current = useCallback(
+    ({ queryKey: [kind, cut, , , end] }: Query) =>
+      (kind === "state" && (!at || !ready)) ||
+      (kind === "history" && cut === at) ||
+      (kind === "scorecard" && end === at),
+    [at, ready],
+  );
+  const refresh = useCallback(async () => {
+    if (navigator.onLine && !document.hidden) {
+      await client.refetchQueries({ type: "active", predicate: current });
+    }
+  }, [client, current]);
+
   useEffect(() => {
-    let source: EventSource | undefined;
-    let controller: AbortController | undefined;
-    let timer: number | undefined;
-    function stop() {
-      source?.close();
-      controller?.abort();
-      window.clearInterval(timer);
-      setStreaming(false);
-    }
-    function start() {
-      stop();
-      if (!enabled || document.hidden || !navigator.onLine) return;
-      // Mini App has no event endpoint. Poll until the stream actually delivers
-      // data, and resume polling if it fails or closes.
-      timer = window.setInterval(() => void refresh(), 30_000);
-      if (connection.mini || !connection.mode) return;
-      function changed() {
-        window.clearInterval(timer);
-        setStreaming(true);
-        void refresh();
-      }
-      function disconnected() {
-        stop();
-        timer = window.setInterval(() => {
-          void refresh();
-          start();
-        }, 30_000);
-      }
-      if (connection.mode === "live" && connection.headers.Authorization) {
-        controller = new AbortController();
-        const { signal } = controller;
-        const ended = () => {
-          if (!signal.aborted) disconnected();
-        };
-        void keyedEvents(connection, signal, changed).then(ended, ended);
-      } else if (typeof EventSource !== "undefined") {
-        source = new EventSource(apiURL(connection, "events"));
-        source.onmessage = changed;
-        source.onerror = disconnected;
-      }
-    }
     function resume() {
       setOffline(!navigator.onLine);
-      if (navigator.onLine && !document.hidden) void refresh();
-      start();
+      setHidden(document.hidden);
+      const paused = document.hidden || !navigator.onLine;
+      // Invalidate before resuming writes. A successful read, not an online
+      // event, restores authority. Disabled queries refetch on re-enable.
+      if (paused) void client.cancelQueries();
+      void client.invalidateQueries({
+        predicate: current,
+        refetchType: paused ? "none" : "active",
+      });
     }
-    start();
     document.addEventListener("visibilitychange", resume);
     window.addEventListener("offline", resume);
     window.addEventListener("online", resume);
     return () => {
-      stop();
       document.removeEventListener("visibilitychange", resume);
       window.removeEventListener("offline", resume);
       window.removeEventListener("online", resume);
     };
-  }, [connection, enabled, refresh]);
-  return { offline, streaming, refresh };
+  }, [client, current]);
+
+  useEffect(() => {
+    if (at || offline || hidden) return;
+    const active = { type: "active", predicate: current } as const;
+    let controller: AbortController | undefined;
+    let timer: number;
+    function schedule() {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        if (document.hidden || !navigator.onLine) return;
+        // A quiet stream also needs a fresh cut when the meter stops sending.
+        void client.refetchQueries(active, { cancelRefetch: false });
+        if (!controller) connect();
+        else schedule();
+      }, fallbackMs);
+    }
+    function connect() {
+      schedule();
+      if (!ready || connection.mini || !connection.mode) return;
+      controller = new AbortController();
+      const { signal } = controller;
+      async function changed() {
+        if (signal.aborted || document.hidden || !navigator.onLine) return;
+        setStreaming(true);
+        schedule();
+        // A read already in flight can predate this frame. Join it, then
+        // fetch a fresh cut. Serial consumption avoids starving slow reads.
+        await client.refetchQueries(
+          { ...active, fetchStatus: "fetching" },
+          { cancelRefetch: false },
+        );
+        if (!signal.aborted && !document.hidden && navigator.onLine) {
+          await client.refetchQueries(active, { cancelRefetch: false });
+        }
+      }
+      function ended(error?: unknown) {
+        if (signal.aborted) return;
+        controller?.abort();
+        controller = undefined;
+        setStreaming(false);
+        if (denied(error)) reject();
+        else schedule();
+      }
+      void events(connection, signal, changed).then(ended, ended);
+    }
+    connect();
+    return () => {
+      controller?.abort();
+      window.clearTimeout(timer);
+      setStreaming(false);
+    };
+  }, [client, connection, ready, current, at, offline, hidden, reject]);
+  return { offline, hidden, streaming, refresh };
 }
