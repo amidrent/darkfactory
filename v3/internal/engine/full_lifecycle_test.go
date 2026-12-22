@@ -655,7 +655,12 @@ exec /usr/lib/git-core/git-remote-ext "$1" '/pack %S'
 `)
 	pack := tool("pack", `
 case "$1" in
- git-upload-pack) ;;
+ git-upload-pack)
+    if [ -f /tmp/withhold-push ]; then
+        case "$PWD" in /tmp/df3-publish-*) ;; *) exit 1 ;; esac
+        printf '%s' "$PWD" > /tmp/withhold-push
+        mv "$PWD" /tmp/held-publish
+    fi ;;
  git-receive-pack) echo push >> /tmp/sends ;;
  *) exit 1 ;;
 esac
@@ -742,16 +747,59 @@ printf '%s\n' "$2"
 func (f *stagedPublisher) authorize(task string) {
 	sha := f.approve(task)
 	s := f.state()
-	w := latestCompletedWorker(s, s.Tasks[task])
+	t := s.Tasks[task]
+	p, ok := reconstructGreenProofAt(s, t, t.PinnedMain, f.base, f.Branch, f.checks(), f.Stage3CutoverAt)
+	if !ok || p.SHA != sha || s.Checks[p.L1].SHA != sha {
+		f.t.Fatal("missing approved candidate L1 receipt")
+	}
 	pub, key, err := ed25519.GenerateKey(nil)
 	f.must(err)
 	f.key = key
-	f.binding = book.ReleaseBinding{Project: f.Project, Task: task, AttemptID: w.AttemptID, SHA: sha}
-	manifest := fmt.Sprintf(`{"task":%q,"attempt":%q,"candidate":%q,"activation_key":%q}`, task, w.AttemptID, sha, hex.EncodeToString(pub))
-	f.write("site.json", manifest, 0600)
-	f.plan = release.Target{Project: f.Project, Repo: f.Repo, Branch: f.Branch, SHA: sha, Base: f.base, ManifestSHA256: sha256Hex([]byte(manifest)),
+	f.binding = book.ReleaseBinding{Project: f.Project, Task: task, AttemptID: p.AttemptID, SHA: sha}
+	f.plan = release.Target{Project: f.Project, Repo: f.Repo, Branch: f.Branch, SHA: sha, Base: f.base,
 		Remote: "https://github.com/example/agent-catalog.git", AskPass: filepath.Join(f.dir, "askpass"), SmokeAction: f.SmokeCmd, SmokeTimeout: time.Minute}
+	entry, err := os.ReadFile(filepath.Join(t.Worktree, "src/a"))
+	f.must(err)
+	f.plan.ManifestSHA256 = f.writeSite(pub, s.Checks[p.L1], entry)
 	f.bind()
+}
+
+// Pin the exact site.json bytes, including the independent binding and L1
+// receipt. The catalog action has no additional probe pins.
+func (f *stagedPublisher) writeSite(pub ed25519.PublicKey, check book.Check, entry []byte) string {
+	revision, primary := filepath.Join(f.Home, "revision"), filepath.Join(f.Home, "team-lead-contract")
+	artifacts := func(sha string, data []byte) map[string]string {
+		return map[string]string{revision: sha256Hex([]byte(sha + "\n")), primary: sha256Hex(data)}
+	}
+	stub, err := os.ReadFile("/usr/bin/false")
+	f.must(err)
+	tools := map[string]string{}
+	for _, name := range []string{"observe", "checks", f.SmokeCmd} {
+		f.write(name, string(stub), 0700)
+		tools[name] = sha256Hex(stub)
+	}
+	f.write("askpass", string(stub), 0700)
+	hooks := map[string]string{}
+	for _, name := range []string{"askpass", "ci", "deploy", "smoke", "rollback"} {
+		hooks[name] = sha256Hex([]byte(f.read(name)))
+	}
+	binding, err := json.Marshal(map[string]any{
+		"id": f.ReleaseBinding, "project": f.Project, "repo": f.Repo, "owner": "example", "remote": f.plan.Remote,
+		"visibility": "public", "branch": f.Branch, "machine": f.Machine, "terminalmachine": "isolated",
+		"lastverified": f.base, "artifacts": artifacts(f.base, []byte("baseline entry\n")), "sha256": hooks,
+	})
+	f.must(err)
+	f.write("binding.json", string(binding), 0600)
+	l1, err := json.Marshal(check)
+	f.must(err)
+	manifest, err := json.Marshal(map[string]any{
+		"binding_sha256": sha256Hex(binding), "task": f.binding.Task, "attempt": f.binding.AttemptID,
+		"candidate": f.plan.SHA, "l1_sha256": sha256Hex(l1), "artifacts": artifacts(f.plan.SHA, entry),
+		"revision": revision, "primary": primary, "tools": tools, "probe": map[string]string{}, "activation_key": hex.EncodeToString(pub),
+	})
+	f.must(err)
+	f.write("site.json", string(manifest), 0600)
+	return sha256Hex(manifest)
 }
 
 func (f *stagedPublisher) bind() {
@@ -793,6 +841,20 @@ func (f *stagedPublisher) Hygiene(_ context.Context, repo, base, sha string) err
 }
 
 func (f *stagedPublisher) Installed(_ context.Context, stage string, target release.Target) (string, error) {
+	if f.cut == book.ReleaseReset && stage == book.ReleasePush {
+		// The preflight upload-pack already has its cwd. Move that private
+		// directory out of reach so the following push fails at Cmd.Start,
+		// then restore it for the pipeline's independent post-send read.
+		const marker = "/tmp/withhold-push"
+		dir, err := os.ReadFile(marker)
+		if os.IsNotExist(err) {
+			f.must(os.WriteFile(marker, nil, 0600))
+		} else {
+			f.must(err)
+			f.must(os.Rename("/tmp/held-publish", string(dir)))
+			f.must(os.Remove(marker))
+		}
+	}
 	if stage == book.ReleaseSmoke && target.SHA == f.base {
 		f.probes++
 	}
@@ -844,7 +906,7 @@ func (f *stagedPublisher) Run(ctx context.Context, inv release.Invocation) ([]by
 
 func (f *stagedPublisher) didAct(v book.ReleaseStep) bool {
 	switch v.Stage {
-	case book.ReleaseMerge, book.ReleaseRevertFF:
+	case book.ReleaseMerge, book.ReleaseReset, book.ReleaseRevertFF:
 		return f.mainSHA() != v.Expected.Local
 	case book.ReleasePush, book.ReleaseRevertPush:
 		return f.git(f.remote.bareRemote, "rev-parse", "refs/heads/main") != v.Expected.Remote
@@ -916,6 +978,26 @@ func (f *stagedPublisher) assertFrozen(s book.State) {
 	}
 }
 
+func testAcceptedRestart(t *testing.T) {
+	f := newStagedPublisher(t, false)
+	before := f.git(f.Repo, "reflog", "show", "refs/heads/main")
+	f.interrupt(book.ReleaseAccepted, "recorded")
+	cut := f.state()
+	root := cut.LastReleaseStep(f.Project)
+	if len(cut.ReleaseSteps) != 1 || root.ID != f.binding.StageKey(book.ReleaseAccepted) || root.Outcome != book.ReleaseAccepted ||
+		root.Candidate.SHA != f.plan.SHA || root.TargetManifestSHA256 != f.plan.ManifestSHA256 || !release.Green(cut, root.Candidate) {
+		t.Fatal("expected only the accepted candidate, before any merge intent")
+	}
+	s := f.recoverTwice()
+	f.assertFrozen(s) // acceptance alone never grants a replacement writer a merge
+	f.assertRuns(f.binding.Task, 1, 1)
+	if len(s.ReleaseSteps) != 1 || s.LastReleaseStep(f.Project) != root || f.counters() != "//0" ||
+		f.mainSHA() != f.base || f.git(f.Repo, "reflog", "show", "refs/heads/main") != before ||
+		f.git(f.remote.bareRemote, "rev-parse", "refs/heads/main") != f.base || f.read("installed") != f.base {
+		t.Fatal("acceptance restart created an intent or changed the baseline")
+	}
+}
+
 func TestReleaseCrashBoundaries(t *testing.T) {
 	// Interrupt after the intent, after the real action but before the
 	// observation, and after the result. Final results are tested separately.
@@ -925,8 +1007,12 @@ func TestReleaseCrashBoundaries(t *testing.T) {
 			if !isolatedPublisher(t) {
 				return
 			}
+			if stage == book.ReleaseAccepted {
+				t.Run("recorded", testAcceptedRestart)
+				return
+			}
 			for _, when := range []string{"before", "after", "recorded"} {
-				if stage == book.ReleaseAccepted && when != "recorded" || stage == book.ReleaseProbe && when == "recorded" {
+				if stage == book.ReleaseProbe && when == "recorded" {
 					continue
 				}
 				t.Run(when, func(t *testing.T) {
@@ -973,37 +1059,69 @@ func TestReleaseUnsentResetRestart(t *testing.T) {
 	for _, when := range []string{"before", "after", "recorded"} {
 		t.Run(when, func(t *testing.T) {
 			f := newStagedPublisher(t, false)
-			f.interrupt(book.ReleasePush, "before")
-			// Model the private transport's definite Start failure. A missing
-			// push acknowledgement alone must never authorize this branch.
-			push := f.state().LastReleaseStep(f.Project)
-			f.must(f.B.Change(0, "release_step", func(x *book.Tx) error {
-				return release.RecordEvidence(x, push, book.ReleaseEvidence{Observed: push.Expected, Outcome: book.ReleaseFailed,
-					FailureCode: "RELEASE_NOT_PUSHED", FailureDigest: sha256Hex([]byte("not sent")), EvidenceSHA256: sha256Hex([]byte(push.ID))})
-			}))
-			f.must(f.B.Change(0, "release_step", func(x *book.Tx) error {
-				_, err := release.BeginIntent(x, push.ReleaseBinding, book.ReleaseReset)
-				return err
-			}))
-			if when != "before" {
-				f.git(f.Repo, "reset", "--keep", f.base)
+			f.interrupt(book.ReleaseReset, when)
+			cut := f.state()
+			push := cut.ReleaseSteps[f.binding.ResultKey(book.ReleasePush)]
+			if push.Outcome != book.ReleaseFailed || push.FailureCode != "RELEASE_NOT_PUSHED" || push.Observed != push.Expected ||
+				push.FailureDigest != sha256Hex([]byte("RELEASE_NOT_PUSHED")) || f.counters() != "//0" {
+				t.Fatal("pipeline did not witness a definite push start failure")
 			}
-			if when == "recorded" {
-				reset := f.state().LastReleaseStep(f.Project)
-				f.must(f.B.Change(0, "release_step", func(x *book.Tx) error {
-					return release.RecordEvidence(x, reset, book.ReleaseEvidence{Outcome: book.ReleaseOK, EvidenceSHA256: sha256Hex([]byte(reset.ID)),
-						Observed: book.ReleaseHeads{Local: f.base, Remote: f.base, Deployed: f.base}})
-				}))
+			local, resets, outcome := f.base, 1, book.ReleaseOK
+			if when == "before" {
+				local, resets, outcome = f.plan.SHA, 0, book.ReleaseUncertain
+			}
+			prior := cut.LastReleaseStep(f.Project)
+			log := f.git(f.Repo, "reflog", "show", "--format=%gs", "refs/heads/main")
+			if (prior.Outcome == book.ReleaseIntent) != (when != "recorded") || f.mainSHA() != local ||
+				strings.Count(log, "reset: moving to "+f.base) != resets {
+				t.Fatalf("missed reset boundary %s: %s, reflog %q", when, prior.Outcome, log)
 			}
 			s := f.recoverTwice()
+			v := s.LastReleaseStep(f.Project)
+			if v.ID != push.ResultKey(book.ReleaseReset) || v.Outcome != outcome || when == "recorded" && v != prior ||
+				v.Observed != (book.ReleaseHeads{Local: local, Remote: f.base, Deployed: f.base}) || f.mainSHA() != local ||
+				f.git(f.Repo, "reflog", "show", "--format=%gs", "refs/heads/main") != log ||
+				f.git(f.remote.bareRemote, "rev-parse", "refs/heads/main") != f.base || f.read("installed") != f.base {
+				t.Fatalf("reset was replayed or misclassified: %s/%s %+v", v.Stage, v.Outcome, v.Observed)
+			}
 			if when == "before" {
 				f.assertFrozen(s)
-				if f.mainSHA() != push.SHA {
-					t.Fatal("reset replayed after losing the writer")
-				}
-			} else if p := s.Proofs["P1"]; p.Failed != book.ReleasePush || p.Push != "" || p.Rollback != "" || f.mainSHA() != f.base ||
-				len(s.Tasks) != 1 || s.Questions["Q2"].Kind != "red_stop" || f.counters() != "//0" {
+			} else if p := s.Proofs["P1"]; len(s.Proofs) != 1 || p.Failed != book.ReleasePush || p.FailureDigest != push.FailureDigest ||
+				p.Push != "" || p.Rollback != "" || p.RollbackCommit != "" || len(s.Tasks) != 1 || s.Questions["Q2"].Kind != "red_stop" {
 				t.Fatal("unsent push became a release or scheduled repair")
+			}
+		})
+	}
+}
+
+func TestReleaseSignedActivationRequiresCanonicalSite(t *testing.T) {
+	if !isolatedPublisher(t) {
+		return
+	}
+	f := newStagedPublisher(t, false)
+	f.interrupt(book.ReleaseSmoke, "recorded")
+	v := f.state().LastReleaseStep(f.Project)
+	pl := f.Transport.(release.Pipeline)
+	if signedActivation(pl, v, book.ReleaseDeploy, v.SHA, v.SHA) == "" {
+		t.Fatal("canonical deployment receipt rejected")
+	}
+	site := f.read("site.json")
+	for name, manifest := range map[string]string{
+		"four-fields": fmt.Sprintf(`{"task":%q,"attempt":%q,"candidate":%q,"activation_key":%q}`,
+			v.Task, v.AttemptID, v.SHA, hex.EncodeToString(f.key.Public().(ed25519.PublicKey))),
+		"extra":   strings.TrimSuffix(site, "}") + `,"extra":true}`,
+		"renamed": strings.Replace(site, `"probe":`, `"probes":`, 1),
+		"null":    strings.Replace(site, `"probe":{}`, `"probe":null`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			// Re-pin and re-sign so only the schema, not a stale digest or
+			// invalid signature, can account for the rejection.
+			f.write("site.json", manifest, 0600)
+			f.plan.ManifestSHA256 = sha256Hex([]byte(manifest))
+			v.TargetManifestSHA256 = f.plan.ManifestSHA256
+			f.sign(book.ReleaseDeploy, v.SHA, v.SHA)
+			if signedActivation(pl, v, book.ReleaseDeploy, v.SHA, v.SHA) != "" {
+				t.Fatal("accepted signed receipt for noncanonical site.json")
 			}
 		})
 	}

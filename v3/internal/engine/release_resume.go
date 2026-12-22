@@ -433,9 +433,10 @@ func privateReleaseFile(path string) []byte {
 func signedActivation(pl release.Pipeline, v book.ReleaseStep, stage, sha, head string) string {
 	dir, id := filepath.Dir(pl.AskPass), v.StageKey(stage)
 	manifest := privateReleaseFile(filepath.Join(dir, "site.json"))
-	fields, ok := strict.Object(manifest)
+	fields := exactReleaseFields(manifest, "binding_sha256", "task", "attempt", "candidate", "l1_sha256",
+		"artifacts", "revision", "primary", "tools", "probe", "activation_key")
 	var public string
-	if !ok || sha256Hex(manifest) != v.TargetManifestSHA256 || string(fields["task"]) != `"`+v.Task+`"` ||
+	if fields == nil || sha256Hex(manifest) != v.TargetManifestSHA256 || string(fields["task"]) != `"`+v.Task+`"` ||
 		string(fields["attempt"]) != `"`+v.AttemptID+`"` || string(fields["candidate"]) != `"`+v.SHA+`"` || json.Unmarshal(fields["activation_key"], &public) != nil {
 		return ""
 	}
@@ -449,8 +450,8 @@ func signedActivation(pl release.Pipeline, v book.ReleaseStep, stage, sha, head 
 		Key, SHA, State, Signature string
 		PID                        int
 	}
-	if !found || !exactReleaseFields(line, "stage", "key", "manifest", "sha", "head", "nonce", "previous") ||
-		!exactReleaseFields(reply, "key", "sha", "state", "pid", "signature") ||
+	if !found || exactReleaseFields(line, "stage", "key", "manifest", "sha", "head", "nonce", "previous") == nil ||
+		exactReleaseFields(reply, "key", "sha", "state", "pid", "signature") == nil ||
 		json.Unmarshal(line, &req) != nil || json.Unmarshal(reply, &ack) != nil || req.Stage != stage || req.Key != id ||
 		req.Manifest != v.TargetManifestSHA256 || req.SHA != sha || req.Head != head || ack.Key != id || ack.SHA != sha {
 		return ""
@@ -481,15 +482,15 @@ func signedActivation(pl release.Pipeline, v book.ReleaseStep, stage, sha, head 
 	return sha256Hex(raw)
 }
 
-func exactReleaseFields(raw []byte, names ...string) bool {
+func exactReleaseFields(raw []byte, names ...string) map[string]json.RawMessage {
 	fields, ok := strict.Object(raw)
 	if !ok || len(fields) != len(names) {
-		return false
+		return nil
 	}
 	for _, name := range names {
 		if fields[name] == nil || string(fields[name]) == "null" {
-			return false
+			return nil
 		}
 	}
-	return true
+	return fields
 }
