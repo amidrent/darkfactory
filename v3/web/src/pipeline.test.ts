@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, test } from "vitest";
 import { LivePipeline } from "./components/LivePipeline";
-import { neighbor, pipeline, pipelineStages, runStatus, trackUsage } from "./pipeline";
+import { checkForRun, neighbor, pipeline, pipelineStages, runStatus, trackUsage } from "./pipeline";
 import type { OwnerTrackRun, Run, State, Task } from "./model";
 
 const project = "darkfactory";
@@ -365,6 +365,47 @@ describe("snapshot evidence", () => {
         },
       },
     });
+    expect(runStatus(state, checkRun)).toBe("conflict");
+    expect(stages(state)[2].summary).toContain("L1: Конфликт статусов");
+    expect(render(state)).toContain("Проверки: прошло 0, ошибок 3, пропущено 0");
+  });
+
+  test("a colliding direct map key cannot hide the check bound to the run", () => {
+    const checkRun = run("r1", "check", { Exit: 0 });
+    const state = snapshot({
+      Tasks: { A: task("A", [], { Status: "done" }) },
+      Runs: { r1: checkRun },
+      Checks: {
+        r1: {
+          ID: "r1",
+          Run: "r2",
+          Path: "",
+          Duration: 1,
+          CPU: 0,
+          MiB: 0,
+          Passed: 9,
+          Failed: 0,
+          Skipped: 0,
+          Failure: "",
+          Exit: 0,
+        },
+        C9: {
+          ID: "C9",
+          Run: "r1",
+          Path: "",
+          Duration: 1,
+          CPU: 0,
+          MiB: 0,
+          Passed: 0,
+          Failed: 3,
+          Skipped: 0,
+          Failure: "",
+          Exit: 1,
+        },
+      },
+    });
+    expect(checkForRun(state, "r1")?.ID).toBe("C9");
+    expect(checkForRun(state, "r1")).not.toBe(state.Checks?.r1);
     expect(runStatus(state, checkRun)).toBe("conflict");
     expect(stages(state)[2].summary).toContain("L1: Конфликт статусов");
     expect(render(state)).toContain("Проверки: прошло 0, ошибок 3, пропущено 0");

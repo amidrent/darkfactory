@@ -19,10 +19,10 @@ const working = new Set(["running", "checking", "reviewing", "arbitrating", "rel
 
 // Checks are keyed by check ID, while evidence binds to a run through Check.Run.
 export function checkForRun(state: State, runID: string): Check | undefined {
-  return (
-    state.Checks?.[runID] ??
-    Object.values(state.Checks ?? {}).find((check) => check.Run === runID)
-  );
+  const checks = state.Checks ?? {};
+  const direct = Object.hasOwn(checks, runID) ? checks[runID] : undefined;
+  if (direct && (!direct.Run || direct.Run === runID)) return direct;
+  return Object.values(checks).find((check) => check.Run === runID);
 }
 
 // A project heartbeat is evidence of freshness, not a process exit. A daemon
