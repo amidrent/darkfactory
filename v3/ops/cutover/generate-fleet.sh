@@ -79,6 +79,15 @@ Usage: generate-fleet.sh [options]
   --check-registry     Inspect Herdr docs.json space bindings (read-only)
   --ensure-spaces      Repair known project bindings and create permitted missing Spaces
   --mkdirs             Create 0700 df3 state/spool/tree/port/cli/tools directories under --home
+
+Publication (no discovery or network I/O): set publish=true, local_merge=false,
+scope_mode=strict, verify_remote=true, smoke_cmd, release_binding and optionally
+smoke_timeout_seconds (1..300, default 60). The opaque ID must match the private
+0600 binding.json in $HOME/.config/df/release-bindings/<project>/ (0700).
+Required keys: id, project, repo (absolute), owner, remote, visibility, branch,
+machine, terminalmachine, lastverified, sha256 (askpass/ci/deploy/smoke/rollback
+→ hex digests of the adjacent 0700 executables), artifacts (absolute installed
+baseline paths → hex digests). Never put bindings or credentials in fleet JSON.
 EOF
       exit 0 ;;
     *)
@@ -96,6 +105,7 @@ python3 - "$INPUT" "$OUTPUT" "$TARGET_HOME" "$REGISTRY" "$SPACE_MACHINE" "$SPACE
   "$TOOLS_DIR" "$SANDBOX_IMAGE" "$RESOLVE_IMAGE" "$USE_HC_RPC" "$HC_BIN" \
   "$VALIDATE_ONLY" "$CHECK_REGISTRY" "$ENSURE_SPACES" "$HEAL_ALL" "$MKDIRS" <<'PY'
 import fcntl
+import hashlib
 import json
 import os
 import pathlib
@@ -147,7 +157,26 @@ REQUIRED_PROJECTS = {
     "bsu-cabinet-skill",
     "agent-catalog",
 }
-PRIVATE_LOCKED = {"personal-intel", "moml-course"}
+PRIVATE_LOCKED = {"personal-intel", "optimization", "moml-course"}
+SMOKE_ACTIONS = {
+    "darkfactory": "factory-live",
+    "agent-catalog": "catalog-read",
+    "bsu-cabinet-skill": "cabinet-read",
+    "lh-interview-coach": "coach-read",
+    "hilbert-agent": "hilbert-read",
+    "music-restoration": "audio-read",
+    "autoresearcher": "research-read",
+    "armwrestling-world-model": "model-read",
+}
+RELEASE_KEYS = {"smoke_cmd", "smoke_timeout_seconds", "verify_remote", "release_binding"}
+PROJECT_KEYS = RELEASE_KEYS | {
+    "project", "name", "space", "repo_rel", "rank", "slots", "branch", "scope_mode",
+    "l1_cmd", "default_profile", "external_sandbox", "agy_mode", "agy_fallback",
+    "codex_backend", "stage3_cutover_at", "publish", "publish_locked", "local_merge",
+    "create_space_if_missing", "wall_seconds", "idle_seconds", "check_timeout_seconds",
+}
+HOOKS = ("ci", "deploy", "smoke", "rollback")
+CORE_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}")
 VALID_PROFILES = {"quick", "feature", "hardened", "research"}
 VALID_AGY_MODES = {"interactive_persist", "headless_persist"}
 VALID_CODEX_BACKENDS = {"codex", "pi", "auto", "pi-persistent"}
@@ -193,7 +222,19 @@ raw = pathlib.Path(input_path).read_text(encoding="utf-8")
 if RETIRED_RE.search(raw):
     sys.exit("FATAL: fleet-prod.json contains a retired model ID")
 
-cfg = json.loads(raw)
+def unique_object(pairs):
+    result = dict(pairs)
+    if len({k.upper() for k in result}) != len(pairs):
+        raise ValueError("duplicate key")
+    return result
+
+
+try:
+    cfg = json.loads(raw, object_pairs_hook=unique_object)
+except (ValueError, RecursionError):
+    sys.exit("FATAL: invalid JSON or duplicate fleet key")
+if not isinstance(cfg, dict) or cfg.keys() & (RELEASE_KEYS | {"release_bindings", "hooks", "native", "askpass", "remote", "terminalmachine"}):
+    sys.exit("FATAL: use per-project publication fields and private bindings only")
 
 slots = int(cfg.get("slots", 0))
 slot_mib = int(cfg.get("memory_per_slot_mib", 0))
@@ -324,12 +365,92 @@ def require_int(mapping: dict, key: str, default: int, label: str) -> int:
         sys.exit(f"FATAL: {label} field {key!r} must be JSON integer, got {type(val).__name__} ({val!r})")
     return val
 
+def protected(path, mode, directory=False):
+    st = path.lstat()
+    return (path.resolve(strict=True) == path and st.st_uid == os.geteuid()
+            and stat.S_IMODE(st.st_mode) == mode
+            and (stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode) and st.st_nlink == 1))
+
+
+def matches_digest(path, digest):
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return False
+    with path.open("rb") as stream:
+        h = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest() == digest
+
+
+def publication(p, pid):
+    # The ID is data, never a path. There is one independent pin per allowed project.
+    root = home / ".config/df/release-bindings"
+    directory = root / pid
+    manifest = directory / "binding.json"
+    repo = home / p["repo_rel"]
+    branch = "master" if pid == "music-restoration" else "main"
+    visibility = "private" if pid == "armwrestling-world-model" else "public"
+    timeout = require_int(p, "smoke_timeout_seconds", 60, f"project {pid}")
+    if (p.get("smoke_cmd") != SMOKE_ACTIONS[pid] or not 1 <= timeout <= 300
+            or p.get("verify_remote") is not True or p.get("branch") != branch
+            or not isinstance(p.get("release_binding"), str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", p["release_binding"])
+            or cfg["machine"] != machine or not CORE_RE.fullmatch(machine)):
+        sys.exit(f"FATAL: invalid publication policy for {pid}")
+    try:
+        for parent in (root.parent, root.parent.parent):
+            st = parent.lstat()
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+                raise ValueError()
+        if (not repo.is_dir() or repo.resolve(strict=True) != repo or root.is_relative_to(repo)
+                or repo.is_relative_to(root) or not protected(root, 0o700, directory=True)
+                or not protected(directory, 0o700, directory=True)
+                or not protected(manifest, 0o600) or manifest.stat().st_size > 65536):
+            raise ValueError()
+        b = json.loads(manifest.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+        if set(b) != {"id", "project", "repo", "owner", "remote", "visibility", "branch", "machine",
+                      "terminalmachine", "lastverified", "sha256", "artifacts"}:
+            raise ValueError()
+        terminal = b["terminalmachine"]
+        if (b["id"] != p["release_binding"] or b["project"] != pid or b["repo"] != str(repo)
+                or b["machine"] != machine or not CORE_RE.fullmatch(terminal)
+                or terminal.lower() in ("local", "localhost", machine.lower())
+                or b["branch"] != branch or b["visibility"] != visibility
+                or len(b["owner"]) > 39 or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", b["owner"])
+                or b["remote"] != f"https://github.com/{b['owner']}/{pid}.git"
+                or not re.fullmatch(r"[0-9a-f]{40}", b["lastverified"]) or b["lastverified"] == "0" * 40
+                or set(b["sha256"]) != {"askpass", *HOOKS} or not b["artifacts"]):
+            raise ValueError()
+        for name, digest in b["sha256"].items():
+            path = directory / name
+            if not protected(path, 0o700) or not matches_digest(path, digest):
+                raise ValueError()
+        for target, digest in b["artifacts"].items():
+            path = pathlib.Path(target)
+            if (not path.is_absolute() or str(path) != target or path.resolve(strict=True) != path
+                    or path.is_relative_to(repo) or path.is_relative_to(root) or not path.is_file()
+                    or not matches_digest(path, digest)):
+                raise ValueError()
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, RuntimeError):
+        sys.exit(f"FATAL: missing, unsafe or mismatched private release binding for {pid}")
+    return {
+        "release_binding": b["id"], "smoke_cmd": SMOKE_ACTIONS[pid], "smoke_timeout_seconds": timeout,
+        "verify_remote": True, "lastverified": b["lastverified"], "terminalmachine": terminal,
+        "native": {"remote": b["remote"], "askpass": str(directory / "askpass")},
+        "hooks": {stage: str(directory / stage) for stage in HOOKS},
+    }
+
+
+publications = {}
+seen_bindings = set()
 default_agy_fallback = require_bool(cfg, "default_agy_fallback", True, "fleet config")
 stage3_cutover_at = require_int(cfg, "stage3_cutover_at", 0, "fleet config")
 if stage3_cutover_at <= 0:
     sys.exit(f"FATAL: fleet config field 'stage3_cutover_at' must be a positive Unix-ms integer, got {stage3_cutover_at!r}")
 
 for idx, p in enumerate(projects, start=1):
+    if not isinstance(p, dict) or not p.keys() <= PROJECT_KEYS:
+        sys.exit(f"FATAL: unknown or invalid project fields at #{idx}")
     pid = str(p.get("project", "")).strip()
     name = str(p.get("name", "")).strip()
     space = str(p.get("space", "")).strip()
@@ -347,12 +468,12 @@ for idx, p in enumerate(projects, start=1):
     local_merge = require_bool(p, "local_merge", False, f"project {pid or idx}")
     require_bool(p, "agy_fallback", default_agy_fallback, f"project {pid or idx}")
     require_bool(p, "create_space_if_missing", False, f"project {pid or idx}")
-    require_bool(p, "publish_locked", False, f"project {pid or idx}")
+    locked = require_bool(p, "publish_locked", pid in PRIVATE_LOCKED, f"project {pid or idx}")
     p_cutover = require_int(p, "stage3_cutover_at", stage3_cutover_at, f"project {pid or idx}")
     if p_cutover <= 0:
         sys.exit(f"FATAL: project {pid or idx} stage3_cutover_at must be a positive Unix-ms integer, got {p_cutover!r}")
 
-    if not PROJECT_ID_RE.match(pid):
+    if pid != p.get("project") or not PROJECT_ID_RE.fullmatch(pid):
         sys.exit(f"FATAL: project #{idx} invalid id: {pid!r}")
     if pid in seen_ids:
         sys.exit(f"FATAL: duplicate project id: {pid}")
@@ -387,6 +508,25 @@ for idx, p in enumerate(projects, start=1):
     if pid in PRIVATE_LOCKED and local_merge:
         sys.exit(f"FATAL: strictly private project {pid} must have local_merge=false")
 
+    # Upgrade the old local-only format; an explicit unlock is never a migration.
+    if pid in PRIVATE_LOCKED and "publish_locked" not in p:
+        p["scope_mode"] = "strict"
+    if (pid in PRIVATE_LOCKED and not locked) or (locked and (publish or local_merge)):
+        sys.exit(f"FATAL: publication lock violation for {pid}")
+    if (locked or publish) and p.get("scope_mode") != "strict":
+        sys.exit(f"FATAL: project {pid} requires scope_mode=strict")
+    if (publish or local_merge) and pid not in SMOKE_ACTIONS:
+        sys.exit(f"FATAL: project {pid} is not authorized for publication or local merge")
+    if publish:
+        if (p.get("local_merge") is not False or not isinstance(p.get("release_binding"), str)
+                or p["release_binding"] in seen_bindings):
+            sys.exit(f"FATAL: publication requires local_merge=false and a unique binding for {pid}")
+        publications[pid] = publication(p, pid)
+        seen_bindings.add(p["release_binding"])
+    elif p.keys() & RELEASE_KEYS:
+        sys.exit(f"FATAL: project {pid} cannot carry inactive publication fields")
+    p["publish_locked"] = locked
+
     seen_ids.add(pid)
     seen_names.add(name)
     seen_spaces.add(space)
@@ -404,6 +544,16 @@ pi_codex_bin = home / cfg.get("pi_codex_bin_rel", ".agents/bin/pi-codex")
 reg_file = pathlib.Path(registry_path) if registry_path else (home / cfg["registry_rel"])
 tools_rel = str(cfg.get("tools_rel", "")).strip()
 tools_dir = pathlib.Path(tools_override).resolve() if tools_override else ((home / tools_rel) if tools_rel else None)
+
+if publications:
+    private_root = home / ".config/df/release-bindings"
+    exposed = [state_root, home / ".df3p", *(home / p["repo_rel"] for p in projects)]
+    if tools_dir is not None:
+        exposed.append(tools_dir)
+    for path in exposed:
+        real = path.resolve()
+        if real.is_relative_to(private_root) or private_root.is_relative_to(real):
+            sys.exit("FATAL: private release bindings overlap worker paths")
 
 if resolve_image and not sandbox_image:
     tag = str(cfg.get("sandbox_image_tag", "")).strip()
@@ -922,9 +1072,12 @@ if output_path and not validate_only:
         lines.extend([
             "    defaults: false",
             f"    publish: {'true' if p_publish else 'false'}",
+            f"    publish_locked: {'true' if p['publish_locked'] else 'false'}",
             f"    local_merge: {'true' if p_local_merge else 'false'}",
             "    capmicro: 0",
         ])
+        for key, value in publications.get(pid, {}).items():
+            lines.append(f"    {key}: {json.dumps(value)}")
 
     fd, tmp_name = tempfile.mkstemp(prefix=".fleet-", dir=str(out.parent))
     try:

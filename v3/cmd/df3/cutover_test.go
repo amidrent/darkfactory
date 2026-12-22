@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"df3/internal/book"
 	"df3/internal/engine"
 	"df3/internal/fault"
@@ -644,6 +645,236 @@ func TestCutoverFleetValidationOfflineEndToEnd(t *testing.T) {
 	}
 	if err := portfolio(t.Context(), b, dupPath, regPath); err == nil {
 		t.Fatal("duplicate/mismatched space in portfolio YAML must fail closed")
+	}
+}
+
+var stagedActions = map[string]string{
+	"darkfactory": "factory-live", "agent-catalog": "catalog-read",
+	"bsu-cabinet-skill": "cabinet-read", "lh-interview-coach": "coach-read",
+	"hilbert-agent": "hilbert-read", "music-restoration": "audio-read",
+	"autoresearcher": "research-read", "armwrestling-world-model": "model-read",
+}
+
+type stagedFleet struct{ home, registry, input, output string }
+
+func (f stagedFleet) dir(project string) string {
+	return filepath.Join(f.home, ".config", "df", "release-bindings", project)
+}
+
+// Generate all ten real enrollment shapes, with disposable repositories and
+// independent service pins. No GitHub credentials or external transports.
+func stagePublicationFleet(t *testing.T) stagedFleet {
+	t.Helper()
+	_, source, home, registry := cutoverFixture(t, true)
+	t.Setenv("HOME", home)
+	f := stagedFleet{home, registry, filepath.Join(home, "stage.json"), filepath.Join(home, "stage.yaml")}
+	cfg := readCutoverFleet(t, source)
+	for i, item := range cfg["projects"].([]any) {
+		p := item.(map[string]any)
+		id := p["project"].(string)
+		action, publish := stagedActions[id]
+		p["publish"], p["publish_locked"], p["local_merge"], p["scope_mode"] = publish, !publish, false, "strict"
+		if !publish {
+			continue
+		}
+		p["release_binding"], p["smoke_cmd"], p["verify_remote"] = fmt.Sprintf("stage-%d", i), action, true
+		switch id {
+		case "darkfactory":
+			p["smoke_timeout_seconds"] = 1
+		case "music-restoration":
+			p["smoke_timeout_seconds"] = 300
+		}
+		repo := filepath.Join(home, p["repo_rel"].(string))
+		base, err := runtime.Git(repo, "rev-parse", "HEAD")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := f.dir(id)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		write := func(path, body string, mode os.FileMode) string {
+			t.Helper()
+			if err := os.WriteFile(path, []byte(body), mode); err != nil {
+				t.Fatal(err)
+			}
+			return fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
+		}
+		pins := map[string]string{"askpass": write(filepath.Join(dir, "askpass"), "#!/bin/sh\necho offline\n", 0700)}
+		for _, stage := range []string{"ci", "deploy", "smoke", "rollback"} {
+			arg := stage
+			if stage == "smoke" {
+				arg = action
+			}
+			script := fmt.Sprintf("#!/bin/sh\n[ $# = 2 ] && [ \"$1\" = %s ] && [ -z \"$PARENT_ONLY\" ] || exit 3\necho \"$2\"\n", arg)
+			pins[stage] = write(filepath.Join(dir, stage), script, 0700)
+		}
+		installed := filepath.Join(home, "installed-"+id)
+		visibility := "public"
+		if id == "armwrestling-world-model" {
+			visibility = "private"
+		}
+		writeCutoverJSON(t, filepath.Join(dir, "binding.json"), map[string]any{
+			"id": p["release_binding"], "project": id, "repo": repo, "owner": "example",
+			"remote": "https://github.com/example/" + id + ".git", "visibility": visibility,
+			"branch": p["branch"], "machine": cfg["machine"], "terminalmachine": "isolated-core",
+			"lastverified": base, "sha256": pins, "artifacts": map[string]string{installed: write(installed, base, 0600)},
+		})
+	}
+	writeCutoverJSON(t, f.input, cfg)
+	mustGenerateFleet(t, "--input", f.input, "--home", home, "--mkdirs", "--output", f.output)
+	return f
+}
+
+func TestFleetPublicationGeneratorRejectsInvalidInput(t *testing.T) {
+	f := stagePublicationFleet(t)
+	previous := readCutoverFile(t, f.output)
+	bad := filepath.Join(f.home, "bad.json")
+	reject := func(t *testing.T, file string) {
+		t.Helper()
+		out, err := runFleetGenerator(t, "--home", f.home, "--input", file, "--output", f.output)
+		if err == nil || !strings.Contains(out, "FATAL:") || strings.Contains(out, "Traceback") || strings.Contains(out, "github.com/") || readCutoverFile(t, f.output) != previous {
+			t.Fatalf("invalid input not rejected atomically: %v %s", err, out)
+		}
+	}
+	for name, change := range map[string]func(map[string]any){
+		"missing binding":      func(p map[string]any) { delete(p, "release_binding") },
+		"path instead of id":   func(p map[string]any) { p["release_binding"] = "../other" },
+		"binding type":         func(p map[string]any) { p["release_binding"] = []string{"x"} },
+		"unknown binding":      func(p map[string]any) { p["release_binding"] = "unapproved" },
+		"wrong action":         func(p map[string]any) { p["smoke_cmd"] = "catalog-read" },
+		"shell":                func(p map[string]any) { p["smoke_cmd"] = "factory-live --extra" },
+		"missing action":       func(p map[string]any) { delete(p, "smoke_cmd") },
+		"missing verification": func(p map[string]any) { delete(p, "verify_remote") },
+		"false verification":   func(p map[string]any) { p["verify_remote"] = false },
+		"nonbool verification": func(p map[string]any) { p["verify_remote"] = 1 },
+		"timeout zero":         func(p map[string]any) { p["smoke_timeout_seconds"] = 0 },
+		"timeout high":         func(p map[string]any) { p["smoke_timeout_seconds"] = 301 },
+		"timeout bool":         func(p map[string]any) { p["smoke_timeout_seconds"] = true },
+		"timeout string":       func(p map[string]any) { p["smoke_timeout_seconds"] = "60" },
+		"scope":                func(p map[string]any) { p["scope_mode"] = "warn" },
+		"missing scope":        func(p map[string]any) { delete(p, "scope_mode") },
+		"locked":               func(p map[string]any) { p["publish_locked"] = true },
+		"merge":                func(p map[string]any) { p["local_merge"] = true },
+		"missing merge":        func(p map[string]any) { delete(p, "local_merge") },
+		"branch":               func(p map[string]any) { p["branch"] = "master" },
+		"direct remote":        func(p map[string]any) { p["native"] = map[string]string{"remote": "origin"} },
+		"direct hook":          func(p map[string]any) { p["hooks"] = map[string]string{"push": "local"} },
+		"override terminal":    func(p map[string]any) { p["terminalmachine"] = "other" },
+		"project alias":        func(p map[string]any) { p["project"] = " darkfactory" },
+		"inactive":             func(p map[string]any) { p["publish"] = false },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := readCutoverFleet(t, f.input)
+			change(cfg["projects"].([]any)[0].(map[string]any))
+			writeCutoverJSON(t, bad, cfg)
+			reject(t, bad)
+		})
+	}
+	for _, key := range []string{"publish", "local_merge", "publish_locked", "hooks", "scope_mode"} {
+		t.Run("locked_"+key, func(t *testing.T) {
+			cfg := readCutoverFleet(t, f.input)
+			p := cfg["projects"].([]any)[1].(map[string]any)
+			p[key] = map[string]any{"publish": true, "local_merge": true, "publish_locked": false, "hooks": map[string]any{}, "scope_mode": "warn"}[key]
+			writeCutoverJSON(t, bad, cfg)
+			reject(t, bad)
+		})
+	}
+	raw := strings.Replace(readCutoverFile(t, f.input), `"publish":true`, `"publish":false,"publish":true`, 1)
+	if err := os.WriteFile(bad, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reject(t, bad)
+}
+
+func TestPublicationPrivatePinsAgreeAtBothLayers(t *testing.T) {
+	f := stagePublicationFleet(t)
+	api := &stagedAPI{t: t}
+	c := f.load(t, api)["armwrestling-world-model"]
+	dir := f.dir(c.Flat.Project)
+	manifest := filepath.Join(dir, "binding.json")
+	original := readCutoverFile(t, manifest)
+	deny := func(t *testing.T) {
+		t.Helper()
+		if out, err := runFleetGenerator(t, "--home", f.home, "--input", f.input, "--validate-only"); err == nil || !strings.Contains(out, "private release binding") || strings.Contains(out, dir) {
+			t.Fatalf("generator: %s %v", out, err)
+		}
+		if _, err := openSite("portfolio", nil, c, f.registry); err != errBinding || api.calls != 0 {
+			t.Fatalf("controller: %v lookups=%d", err, api.calls)
+		}
+	}
+	for field, value := range map[string]any{
+		"project": "agent-catalog", "owner": "other", "repo": f.home, "machine": "other", "terminalmachine": "local",
+		"visibility": "public", "remote": "https://github.com/example/armwrestling-world-model.git.git", "branch": "master",
+		"lastverified": strings.Repeat("0", 40), "artifacts": map[string]string{}, "id": "wrong-id", "extra": "unknown",
+		"sha256": map[string]string{"askpass": strings.Repeat("a", 64)},
+	} {
+		t.Run(field, func(t *testing.T) {
+			var b map[string]any
+			if err := json.Unmarshal([]byte(original), &b); err != nil {
+				t.Fatal(err)
+			}
+			b[field] = value
+			writeCutoverJSON(t, manifest, b)
+			deny(t)
+		})
+	}
+	write := func(path, text string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(manifest, `{"visibility":"public",`+original[1:])
+	deny(t)
+	write(manifest, original)
+	for _, path := range []string{manifest, dir, c.Native.AskPass, c.Hooks["deploy"]} {
+		st, err := os.Stat(path)
+		if err != nil || os.Chmod(path, 0770) != nil {
+			t.Fatal("set unsafe fixture permissions")
+		}
+		deny(t)
+		if err := os.Chmod(path, st.Mode().Perm()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range []string{c.Native.AskPass, c.Hooks["smoke"], filepath.Join(f.home, "installed-"+c.Flat.Project)} {
+		content := readCutoverFile(t, path)
+		write(path, content+"changed")
+		deny(t)
+		write(path, content)
+	}
+	if err := os.Rename(c.Hooks["rollback"], c.Hooks["rollback"]+".other"); err != nil {
+		t.Fatal(err)
+	}
+	deny(t)
+	if err := os.Symlink(c.Hooks["rollback"]+".other", c.Hooks["rollback"]); err != nil {
+		t.Fatal(err)
+	}
+	deny(t)
+}
+
+func TestPublicationSmokeHookTimeout(t *testing.T) {
+	f := stagePublicationFleet(t)
+	api := &stagedAPI{t: t}
+	c := f.load(t, api)["darkfactory"]
+	path := filepath.Join(f.dir("darkfactory"), "binding.json")
+	pin := readCutoverFleet(t, path)
+	body := []byte("#!/bin/sh\nexec sleep 15\n")
+	if err := os.WriteFile(c.Hooks["smoke"], body, 0700); err != nil {
+		t.Fatal(err)
+	}
+	pin["sha256"].(map[string]any)["smoke"] = fmt.Sprintf("%x", sha256.Sum256(body))
+	writeCutoverJSON(t, path, pin)
+	s, err := openSite("portfolio", nil, c, f.registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.lock.Close()
+	start := time.Now()
+	_, err = s.engine.Transport.Step(t.Context(), "smoke", s.engine.LastVerified)
+	if elapsed := time.Since(start); err == nil || elapsed < time.Second || elapsed > 5*time.Second || api.calls != 2 {
+		t.Fatalf("one-second smoke deadline not enforced: %v after %v", err, elapsed)
 	}
 }
 

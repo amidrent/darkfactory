@@ -18,6 +18,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -36,14 +37,19 @@ type Policy struct {
 	PreviewBase     string              `yaml:"preview_base"`
 	Stage3CutoverAt int64               `yaml:"stage3_cutover_at"`
 
-	LocalMerge     bool     `yaml:"local_merge"`
-	Scope          []string `yaml:"-"`
-	Space          string   `yaml:"-"`
-	DefaultProfile string   `yaml:"default_profile"`
-	AgyMode        string   `yaml:"agy_mode"`
-	AgyFallback    bool     `yaml:"agy_fallback"`
-	CodexBackend   string   `yaml:"codex_backend"`
-	Branch         string
+	PublishLocked       bool     `yaml:"publish_locked"`
+	ReleaseBinding      string   `yaml:"release_binding"`
+	SmokeCmd            string   `yaml:"smoke_cmd"`
+	SmokeTimeoutSeconds int      `yaml:"smoke_timeout_seconds"`
+	VerifyRemote        bool     `yaml:"verify_remote"`
+	LocalMerge          bool     `yaml:"local_merge"`
+	Scope               []string `yaml:"-"`
+	Space               string   `yaml:"-"`
+	DefaultProfile      string   `yaml:"default_profile"`
+	AgyMode             string   `yaml:"agy_mode"`
+	AgyFallback         bool     `yaml:"agy_fallback"`
+	CodexBackend        string   `yaml:"codex_backend"`
+	Branch              string
 
 	CallCosts                                                             map[string]int
 	Project, Repo, Home, Root, Machine, LastVerified, KillFile, QuotaFile string
@@ -147,9 +153,86 @@ func CanExecuteCodeTask(s book.State, t book.Task, cutoverAt int64) bool {
 func (e *Engine) isPostCutover(t book.Task) bool {
 	return t.Stage3Required || (e.Stage3CutoverAt > 0 && t.Created >= e.Stage3CutoverAt)
 }
+
+var (
+	bindingID    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+	coreName     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$`)
+	smokeActions = map[string]string{
+		"darkfactory": "factory-live", "agent-catalog": "catalog-read",
+		"bsu-cabinet-skill": "cabinet-read", "lh-interview-coach": "coach-read",
+		"hilbert-agent": "hilbert-read", "music-restoration": "audio-read",
+		"autoresearcher": "research-read", "armwrestling-world-model": "model-read",
+	}
+	errPublication = fault.New("PROJECT_PUBLISH", "Use a strict, unlocked native enrollment with a pinned baseline, smoke action and verified remote")
+)
+
+func (p Policy) PrivateOnly() bool {
+	return p.Project == "personal-intel" || p.Project == "optimization" || p.Project == "moml-course"
+}
+
+func (p Policy) IsolatedCore(machine string) bool {
+	return coreName.MatchString(p.Machine) && coreName.MatchString(machine) &&
+		!strings.EqualFold(machine, p.Machine) && !strings.EqualFold(machine, "local") && !strings.EqualFold(machine, "localhost")
+}
+
+// ValidatePublication has no side effects. Apply it both before resolving any
+// private tools and at engine admission, independently of the YAML decoder.
+func (p Policy) ValidatePublication() error {
+	if p.LocalMerge && (p.PublishLocked || !release.Allowed(p.Project)) {
+		return fault.New("PROJECT_LOCAL_MERGE", "Local merge is forbidden for locked or unenrolled projects")
+	}
+	if p.PrivateOnly() && !p.PublishLocked || p.PublishLocked && (p.Publish || p.ScopeMode != "strict") {
+		return errPublication
+	}
+	if !p.Publish {
+		if p.ReleaseBinding != "" || p.SmokeCmd != "" || p.SmokeTimeoutSeconds != 0 || p.VerifyRemote {
+			return errPublication
+		}
+		return nil
+	}
+	branch := "main"
+	if p.Project == "music-restoration" {
+		branch = "master"
+	}
+	if !release.Allowed(p.Project) || p.LocalMerge || p.ScopeMode != "strict" || p.Branch != branch ||
+		!release.SHA.MatchString(p.LastVerified) || !bindingID.MatchString(p.ReleaseBinding) || !p.VerifyRemote ||
+		p.SmokeCmd == "" || p.SmokeCmd != smokeActions[p.Project] || p.SmokeTimeoutSeconds < 1 || p.SmokeTimeoutSeconds > 300 {
+		return errPublication
+	}
+	return nil
+}
+
+func (e *Engine) validatePublication() error {
+	p := e.Policy
+	if p.Publish {
+		switch tr := e.Transport.(type) {
+		case release.Pipeline:
+			g, ok := e.Adapter.(runtime.Gateway)
+			if !ok || g.ExternalIsolation || g.Interactive == nil || !p.IsolatedCore(g.Interactive.Machine) ||
+				tr.Native != (release.Native{Remote: tr.Binding.Remote, AskPass: tr.AskPass}) ||
+				!filepath.IsAbs(tr.AskPass) || filepath.Clean(tr.AskPass) != tr.AskPass || strings.HasPrefix(tr.AskPass, p.Repo+"/") ||
+				tr.BindPublication(p.Project, p.Repo, p.Branch) == nil {
+				return errPublication
+			}
+			for _, machine := range g.Interactive.Machines {
+				if machine != g.Interactive.Machine {
+					return errPublication
+				}
+			}
+		case interface{ publicationPolicy(Policy) Policy }:
+			// Only package-local, in-process transports can supply their own
+			// enrollment. A generic stage hook cannot opt into publication.
+			p = tr.publicationPolicy(p)
+		default:
+			return errPublication
+		}
+	}
+	return p.ValidatePublication()
+}
+
 func (e *Engine) Validate() error {
-	if e.LocalMerge && !release.Allowed(e.Project) {
-		return fault.New("PROJECT_LOCAL_MERGE", "Local merge is forbidden for strictly private projects")
+	if err := e.validatePublication(); err != nil {
+		return err
 	}
 	if (len(e.Files) == 0) == (e.L1Cmd == "") {
 		return fault.New("L1_CONFIG", "Configure either files or l1_cmd for the project")
@@ -190,9 +273,6 @@ func (e *Engine) Validate() error {
 	}
 	if len(e.Seats) == 0 || e.Adapter == nil || e.CapMicro < 0 || e.Limits.Slots < 1 || e.Limits.SlotMiB < 1 || e.Project == "" || e.Machine == "" {
 		return fault.New("PROJECT_POLICY", "Check project, machine, seats, runner, cost cap, slots and memory per slot")
-	}
-	if e.Publish && (!release.Allowed(e.Project) || e.Transport == nil || !release.SHA.MatchString(e.LastVerified)) {
-		return fault.New("PROJECT_PUBLISH", "Publication requires an authorized project, transport and lastverified full SHA")
 	}
 	for role, providers := range e.RoleProviders {
 		if len(providers) == 0 {
@@ -764,7 +844,7 @@ func (a *attempt) callWithOpts(ctx context.Context, opts callOpts) (book.Run, ru
 			effort = spec.WorkerEffort
 		}
 		scopeMode := a.ScopeMode
-		if spec.StrictScope || len(a.t.AllowedPaths) > 0 {
+		if a.Publish || a.PublishLocked || spec.StrictScope || len(a.t.AllowedPaths) > 0 {
 			scopeMode = "strict"
 		}
 		job := runtime.Job{

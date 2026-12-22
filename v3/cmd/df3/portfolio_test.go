@@ -6,10 +6,14 @@ import (
 	"df3/internal/book"
 	"df3/internal/engine"
 	"df3/internal/fault"
+	"df3/internal/release"
 	"df3/internal/runtime"
 	"df3/internal/telemetry"
 	"encoding/json"
 	"fmt"
+	"io"
+	"maps"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -125,6 +129,293 @@ func TestManifestForms(t *testing.T) {
 	}
 	if readPolicy(file, new(manifest)) == nil {
 		t.Fatal("shared policy")
+	}
+}
+
+// The controller constructs the actual HTTPS request. No test dials a remote.
+type stagedAPI struct {
+	t     *testing.T
+	calls int
+	fail  string
+}
+
+func (a *stagedAPI) RoundTrip(req *http.Request) (*http.Response, error) {
+	a.t.Helper()
+	a.calls++
+	id := strings.TrimPrefix(req.URL.Path, "/repos/example/")
+	private := id == "armwrestling-world-model"
+	if req.Method != "GET" || req.URL.String() != "https://api.github.com/repos/example/"+id || stagedActions[id] == "" || (req.Header.Get("Authorization") != "") != private {
+		a.t.Fatal("unexpected repository metadata request")
+	}
+	name, visibility := "example/"+id, "public"
+	if private {
+		visibility = "private"
+	}
+	remote := "https://github.com/" + name + ".git"
+	res := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header)}
+	switch a.fail {
+	case "visibility":
+		visibility, private = "public", false
+	case "identity":
+		name = "other/" + id
+	case "inconsistent":
+		private = !private
+	case "remote":
+		remote = "https://github.com/other/" + id + ".git"
+	case "redirect":
+		res.StatusCode = http.StatusMovedPermanently
+		res.Header.Set("Location", "https://example.invalid/")
+	case "outage":
+		return nil, book.ErrDenied
+	}
+	body := fmt.Sprintf(`{"full_name":%q,"clone_url":%q,"visibility":%q,"private":%t}`, name, remote, visibility, private)
+	if a.fail == "duplicate" {
+		body = `{"visibility":"public",` + body[1:]
+	}
+	res.Body = io.NopCloser(strings.NewReader(body))
+	return res, nil
+}
+
+func (f stagedFleet) load(t *testing.T, api *stagedAPI) map[string]enrollment {
+	t.Helper()
+	var m manifest
+	if err := readPolicy(f.output, &m); err != nil {
+		t.Fatal(err)
+	}
+	result := map[string]enrollment{}
+	for _, c := range m.Projects {
+		c.Flat.Limits.Slots, c.Flat.Limits.SlotMiB = m.Slots, m.SlotMiB
+		c.remoteAPI = api
+		result[c.Flat.Project] = c
+	}
+	if len(result) != 10 {
+		t.Fatalf("got %d projects", len(result))
+	}
+	return result
+}
+
+func TestPublicationFleetOpenSiteAndEnroll(t *testing.T) {
+	f := stagePublicationFleet(t)
+	t.Setenv("PARENT_ONLY", "not-for-hooks")
+	api := &stagedAPI{t: t}
+	projects := f.load(t, api)
+	b, err := book.Open(filepath.Join(f.home, "book", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	var sites []*site
+	for id, c := range projects {
+		action, publishing := stagedActions[id]
+		c.Policy = c.policy() // portfolio's effective policy, including fleet limits
+		s, err := openSite("portfolio", b, c, f.registry)
+		if err != nil {
+			t.Fatalf("openSite(%s): %v", id, err)
+		}
+		defer s.lock.Close()
+		sites = append(sites, s)
+		e := s.engine
+		if s.project.Push != publishing || e.Publish != publishing || e.LocalMerge || e.PublishLocked == publishing || e.ScopeMode != "strict" {
+			t.Fatalf("wrong effective policy for %s", id)
+		}
+		if !publishing {
+			if e.Transport != nil || !e.PrivateOnly() || e.ReleaseBinding != "" || c.Native != nil || c.Hooks != nil {
+				t.Fatal("local-only enrollment gained a release path")
+			}
+			continue
+		}
+		timeout := 60
+		if id == "darkfactory" {
+			timeout = 1
+		} else if id == "music-restoration" {
+			timeout = 300
+		}
+		base, err := runtime.Git(e.Repo, "rev-parse", "HEAD")
+		pipeline, ok := e.Transport.(release.Pipeline)
+		if err != nil || !ok || !pipeline.Valid() || pipeline.Binding.Remote != "https://github.com/example/"+id+".git" ||
+			e.LastVerified != base || e.SmokeCmd != action || e.SmokeTimeoutSeconds != timeout || !e.VerifyRemote ||
+			e.Adapter.(runtime.Gateway).Interactive.Machine != "isolated-core" || len(c.Hooks) != 4 || c.Hooks["push"] != "" {
+			t.Fatalf("missing native bindings for %s", id)
+		}
+		if _, err := openSite("portfolio", b, c, f.registry); err == nil || !strings.HasPrefix(fault.Text(err, ""), "PROJECT_LOCK · ") {
+			t.Fatalf("second owner for %s: %v", id, err)
+		}
+	}
+	if api.calls != 8 {
+		t.Fatalf("remote preflights=%d, want only the eight publishers", api.calls)
+	}
+	if err := enroll(b, sites); err != nil {
+		t.Fatal(err)
+	}
+	state, err := b.View(0)
+	if err != nil || state.Seq != 1 || len(state.Projects) != 10 {
+		t.Fatal("initial enrollment was not atomic", err)
+	}
+	for _, s := range sites {
+		if state.Projects[s.project.ID] != s.project {
+			t.Fatal("project lost on enrollment")
+		}
+		if !s.project.Push {
+			continue
+		}
+		sha := s.engine.LastVerified
+		for _, stage := range []string{"ci", "deploy", "smoke", "rollback"} {
+			if got, err := s.engine.Transport.Step(t.Context(), stage, sha); err != nil || got != sha {
+				t.Fatalf("%s %s: %v", s.project.ID, stage, err)
+			}
+		}
+	}
+	if api.calls != 8*5 {
+		t.Fatal("release stages did not re-observe visibility")
+	}
+	if err := b.Change(0, "prior", func(x *book.Tx) error {
+		v := x.Projects[sites[0].project.ID]
+		v.Channel, v.Base = "prior", "main"
+		x.Put(v)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		if err := enroll(b, sites); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := b.Count(); err != nil || n != 2 {
+		t.Fatal("unchanged enrollment grew Book", n, err)
+	}
+	sites[0].project.Slots++
+	if err := enroll(b, sites); err != nil {
+		t.Fatal(err)
+	}
+	state, err = b.View(0)
+	v := state.Projects[sites[0].project.ID]
+	if err != nil || state.Seq != 3 || v.Channel != "prior" || v.Base != "main" || v.Slots != sites[0].project.Slots {
+		t.Fatal("changed project or existing metadata lost", err)
+	}
+	sites[0].project.Space = "changed"
+	if err := enroll(b, sites); err == nil {
+		t.Fatal("space drift suppressed as identical")
+	}
+}
+
+func TestPublicationOpenSiteRejectsOverrides(t *testing.T) {
+	f := stagePublicationFleet(t)
+	api := &stagedAPI{t: t}
+	projects := f.load(t, api)
+	base := projects["darkfactory"]
+	for name, mutate := range map[string]func(*enrollment){
+		"missing native":     func(c *enrollment) { c.Native = nil },
+		"external isolation": func(c *enrollment) { c.ExternalIsolation = true },
+		"custom runner":      func(c *enrollment) { c.Runner = "/usr/bin/true" },
+		"missing terminal":   func(c *enrollment) { c.TerminalMachine = "" },
+		"wrong terminal":     func(c *enrollment) { c.TerminalMachine = "other" },
+		"local terminal":     func(c *enrollment) { c.TerminalMachine = c.Flat.Machine },
+		"empty seat":         func(c *enrollment) { c.TerminalMachines = map[string]string{"pi": ""} },
+		"wrong seat":         func(c *enrollment) { c.TerminalMachines = map[string]string{"agy": "other"} },
+		"wrong machine":      func(c *enrollment) { c.Flat.Machine = "other" },
+		"alternate owner":    func(c *enrollment) { c.Native.Remote = "https://github.com/other/darkfactory.git" },
+		"unbound askpass":    func(c *enrollment) { c.Native.AskPass = "/usr/bin/true" },
+		"repo hook":          func(c *enrollment) { c.Hooks["deploy"] = filepath.Join(c.Flat.Repo, "deploy") },
+		"push hook":          func(c *enrollment) { c.Hooks["push"] = c.Hooks["ci"] },
+		"missing hook":       func(c *enrollment) { delete(c.Hooks, "rollback") },
+		"swapped hooks":      func(c *enrollment) { c.Hooks["ci"] = c.Hooks["smoke"] },
+		"health fallback":    func(c *enrollment) { c.Native.HealthURL = "http://localhost/" },
+		"cloud fallback":     func(c *enrollment) { c.Native.CloudProject, c.Native.Trigger = "cloud", "trigger" },
+		"changed baseline":   func(c *enrollment) { c.Flat.LastVerified = strings.Repeat("b", 40) },
+		"warn":               func(c *enrollment) { c.Flat.ScopeMode = "warn" },
+		"locked":             func(c *enrollment) { c.Flat.PublishLocked = true },
+		"locked shadow":      func(c *enrollment) { c.Policy = c.Flat; c.Flat.PublishLocked = true },
+		"local merge":        func(c *enrollment) { c.Flat.LocalMerge = true },
+		"unlisted":           func(c *enrollment) { c.Flat.Project = "demo" },
+		"unverified":         func(c *enrollment) { c.Flat.VerifyRemote = false },
+		"tool mount":         func(c *enrollment) { c.Tools = f.dir(c.Flat.Project) },
+		"private native":     func(c *enrollment) { *c = projects["personal-intel"]; c.Native = base.Native },
+		"private hooks":      func(c *enrollment) { *c = projects["optimization"]; c.Hooks = base.Hooks },
+		"private unlock":     func(c *enrollment) { *c = projects["optimization"]; c.Flat.PublishLocked = false },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, native := base, *base.Native
+			c.Native, c.Hooks = &native, maps.Clone(base.Hooks)
+			mutate(&c)
+			if s, err := openSite("portfolio", nil, c, f.registry); s != nil || err == nil || api.calls != 0 {
+				t.Fatalf("static denial reached work: %v calls=%d", err, api.calls)
+			}
+		})
+	}
+	model := projects["armwrestling-world-model"]
+	for _, reason := range []string{"visibility", "identity", "inconsistent", "remote", "redirect", "duplicate", "outage"} {
+		t.Run(reason, func(t *testing.T) {
+			api.calls, api.fail = 0, reason
+			_, err := openSite("portfolio", nil, model, f.registry)
+			if err == nil || !strings.HasPrefix(fault.Text(err, ""), "RELEASE_REMOTE · ") || api.calls != 1 {
+				t.Fatalf("expected one failed observation, got %v calls=%d", err, api.calls)
+			}
+		})
+	}
+	api.fail = ""
+	s, err := openSite("portfolio", nil, model, f.registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.lock.Close()
+	api.fail = "visibility"
+	if _, err := s.engine.Transport.Step(t.Context(), "rollback", s.engine.LastVerified); err == nil {
+		t.Fatal("stale private visibility authorized rollback")
+	}
+	api.fail, api.calls = "", 0
+	if err := os.WriteFile(model.Hooks["smoke"], []byte("#!/bin/sh\necho \"$2\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.engine.Transport.Step(t.Context(), "smoke", s.engine.LastVerified); err == nil || api.calls != 0 {
+		t.Fatal("tool drift reached transport")
+	}
+}
+
+func TestPublicationYAMLKnownFields(t *testing.T) {
+	f := stagePublicationFleet(t)
+	original := readCutoverFile(t, f.output)
+	parse := func(raw string) (manifest, error) {
+		t.Helper()
+		if err := os.WriteFile(f.output, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var m manifest
+		err := readPolicy(f.output, &m)
+		return m, err
+	}
+	for _, tc := range [][2]string{
+		{"smoke_timeout_seconds: 1\n", "smoke_timeout_seconds: 1.2\n"},
+		{"smoke_timeout_seconds: 1\n", "smoke_timeout_seconds: 0\n"},
+		{"smoke_timeout_seconds: 1\n", "smoke_timeout_seconds: null\n"},
+		{"verify_remote: true", "verify_remote: yes"},
+		{"verify_remote: true", "verify_remote: true\n    verify_remote: false"},
+		{"verify_remote: true", "observe_remote: true"},
+		{"publish_locked: false", "publish_locked: true"},
+		{"publish_locked: true", "publish_locked: false"},
+		{"local_merge: false", ""},
+		{`scope_mode: "strict"`, `scope_mode: "warn"`},
+		{`"factory-live"`, `"factory-live; echo"`},
+		{`"stage-2"`, `"stage-0"`},
+		{`"askpass":`, `"health_url": "", "askpass":`},
+		{`"deploy":`, `"push":`},
+		{`"rollback":`, `"rollback": "x", "rollback":`},
+		{`"remote":`, `"visibility": "private", "remote":`},
+		{"publish: true", "publish: true\n    policy: {project: darkfactory, publish_locked: true}"},
+		{"publish: true", "<<: {publish: true}"},
+	} {
+		bad := strings.Replace(original, tc[0], tc[1], 1)
+		if _, err := parse(bad); bad == original || err == nil {
+			t.Errorf("ambiguous or incomplete YAML accepted: %q → %q", tc[0], tc[1])
+		}
+	}
+	m, err := parse(strings.Replace(original, "    smoke_timeout_seconds: 1\n", "", 1))
+	if err != nil || m.Projects[0].policy().SmokeTimeoutSeconds != 60 {
+		t.Fatal("missing timeout must default to 60", err)
+	}
+	m, err = parse("projects:\n  - project: optimization\n    scope_mode: warn\n    publish: false\n  - policy: {project: legacy, scope_mode: warn}\n")
+	if err != nil || !m.Projects[0].policy().PublishLocked || m.Projects[0].policy().ScopeMode != "strict" || m.Projects[1].policy().ScopeMode != "warn" {
+		t.Fatal("legacy non-publishing enrollment not preserved", err)
 	}
 }
 

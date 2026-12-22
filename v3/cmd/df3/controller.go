@@ -3,22 +3,27 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"df3/internal/book"
 	"df3/internal/engine"
 	"df3/internal/fault"
 	"df3/internal/release"
 	"df3/internal/runtime"
+	"df3/internal/strict"
 	"df3/internal/telegram"
 	"df3/internal/telemetry"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"gopkg.in/yaml.v3"
 	"io"
 	"maps"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -43,21 +48,245 @@ type enrollment struct {
 	Hooks                                  map[string]string
 	Forum                                  telegram.Config
 	ASR                                    string
+	remoteAPI                              http.RoundTripper // never supplied by YAML
 }
+
+var (
+	errBinding    = fault.New("RELEASE_BINDING", "Check the service-owned release binding, baseline, isolated Core and pinned tools")
+	releaseStages = []string{"ci", "deploy", "smoke", "rollback"}
+)
+
+// This manifest is independent of both enrollment YAML and checkout config.
+// Only the allowlisted project selects a directory; the opaque ID is compared
+// as data. Never mount this directory into a worker or the L1 tools sandbox.
+type releaseBinding struct {
+	ID, Project, Repo, Owner, Remote, Visibility, Branch, Machine, TerminalMachine, LastVerified string
+	SHA256, Artifacts                                                                            map[string]string
+}
+
 type hooks struct {
-	repo     string
-	commands map[string]string
+	dir, action string
+	timeout     time.Duration
+	binding     releaseBinding
+	manifest    [sha256.Size]byte
+	api         http.RoundTripper
+}
+
+func releasePath(path string, mode os.FileMode) bool {
+	st, err := os.Lstat(path)
+	if err != nil || st.Mode() != mode {
+		return false
+	}
+	stat, ok := st.Sys().(*syscall.Stat_t)
+	real, err := filepath.EvalSymlinks(path)
+	return ok && stat.Uid == uint32(os.Geteuid()) && (st.IsDir() || stat.Nlink == 1) &&
+		err == nil && filepath.IsAbs(path) && real == path
+}
+
+func fileDigestMatches(path, digest string) bool {
+	st, err := os.Lstat(path)
+	if err != nil || !st.Mode().IsRegular() {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	h := sha256.New()
+	_, err = io.Copy(h, f)
+	return err == nil && fmt.Sprintf("%x", h.Sum(nil)) == digest
+}
+
+func (h hooks) readBinding() ([]byte, error) {
+	path := filepath.Join(h.dir, "binding.json")
+	root := filepath.Dir(h.dir)
+	for _, parent := range []string{filepath.Dir(root), filepath.Dir(filepath.Dir(root))} {
+		st, err := os.Lstat(parent)
+		if err != nil || !st.IsDir() || st.Mode().Perm()&0022 != 0 || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+			return nil, errBinding
+		}
+	}
+	if !releasePath(root, os.ModeDir|0700) || !releasePath(h.dir, os.ModeDir|0700) || !releasePath(path, 0600) {
+		return nil, errBinding
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, errBinding
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 65537))
+	if err != nil || len(data) > 65536 {
+		return nil, errBinding
+	}
+	return data, nil
+}
+
+func (h hooks) pinned() bool {
+	data, err := h.readBinding()
+	if err != nil || sha256.Sum256(data) != h.manifest {
+		return false
+	}
+	for name, digest := range h.binding.SHA256 {
+		path := filepath.Join(h.dir, name)
+		if !releasePath(path, 0700) || !fileDigestMatches(path, digest) {
+			return false
+		}
+	}
+	return true
+}
+
+func under(dir, path string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && filepath.IsLocal(rel)
+}
+
+func (c enrollment) pipeline(p engine.Policy) (release.Pipeline, error) {
+	var denied release.Pipeline
+	if !p.Publish || p.ValidatePublication() != nil || c.ExternalIsolation || c.Native == nil || !p.IsolatedCore(c.TerminalMachine) {
+		return denied, errBinding
+	}
+	for provider, machine := range c.TerminalMachines {
+		if machine != c.TerminalMachine || !slices.ContainsFunc(p.Seats, func(s runtime.Seat) bool { return s.Provider == provider }) {
+			return denied, errBinding
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(home) {
+		return denied, errBinding
+	}
+	root := filepath.Join(home, ".config", "df", "release-bindings")
+	for _, path := range []string{p.Repo, p.Root, p.Home, p.Artifacts, c.Tools, c.Spool, c.TerminalRoot} {
+		if path == "" {
+			continue
+		}
+		if under(path, root) || under(root, path) {
+			return denied, errBinding
+		}
+		if real, err := filepath.EvalSymlinks(path); err == nil && real != path {
+			return denied, errBinding
+		}
+	}
+	h := hooks{dir: filepath.Join(root, p.Project), action: p.SmokeCmd, timeout: time.Duration(p.SmokeTimeoutSeconds) * time.Second, api: c.remoteAPI}
+	data, err := h.readBinding()
+	if err != nil {
+		return denied, errBinding
+	}
+	keys := []string{"id", "project", "repo", "owner", "remote", "visibility", "branch", "machine", "terminalmachine", "lastverified", "sha256", "artifacts"}
+	obj, ok := strict.Object(data)
+	if !ok || len(obj) != len(keys) || slices.ContainsFunc(keys, func(k string) bool { return obj[k] == nil }) || json.Unmarshal(data, &h.binding) != nil {
+		return denied, errBinding
+	}
+	b := h.binding
+	h.manifest = sha256.Sum256(data)
+	if b.ID != p.ReleaseBinding || b.Project != p.Project || b.Repo != p.Repo || b.Branch != p.Branch ||
+		b.Machine != p.Machine || b.TerminalMachine != c.TerminalMachine || b.LastVerified != p.LastVerified ||
+		b.Remote != "https://github.com/"+b.Owner+"/"+p.Project+".git" || len(b.Artifacts) == 0 ||
+		*c.Native != (release.Native{Remote: b.Remote, AskPass: filepath.Join(h.dir, "askpass")}) ||
+		len(c.Hooks) != len(releaseStages) || len(b.SHA256) != len(releaseStages)+1 || b.SHA256["askpass"] == "" {
+		return denied, errBinding
+	}
+	for _, stage := range releaseStages {
+		if c.Hooks[stage] != filepath.Join(h.dir, stage) || b.SHA256[stage] == "" {
+			return denied, errBinding
+		}
+	}
+	pipeline := release.Pipeline{Branch: p.Branch, Native: *c.Native, Project: p.Project, Repo: p.Repo, Fallback: h,
+		Binding: release.RemoteBinding{Remote: b.Remote, Visibility: b.Visibility}, ObserveRemote: h.observe}
+	if !pipeline.Valid() || !h.pinned() {
+		return denied, errBinding
+	}
+	for path, digest := range b.Artifacts {
+		real, err := filepath.EvalSymlinks(path)
+		if err != nil || !filepath.IsAbs(path) || real != path || under(p.Repo, path) || under(root, path) || !fileDigestMatches(path, digest) {
+			return denied, errBinding
+		}
+	}
+	return pipeline, nil
+}
+
+// Bound stdout even for a malfunctioning helper. Neither stream is logged.
+type releaseOutput struct{ data bytes.Buffer }
+
+func (out *releaseOutput) Write(p []byte) (int, error) {
+	if out.data.Len()+len(p) > 65536 {
+		return 0, book.ErrDenied
+	}
+	return out.data.Write(p)
+}
+
+func (h hooks) run(ctx context.Context, name string, args ...string) (string, error) {
+	var out releaseOutput
+	cmd := exec.CommandContext(ctx, filepath.Join(h.dir, name), args...)
+	cmd.Dir, cmd.Env = h.dir, []string{"PATH=/usr/bin:/bin"}
+	cmd.Stdout, cmd.WaitDelay = &out, time.Second
+	if cmd.Run() != nil || ctx.Err() != nil {
+		return "", book.ErrDenied
+	}
+	return strings.TrimSuffix(out.data.String(), "\n"), nil
 }
 
 func (h hooks) Step(ctx context.Context, stage, sha string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	if !slices.Contains(releaseStages, stage) || !release.SHA.MatchString(sha) || !h.pinned() {
+		return "", book.ErrDenied
+	}
+	action, timeout := stage, 15*time.Minute
+	if stage == "smoke" {
+		action, timeout = h.action, h.timeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	c := exec.CommandContext(ctx, h.commands[stage], stage, sha)
-	c.Dir = h.repo
-	c.Env = []string{"PATH=/usr/bin:/bin"}
-	out, e := c.Output()
-	return strings.TrimSpace(string(out)), e
+	got, err := h.run(ctx, stage, action, sha)
+	if err != nil || got != sha {
+		return "", book.ErrDenied
+	}
+	return sha, nil
 }
+
+// Observe GitHub directly, never an origin alias, cached assertion or redirect.
+// Pipeline calls this again before the merge, push, every hook and rollback.
+func (h hooks) observe(parent context.Context, remote string) (release.RemoteBinding, error) {
+	var denied release.RemoteBinding
+	if remote != h.binding.Remote || parent.Err() != nil || !h.pinned() {
+		return denied, errBinding
+	}
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+	name := h.binding.Owner + "/" + h.binding.Project
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/repos/"+name, nil)
+	if err != nil {
+		return denied, errBinding
+	}
+	if h.binding.Visibility == "private" {
+		password, err := h.run(ctx, "askpass", "Password for 'https://github.com': ")
+		if err != nil || password == "" || strings.ContainsAny(password, " \t\r\n") {
+			return denied, errBinding
+		}
+		req.Header.Set("Authorization", "Bearer "+password)
+	}
+	client := http.Client{Transport: h.api, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	if client.Transport == nil {
+		client.Transport = &http.Transport{DisableKeepAlives: true}
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return denied, errBinding
+	}
+	defer res.Body.Close()
+	var observed struct {
+		Name       string `json:"full_name"`
+		Remote     string `json:"clone_url"`
+		Visibility string `json:"visibility"`
+		Private    *bool  `json:"private"`
+	}
+	if res.StatusCode != http.StatusOK || strict.Read(res.Body, 128<<10, &observed) != nil || observed.Name != name ||
+		observed.Remote != remote || observed.Visibility != h.binding.Visibility || observed.Private == nil ||
+		*observed.Private != (observed.Visibility == "private") || !h.pinned() {
+		return denied, errBinding
+	}
+	return release.RemoteBinding{Remote: observed.Remote, Visibility: observed.Visibility}, nil
+}
+
 func trusted(path string) bool {
 	st, e := os.Lstat(path)
 	real, resolveErr := filepath.EvalSymlinks(path)
@@ -82,11 +311,114 @@ func readPolicy(path string, to any) error {
 	}
 	d := yaml.NewDecoder(bytes.NewReader(data))
 	d.KnownFields(true)
-	if e = d.Decode(to); e != nil || d.Decode(new(any)) != io.EOF {
+	if e = d.Decode(to); e != nil || d.Decode(new(any)) != io.EOF || !publicationFields(data, to) {
 		return fault.New("POLICY_YAML", "Expected one YAML document with known keys and correct types. Check the cutover example")
 	}
 	return nil
 }
+
+// KnownFields rejects unknown keys but yaml.v3 also accepts legacy booleans,
+// merges and float-to-int conversions. Distinguish omissions from explicit
+// zero/false at the trust boundary, including old local-only enrollments.
+func publicationFields(data []byte, to any) bool {
+	var doc yaml.Node
+	if yaml.Unmarshal(data, &doc) != nil || len(doc.Content) != 1 {
+		return false
+	}
+	fields := func(n *yaml.Node) map[string]*yaml.Node {
+		m := map[string]*yaml.Node{}
+		if n != nil && n.Kind == yaml.MappingNode {
+			for i := 0; i < len(n.Content); i += 2 {
+				m[n.Content[i].Value] = n.Content[i+1]
+			}
+		}
+		return m
+	}
+	fleet, isFleet := to.(*manifest)
+	planOnly := isFleet && fleet.Slots == 0 && fleet.SlotMiB == 0
+	seenBindings := map[string]bool{}
+	check := func(n *yaml.Node, c *enrollment) bool {
+		m := fields(n)
+		if n.Kind != yaml.MappingNode || m["<<"] != nil {
+			return false
+		}
+		if v := m["native"]; v != nil {
+			native := fields(v)
+			if len(native) != 2 || native["remote"] == nil || native["askpass"] == nil {
+				return false
+			}
+		}
+		if v := m["hooks"]; v != nil {
+			if v.Kind != yaml.MappingNode || len(c.Hooks) != len(releaseStages) || fields(v)["<<"] != nil ||
+				slices.ContainsFunc(releaseStages, func(stage string) bool { return c.Hooks[stage] == "" }) {
+				return false
+			}
+		}
+		p := &c.Flat
+		if policy := m["policy"]; policy != nil {
+			for _, key := range []string{"project", "publish", "publish_locked", "local_merge", "release_binding", "verify_remote", "smoke_cmd", "smoke_timeout_seconds", "lastverified"} {
+				if m[key] != nil {
+					return false
+				}
+			}
+			p, m = &c.Policy, fields(policy)
+			if policy.Kind != yaml.MappingNode || m["<<"] != nil {
+				return false
+			}
+		}
+		for _, key := range []string{"publish", "publish_locked", "local_merge", "verify_remote"} {
+			if v := m[key]; v != nil && (v.ShortTag() != "!!bool" || v.Value != "true" && v.Value != "false") {
+				return false
+			}
+		}
+		if v := m["smoke_timeout_seconds"]; v != nil {
+			if v.ShortTag() != "!!int" || v.Value != strconv.Itoa(p.SmokeTimeoutSeconds) || p.SmokeTimeoutSeconds < 1 || p.SmokeTimeoutSeconds > 300 {
+				return false
+			}
+		} else if p.Publish {
+			p.SmokeTimeoutSeconds = 60
+		}
+		if p.PrivateOnly() && m["publish_locked"] == nil && !p.Publish && !p.LocalMerge {
+			p.PublishLocked, p.ScopeMode = true, "strict"
+			if c.Flat.ScopeMode == "warn" {
+				c.Flat.ScopeMode = "strict"
+			}
+		}
+		bound := m["release_binding"] != nil || m["verify_remote"] != nil || m["smoke_cmd"] != nil ||
+			m["smoke_timeout_seconds"] != nil || c.Native != nil || c.Hooks != nil
+		if !p.Publish {
+			return !bound && c.policy().ValidatePublication() == nil
+		}
+		// The plan parser also consumes minimal manifests without a site.
+		// These have no executable enrollment and cannot pass openSite.
+		if planOnly && !bound && !p.PrivateOnly() && m["publish_locked"] == nil && m["local_merge"] == nil && p.Machine == "" && c.Spool == "" {
+			return true
+		}
+		if c.policy().ValidatePublication() != nil || m["local_merge"] == nil || m["release_binding"] == nil ||
+			m["release_binding"].ShortTag() != "!!str" || seenBindings[p.ReleaseBinding] || c.Native == nil || c.Hooks == nil {
+			return false
+		}
+		seenBindings[p.ReleaseBinding] = true
+		return true
+	}
+	root := doc.Content[0]
+	switch v := to.(type) {
+	case *enrollment:
+		return check(root, v)
+	case *manifest:
+		projects := fields(root)["projects"]
+		if fields(root)["<<"] != nil || projects == nil || projects.Kind != yaml.SequenceNode || len(projects.Content) != len(v.Projects) {
+			return false
+		}
+		for i, n := range projects.Content {
+			if !check(n, &v.Projects[i]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (c enrollment) policy() engine.Policy {
 	p := c.Policy
 	if p.Project == "" {
@@ -164,6 +496,23 @@ func openSite(mode string, b *book.Book, c enrollment, docs string) (*site, erro
 	if p.Publish && !release.Allowed(p.Project) {
 		return nil, fault.New("PRIVATE_RELEASE", "Publication is permanently disabled for this project")
 	}
+	if err := p.ValidatePublication(); err != nil {
+		return nil, err
+	}
+	if c.Flat.PublishLocked && !p.PublishLocked || c.Flat.Publish && !p.Publish || c.Flat.LocalMerge && !p.LocalMerge ||
+		!p.Publish && (c.Native != nil || c.Hooks != nil) {
+		return nil, errBinding
+	}
+	var transport release.Transport
+	var observe func(context.Context) bool
+	if p.Publish {
+		pipeline, err := c.pipeline(p)
+		if err != nil {
+			return nil, err
+		}
+		transport = pipeline
+		observe = pipeline.BindPublication(p.Project, p.Repo, p.Branch)
+	}
 	if c.Name == "" {
 		c.Name = p.Project
 	}
@@ -190,7 +539,7 @@ func openSite(mode string, b *book.Book, c enrollment, docs string) (*site, erro
 		c.Runner = "interactive"
 	}
 	interactive := c.Runner == "interactive"
-	if !interactive && (c.TerminalRoot != "" || c.TerminalMachine != "") {
+	if !interactive && (p.Publish || c.TerminalRoot != "" || c.TerminalMachine != "") {
 		return nil, fault.New("CLI_MODE", "Terminal paths and machines require runner interactive")
 	}
 	if c.Runner == "builtin" || interactive {
@@ -232,29 +581,6 @@ func openSite(mode string, b *book.Book, c enrollment, docs string) (*site, erro
 		st, e := os.Lstat(c.Socket)
 		if e != nil || !filepath.IsAbs(c.Socket) || st.Mode()&os.ModeSocket == 0 {
 			return nil, fault.New("BROKER_SOCKET", "Point socket to an existing absolute Unix socket")
-		}
-	}
-	var transport release.Transport = hooks{p.Repo, c.Hooks}
-	if p.Publish {
-		stages := []string{"push", "ci", "deploy", "smoke", "rollback"}
-		if c.Native != nil {
-			pipeline := release.Pipeline{Branch: p.Branch, Native: *c.Native, Project: p.Project, Repo: p.Repo, Fallback: transport}
-			if !pipeline.Valid() || !trusted(pipeline.AskPass) || strings.HasPrefix(pipeline.AskPass, p.Repo+"/") {
-				return nil, fault.New("NATIVE_RELEASE", "Check the explicit remote URL, independent askpass helper, CI and health target")
-			}
-			transport = pipeline
-			stages = []string{"deploy", "rollback"}
-			if pipeline.Probe == "" && pipeline.HealthURL == "" {
-				stages = append(stages, "smoke")
-			}
-			if pipeline.CloudProject == "" {
-				stages = append(stages, "ci")
-			}
-		}
-		for _, step := range stages {
-			if !trusted(c.Hooks[step]) || strings.HasPrefix(c.Hooks[step], p.Repo+"/") {
-				return nil, fault.New("RELEASE_HOOK", "Set a trusted absolute executable outside the repo for "+step)
-			}
 		}
 	}
 	if !filepath.IsAbs(c.Spool) || os.MkdirAll(c.Spool, 0700) != nil {
@@ -299,7 +625,7 @@ func openSite(mode string, b *book.Book, c enrollment, docs string) (*site, erro
 			if m, ok := c.TerminalMachines[s.Provider]; ok {
 				cfg.Machine = m
 			}
-			if p.Publish && cfg.Machine == "" || !cfg.Valid(p.Repo, p.Root, c.Spool) {
+			if p.Publish && (cfg.Machine == "" || cfg.Machine != c.TerminalMachine) || !cfg.Valid(p.Repo, p.Root, c.Spool) {
 				return nil, fault.New("CLI_BOUNDARY", "Check private terminalroot, home and enrolled isolated Core for publication or external sandboxing")
 			}
 		}
@@ -317,6 +643,9 @@ func openSite(mode string, b *book.Book, c enrollment, docs string) (*site, erro
 	if e = eng.Validate(); e != nil {
 		return nil, e
 	}
+	if p.Publish && (observe == nil || !observe(context.Background())) {
+		return nil, fault.New("RELEASE_REMOTE", "Verify the enrolled repository and its live visibility before starting work")
+	}
 
 	retained = true
 	return &site{eng, book.Project{ID: p.Project, Name: c.Name, Space: space, DefaultProfile: p.DefaultProfile, Slots: c.Slots, Rank: c.Rank, Push: p.Publish}, c.Spool, lock}, nil
@@ -325,13 +654,18 @@ func enroll(b *book.Book, sites []*site) error {
 	return b.Change(0, "enroll", func(x *book.Tx) error {
 		for _, s := range sites {
 			v := s.project
+			if v.Push && !release.Allowed(v.ID) {
+				return errBinding
+			}
 			old := x.Projects[v.ID]
 			if old.Space != "" && old.Space != v.Space {
 				return fault.New("SPACE_DRIFT", "Enrolled space differs from the current Book")
 			}
 			v.Channel = old.Channel
 			v.Base = old.Base
-			x.Put(v)
+			if v != old {
+				x.Put(v)
+			}
 		}
 		return nil
 	})
@@ -344,17 +678,13 @@ func controller(ctx context.Context, mode string, b *book.Book, path, docs strin
 	if mode == "telegram" {
 		p := c.policy()
 		if c.Native != nil && c.Native.Remote != "" && c.Forum.Project == p.Project && c.Forum.CommitBases[p.Project] == "" {
-			pipeline := release.Pipeline{Branch: p.Branch, Native: *c.Native, Project: p.Project, Fallback: hooks{p.Repo, c.Hooks}}
-			if !pipeline.Valid() {
+			if _, err := c.pipeline(p); err != nil {
 				return fault.New("TELEGRAM_REMOTE", "Use a pinned HTTPS repository or explicit commit_bases")
 			}
 			if c.Forum.CommitBases == nil {
 				c.Forum.CommitBases = map[string]string{}
 			}
 			base := strings.TrimSuffix(c.Native.Remote, ".git")
-			if strings.HasPrefix(base, "https://gitlab.com/") {
-				base += "/-"
-			}
 			c.Forum.CommitBases[p.Project] = base + "/commit"
 		}
 		if c.ASR != "" && !trusted(c.ASR) {

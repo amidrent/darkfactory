@@ -20,6 +20,92 @@ import (
 // Use a main-branch enrollment, never its real checkout or remote.
 const enrolledProject = "agent-catalog"
 
+// Existing lifecycle fixtures use a disposable file-only remote, not a native
+// pipeline or an installed service directory. Keep their pins out of production.
+func barePolicy(p Policy) Policy {
+	if p.ReleaseBinding == "" && p.SmokeCmd == "" && p.SmokeTimeoutSeconds == 0 && !p.VerifyRemote {
+		p.ScopeMode, p.ReleaseBinding, p.VerifyRemote, p.SmokeTimeoutSeconds = "strict", "isolated", true, 60
+		if p.Branch == "" {
+			p.Branch = "main"
+		}
+		switch p.Project {
+		case enrolledProject:
+			p.SmokeCmd = "catalog-read"
+		case "music-restoration":
+			p.SmokeCmd = "audio-read"
+		}
+	}
+	return p
+}
+
+func (*bareRemoteTransport) publicationPolicy(p Policy) Policy { return barePolicy(p) }
+func (*mergeRig) publicationPolicy(p Policy) Policy            { return barePolicy(p) }
+func (*profileHarness) publicationPolicy(p Policy) Policy      { return barePolicy(p) }
+func (*lab) publicationPolicy(p Policy) Policy                 { return barePolicy(p) }
+
+func TestEnginePublicationPolicy(t *testing.T) {
+	root, base, b := setupProfileEnv(t, true)
+	e := makeProfileEngine(root, base, b, &profileHarness{}, true)
+	e.Policy = barePolicy(e.Policy)
+	binding := release.RemoteBinding{Remote: "https://github.com/example/agent-catalog.git", Visibility: "public"}
+	pipeline := release.Pipeline{Project: e.Project, Repo: e.Repo, Branch: e.Branch, Binding: binding,
+		Native: release.Native{Remote: binding.Remote, AskPass: filepath.Join(root, "askpass")}, Fallback: &lab{},
+		ObserveRemote: func(context.Context, string) (release.RemoteBinding, error) {
+			t.Fatal("pure policy validation performed remote I/O")
+			return release.RemoteBinding{}, book.ErrDenied
+		}}
+	gateway := runtime.Gateway{Interactive: &runtime.Interactive{Machine: "isolated"}}
+	e.Adapter, e.Transport = gateway, pipeline
+	if err := e.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for name, mutate := range map[string]func(*Engine){
+		"lock":           func(e *Engine) { e.PublishLocked = true },
+		"merge":          func(e *Engine) { e.LocalMerge = true },
+		"warn":           func(e *Engine) { e.ScopeMode = "warn" },
+		"unspecified":    func(e *Engine) { e.ScopeMode = "" },
+		"branch":         func(e *Engine) { e.Branch = "master" },
+		"action":         func(e *Engine) { e.SmokeCmd = "model-read" },
+		"timeout":        func(e *Engine) { e.SmokeTimeoutSeconds = 301 },
+		"zero":           func(e *Engine) { e.SmokeTimeoutSeconds = 0 },
+		"unchecked":      func(e *Engine) { e.VerifyRemote = false },
+		"binding":        func(e *Engine) { e.ReleaseBinding = "../other" },
+		"baseline":       func(e *Engine) { e.LastVerified = strings.Repeat("0", 40) },
+		"transport":      func(e *Engine) { e.Transport = nil },
+		"unbound":        func(e *Engine) { tr := pipeline; tr.Binding = release.RemoteBinding{}; e.Transport = tr },
+		"probe":          func(e *Engine) { tr := pipeline; tr.Probe = "local"; e.Transport = tr },
+		"askpass":        func(e *Engine) { tr := pipeline; tr.AskPass = filepath.Join(e.Repo, "askpass"); e.Transport = tr },
+		"wrong checkout": func(e *Engine) { e.Repo = root },
+		"local core":     func(e *Engine) { e.Machine = "isolated" },
+		"seat override": func(e *Engine) {
+			e.Adapter = runtime.Gateway{Interactive: &runtime.Interactive{Machine: "isolated", Machines: map[string]string{"agy": ""}}}
+		},
+		"external": func(e *Engine) {
+			e.Adapter = runtime.Gateway{Interactive: gateway.Interactive, ExternalIsolation: true}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := Engine{Policy: e.Policy, Adapter: gateway, Transport: pipeline}
+			mutate(&bad)
+			assertFaultCode(t, bad.Validate(), "PROJECT_PUBLISH")
+		})
+	}
+	for _, id := range []string{"personal-intel", "optimization", "moml-course", enrolledProject} {
+		p := Policy{Project: id, PublishLocked: true, ScopeMode: "strict"}
+		if err := p.ValidatePublication(); err != nil {
+			t.Fatal(err)
+		}
+		p.LocalMerge = true
+		assertFaultCode(t, p.ValidatePublication(), "PROJECT_LOCAL_MERGE")
+		p.LocalMerge, p.ScopeMode = false, "warn"
+		assertFaultCode(t, p.ValidatePublication(), "PROJECT_PUBLISH")
+		p.PublishLocked, p.ScopeMode = false, "strict"
+		if id != enrolledProject {
+			assertFaultCode(t, p.ValidatePublication(), "PROJECT_PUBLISH")
+		}
+	}
+}
+
 type lab struct {
 	sync.Mutex
 	remote                        *bareRemoteTransport
