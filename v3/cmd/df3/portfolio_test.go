@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"database/sql"
 	"df3/internal/book"
 	"df3/internal/engine"
@@ -370,6 +371,95 @@ func TestPublicationOpenSiteRejectsOverrides(t *testing.T) {
 	if _, err := s.engine.Transport.Step(t.Context(), "smoke", s.engine.LastVerified); err == nil || api.calls != 0 {
 		t.Fatal("tool drift reached transport")
 	}
+}
+
+func TestPublicationPipelineRejectsSymlinkedAncestors(t *testing.T) {
+	f := stagePublicationFleet(t)
+	api := &stagedAPI{t: t}
+	projects := f.load(t, api)
+	link := filepath.Join(f.home, "release-link")
+	if err := os.Symlink(f.dir("darkfactory"), link); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*enrollment) string
+	}{
+		{"non-existent spool", func(c *enrollment) string {
+			target := filepath.Join(link, "not-created-spool")
+			c.Spool = target
+			return target
+		}},
+		{"non-existent artifacts", func(c *enrollment) string {
+			target := filepath.Join(link, "not-created-artifacts")
+			c.Flat.Artifacts = target
+			return target
+		}},
+		{"defaulted terminalroot", func(c *enrollment) string {
+			target := c.Spool + ".ports"
+			if err := os.Symlink(f.dir("darkfactory"), target); err != nil {
+				t.Fatal(err)
+			}
+			c.TerminalRoot = ""
+			return target
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := projects["darkfactory"]
+			path := tc.mutate(&c)
+			s, err := openSite("portfolio", nil, c, f.registry)
+			if s != nil || err != errBinding || api.calls != 0 {
+				t.Fatalf("symlinked ancestor accepted: %v calls=%d", err, api.calls)
+			}
+			if tc.name != "defaulted terminalroot" {
+				if _, err := os.Lstat(path); !os.IsNotExist(err) {
+					t.Fatalf("denied path was created or changed: %v", err)
+				}
+			}
+		})
+	}
+}
+
+type stalledObservationAPI struct{}
+
+func (stalledObservationAPI) RoundTrip(*http.Request) (*http.Response, error) {
+	time.Sleep(3 * time.Second)
+	return nil, book.ErrDenied
+}
+
+func TestPublicationObserveTimeoutBounded(t *testing.T) {
+	f := stagePublicationFleet(t)
+	previous := observeTimeout
+	observeTimeout = 150 * time.Millisecond
+	defer func() { observeTimeout = previous }()
+	api := &stagedAPI{t: t}
+	t.Run("stalled observation", func(t *testing.T) {
+		c := f.load(t, api)["darkfactory"]
+		c.remoteAPI = stalledObservationAPI{}
+		start := time.Now()
+		s, err := openSite("portfolio", nil, c, f.registry)
+		elapsed := time.Since(start)
+		if s != nil || err == nil || !strings.HasPrefix(fault.Text(err, ""), "RELEASE_REMOTE · ") || elapsed > 2*time.Second || api.calls != 0 {
+			t.Fatalf("stalled observation not bounded: err=%v elapsed=%v calls=%d", err, elapsed, api.calls)
+		}
+	})
+	t.Run("hanging askpass", func(t *testing.T) {
+		c := f.load(t, api)["armwrestling-world-model"]
+		path := filepath.Join(f.dir("armwrestling-world-model"), "binding.json")
+		pin := readCutoverFleet(t, path)
+		body := []byte("#!/bin/sh\nexec sleep 8\n")
+		if err := os.WriteFile(c.Native.AskPass, body, 0700); err != nil {
+			t.Fatal(err)
+		}
+		pin["sha256"].(map[string]any)["askpass"] = fmt.Sprintf("%x", sha256.Sum256(body))
+		writeCutoverJSON(t, path, pin)
+		start := time.Now()
+		s, err := openSite("portfolio", nil, c, f.registry)
+		elapsed := time.Since(start)
+		if s != nil || err == nil || !strings.HasPrefix(fault.Text(err, ""), "RELEASE_REMOTE · ") || elapsed > 2*time.Second || api.calls != 0 {
+			t.Fatalf("hanging askpass not bounded: err=%v elapsed=%v calls=%d", err, elapsed, api.calls)
+		}
+	})
 }
 
 func TestPublicationYAMLKnownFields(t *testing.T) {

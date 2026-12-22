@@ -52,8 +52,9 @@ type enrollment struct {
 }
 
 var (
-	errBinding    = fault.New("RELEASE_BINDING", "Check the service-owned release binding, baseline, isolated Core and pinned tools")
-	releaseStages = []string{"ci", "deploy", "smoke", "rollback"}
+	errBinding     = fault.New("RELEASE_BINDING", "Check the service-owned release binding, baseline, isolated Core and pinned tools")
+	releaseStages  = []string{"ci", "deploy", "smoke", "rollback"}
+	observeTimeout = 15 * time.Second
 )
 
 // This manifest is independent of both enrollment YAML and checkout config.
@@ -141,6 +142,41 @@ func under(dir, path string) bool {
 	return err == nil && filepath.IsLocal(rel)
 }
 
+// pathOutsideReleaseBindings rejects literal and resolved paths that overlap
+// the private release-bindings root. A not-yet-created path is checked through
+// its deepest existing ancestor so a symlinked parent cannot redirect a later
+// MkdirAll into the service pins.
+func pathOutsideReleaseBindings(path, root string) bool {
+	if path == "" {
+		return true
+	}
+	clean := filepath.Clean(path)
+	if under(clean, root) || under(root, clean) {
+		return false
+	}
+	ancestor := clean
+	for {
+		if _, err := os.Lstat(ancestor); err == nil {
+			break
+		}
+		parent := filepath.Dir(ancestor)
+		if parent == ancestor {
+			return false
+		}
+		ancestor = parent
+	}
+	resolved, err := filepath.EvalSymlinks(ancestor)
+	if err != nil || resolved != ancestor {
+		return false
+	}
+	rel, err := filepath.Rel(ancestor, clean)
+	if err != nil {
+		return false
+	}
+	full := filepath.Join(resolved, rel)
+	return !under(full, root) && !under(root, full)
+}
+
 func (c enrollment) pipeline(p engine.Policy) (release.Pipeline, error) {
 	var denied release.Pipeline
 	if !p.Publish || p.ValidatePublication() != nil || c.ExternalIsolation || c.Native == nil || !p.IsolatedCore(c.TerminalMachine) {
@@ -156,14 +192,12 @@ func (c enrollment) pipeline(p engine.Policy) (release.Pipeline, error) {
 		return denied, errBinding
 	}
 	root := filepath.Join(home, ".config", "df", "release-bindings")
-	for _, path := range []string{p.Repo, p.Root, p.Home, p.Artifacts, c.Tools, c.Spool, c.TerminalRoot} {
-		if path == "" {
-			continue
-		}
-		if under(path, root) || under(root, path) {
-			return denied, errBinding
-		}
-		if real, err := filepath.EvalSymlinks(path); err == nil && real != path {
+	paths := []string{p.Repo, p.Root, p.Home, p.Artifacts, c.Tools, c.Spool, c.TerminalRoot}
+	if c.TerminalRoot == "" && c.Spool != "" {
+		paths = append(paths, c.Spool+".ports")
+	}
+	for _, path := range paths {
+		if !pathOutsideReleaseBindings(path, root) {
 			return denied, errBinding
 		}
 	}
@@ -219,6 +253,16 @@ func (h hooks) run(ctx context.Context, name string, args ...string) (string, er
 	var out releaseOutput
 	cmd := exec.CommandContext(ctx, filepath.Join(h.dir, name), args...)
 	cmd.Dir, cmd.Env = h.dir, []string{"PATH=/usr/bin:/bin"}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
+			return cmd.Process.Kill()
+		}
+		return nil
+	}
 	cmd.Stdout, cmd.WaitDelay = &out, time.Second
 	if cmd.Run() != nil || ctx.Err() != nil {
 		return "", book.ErrDenied
@@ -250,7 +294,7 @@ func (h hooks) observe(parent context.Context, remote string) (release.RemoteBin
 	if remote != h.binding.Remote || parent.Err() != nil || !h.pinned() {
 		return denied, errBinding
 	}
-	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	ctx, cancel := context.WithTimeout(parent, observeTimeout)
 	defer cancel()
 	name := h.binding.Owner + "/" + h.binding.Project
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/repos/"+name, nil)
@@ -258,18 +302,44 @@ func (h hooks) observe(parent context.Context, remote string) (release.RemoteBin
 		return denied, errBinding
 	}
 	if h.binding.Visibility == "private" {
-		password, err := h.run(ctx, "askpass", "Password for 'https://github.com': ")
+		askCtx, cancelAsk := context.WithTimeout(ctx, observeTimeout)
+		password, err := h.run(askCtx, "askpass", "Password for 'https://github.com': ")
+		cancelAsk()
 		if err != nil || password == "" || strings.ContainsAny(password, " \t\r\n") {
 			return denied, errBinding
 		}
 		req.Header.Set("Authorization", "Bearer "+password)
 	}
-	client := http.Client{Transport: h.api, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := http.Client{Timeout: observeTimeout, Transport: h.api, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	if client.Transport == nil {
 		client.Transport = &http.Transport{DisableKeepAlives: true}
 	}
-	res, err := client.Do(req)
+	type observedResponse struct {
+		res *http.Response
+		err error
+	}
+	result := make(chan observedResponse)
+	go func() {
+		res, err := client.Do(req)
+		select {
+		case result <- observedResponse{res, err}:
+		case <-ctx.Done():
+			if res != nil && res.Body != nil {
+				res.Body.Close()
+			}
+		}
+	}()
+	var res *http.Response
+	select {
+	case out := <-result:
+		res, err = out.res, out.err
+	case <-ctx.Done():
+		return denied, errBinding
+	}
 	if err != nil {
+		if res != nil && res.Body != nil {
+			res.Body.Close()
+		}
 		return denied, errBinding
 	}
 	defer res.Body.Close()
@@ -643,8 +713,13 @@ func openSite(mode string, b *book.Book, c enrollment, docs string) (*site, erro
 	if e = eng.Validate(); e != nil {
 		return nil, e
 	}
-	if p.Publish && (observe == nil || !observe(context.Background())) {
-		return nil, fault.New("RELEASE_REMOTE", "Verify the enrolled repository and its live visibility before starting work")
+	if p.Publish {
+		ctx, cancel := context.WithTimeout(context.Background(), observeTimeout)
+		observed := observe != nil && observe(ctx)
+		cancel()
+		if !observed {
+			return nil, fault.New("RELEASE_REMOTE", "Verify the enrolled repository and its live visibility before starting work")
+		}
 	}
 
 	retained = true
