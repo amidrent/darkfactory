@@ -315,7 +315,8 @@ func TestBookCutover(t *testing.T) {
 		b, err := book.OpenExisting(f.db)
 		must(t, err)
 		must(t, b.Change(0, "run", func(x *book.Tx) error {
-			x.Put(book.Run{ID: "running", Task: "T00", Start: x.At})
+			x.Put(book.Task{ID: "T99", Project: "project", Status: "running"})
+			x.Put(book.Run{ID: "running", Task: "T99", Start: x.At})
 			return nil
 		}))
 		b.Close()
@@ -325,7 +326,8 @@ func TestBookCutover(t *testing.T) {
 		b, err = book.OpenExisting(f.db)
 		must(t, err)
 		must(t, b.Change(0, "proof", func(x *book.Tx) error {
-			x.Put(book.Run{ID: "running", Task: "T00", Start: x.At - 1, End: x.At})
+			x.Put(book.Task{ID: "T99", Project: "project", Status: "done"})
+			x.Put(book.Run{ID: "running", Task: "T99", Start: x.At - 1, End: x.At})
 			x.Put(book.Proof{ID: "unbound", Task: "T00"})
 			return nil
 		}))
@@ -583,10 +585,13 @@ func TestBookVerifyLiveWALAndServiceUnit(t *testing.T) {
 			readWrite = append(readWrite, strings.Fields(value)...)
 		}
 	}
-	for _, want := range []string{"%h/.local/state/df-book-gate/guard", "%h/.local/state/df-live"} {
+	for _, want := range []string{"%h/.local/state/df-book-gate", "%h/.local/state/df-book-gate/guard", "%h/.local/state/df-live"} {
 		if !slices.Contains(readWrite, want) {
 			t.Fatalf("df-book-verify.service ReadWritePaths missing %s: %v", want, readWrite)
 		}
+	}
+	if strings.Contains(unit, "CapabilityBoundingSet") {
+		t.Fatal("df-book-verify.service must not use root-only CapabilityBoundingSet")
 	}
 	if strings.Contains(unit, "|| :") || !strings.Contains(unit, "test -d") {
 		t.Fatal("df-book-verify.service must not silently swallow quarantine latch errors")

@@ -9,15 +9,6 @@ ExecStart=%h/.local/bin/dfc book verify --book %h/.local/state/df-live/book.db -
 ExecStopPost=/usr/bin/bash -ec 'if [[ "$${SERVICE_RESULT}" != success ]]; then q="%h/.local/state/df-book-gate/guard/quarantine"; rc=0; test -d "$$q" || /usr/bin/mkdir -m 0700 "$$q" || rc=$$?; /usr/bin/systemctl --user --no-block stop df-meter.service df-hilbert-bridge.service df-serve.service df-daemon.service || rc=$$?; exit "$$rc"; fi'
 TimeoutStartSec=15min
 NoNewPrivileges=yes
-PrivateTmp=yes
-PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=%h/.local/state/df-book-gate/guard %h/.local/state/df-live
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectControlGroups=yes
-RestrictAddressFamilies=AF_UNIX
-RestrictSUIDSGID=yes
-LockPersonality=yes
-CapabilityBoundingSet=
+ReadWritePaths=%h/.local/state/df-book-gate %h/.local/state/df-book-gate/guard %h/.local/state/df-live

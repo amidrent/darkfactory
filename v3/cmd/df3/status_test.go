@@ -47,7 +47,7 @@ func statusFixture(t *testing.T) string {
 		}
 	}
 	sha := strings.Repeat("a", 40)
-	for _, id := range []string{"alpha", "beta"} {
+	for _, id := range []string{"darkfactory", "beta"} {
 		put("seed", book.Project{ID: id, Push: true}, book.Request{ID: "R-" + id, Project: id},
 			book.Task{ID: "T-" + id, Project: id, Role: "release", SHA: sha},
 			book.Question{ID: "Q-" + id, Project: id, Task: "T-" + id, Status: "open"},
@@ -55,21 +55,21 @@ func statusFixture(t *testing.T) string {
 	}
 	// A real successful proof needs its worker, check, critic and project even
 	// though those historical runs no longer appear in the recent runs list.
-	put("proof", book.Run{ID: "W", Task: "T-alpha", Role: "worker", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra", Status: "ok", SHA: sha, Verdict: "DONE", Start: 1, End: 2},
-		book.Run{ID: "C", Task: "T-alpha", Role: "check", Status: "ok", SHA: sha, Verdict: "DONE", Start: 3, End: 4},
+	put("proof", book.Run{ID: "W", Task: "T-darkfactory", Role: "worker", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra", Status: "ok", SHA: sha, Verdict: "DONE", Start: 1, End: 2},
+		book.Run{ID: "C", Task: "T-darkfactory", Role: "check", Status: "ok", SHA: sha, Verdict: "DONE", Start: 3, End: 4},
 		book.Check{ID: "C", Run: "C", SHA: sha, Path: "test.go", Passed: 1},
-		book.Run{ID: "L", Task: "T-alpha", Role: "critic", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", SHA: sha, Verdict: "APPROVE", Start: 5, End: 6},
-		book.Proof{ID: "P-alpha", Task: "T-alpha", Worker: "W", L1: "C", L2: "L", Files: 1, At: 7, SHA: sha, Hygiene: sha, Base: sha, Main: sha, Merge: sha, Push: sha, CI: sha, Deploy: sha, Smoke: sha},
+		book.Run{ID: "L", Task: "T-darkfactory", Role: "critic", Provider: "agy", Family: "google", Model: "gemini-4-neon", Status: "ok", SHA: sha, Verdict: "APPROVE", Start: 5, End: 6},
+		book.Proof{ID: "P-darkfactory", Task: "T-darkfactory", Worker: "W", L1: "C", L2: "L", Files: 1, At: 7, SHA: sha, Hygiene: sha, Base: sha, Main: sha, Merge: sha, Push: sha, CI: sha, Deploy: sha, Smoke: sha},
 		book.Proof{ID: "P-beta", Task: "T-beta"})
 	put("sample", book.Sample{ID: "s"}, book.Lease{ID: "lease"}, book.Word{ID: "word", Text: `},"Tasks":{"fake":{}}`})
-	put("heartbeat", book.Signal{ID: "pulse:alpha", At: 11}, book.Signal{ID: "pulse:beta", At: 12})
+	put("heartbeat", book.Signal{ID: "pulse:darkfactory", At: 11}, book.Signal{ID: "pulse:beta", At: 12})
 	put("heartbeat", book.Signal{ID: "pulse:beta", At: 13})
 	put("subscription", book.Signal{ID: "probe:one", Ref: "old"}, book.Signal{ID: "probe:two", Ref: "stay"})
 	put("subscription", book.Signal{ID: "probe:two", Ref: "new"})
 	put("dispatch", book.Queue{ID: "first", At: 20, Slots: 1})
 	put("heartbeat", book.Signal{ID: "probe:one", Ref: "mixed"}, book.Task{ID: "T-beta", Project: "beta"}, book.Queue{ID: "mixed", At: 30, Slots: 2})
 	put("dispatch", book.Queue{ID: "low", At: 21}, book.Queue{ID: "high", At: 40, Slots: 3})
-	put("dispatch", book.Queue{ID: "winner", At: 50, Slots: 4, Free: 2048, Quota: map[string]int{"shared": 80}, Rows: []book.Candidate{{ID: "T-beta"}, {ID: "T-alpha"}, {ID: "orphan"}}})
+	put("dispatch", book.Queue{ID: "winner", At: 50, Slots: 4, Free: 2048, Quota: map[string]int{"shared": 80}, Rows: []book.Candidate{{ID: "T-beta"}, {ID: "T-darkfactory"}, {ID: "orphan"}}})
 	put("dispatch", book.Queue{ID: "ztie", At: 50, Slots: 5})
 	put("dispatch", book.Queue{ID: "backdated", At: 10, Slots: 6})
 	return file
@@ -129,7 +129,7 @@ func TestStatusParityAndProjectFilter(t *testing.T) {
 	file := statusFixture(t)
 	want := referenceStatus(t, file)
 	var global map[string]json.RawMessage
-	for _, project := range []string{"", "alpha", "missing"} {
+	for _, project := range []string{"", "darkfactory", "missing"} {
 		args := []string{"status", "--book", file, "--existing-only", "--json"}
 		if project != "" {
 			args = append(args, "--project", project)
@@ -164,7 +164,7 @@ func TestStatusParityAndProjectFilter(t *testing.T) {
 				t.Errorf("filter changed %s", k)
 			}
 		}
-		for k, id := range map[string]string{"projects": "alpha", "tasks": "T-alpha", "requests": "R-alpha", "open_questions": "Q-alpha", "runs": "U-alpha", "proofs": "P-alpha", "queue": "T-alpha"} {
+		for k, id := range map[string]string{"projects": "darkfactory", "tasks": "T-darkfactory", "requests": "R-darkfactory", "open_questions": "Q-darkfactory", "runs": "U-darkfactory", "proofs": "P-darkfactory", "queue": "T-darkfactory"} {
 			if project == "missing" {
 				if string(data[k]) != "[]" {
 					t.Errorf("unknown project returned %s=%s", k, data[k])
@@ -182,7 +182,7 @@ func TestStatusParityAndProjectFilter(t *testing.T) {
 			}
 		}
 	}
-	for _, args := range [][]string{{"snapshot", "--project", "alpha"}, {"serve", "--project="}, {"status", "--book", file, "--json", "--project="}} {
+	for _, args := range [][]string{{"snapshot", "--project", "darkfactory"}, {"serve", "--project="}, {"status", "--book", file, "--json", "--project="}} {
 		if err := run(t.Context(), args); err == nil || !(strings.Contains(err.Error(), "CLI_MODE") || strings.Contains(err.Error(), "STATUS_FLAGS")) {
 			t.Fatalf("project guard %v: %v", args, err)
 		}
