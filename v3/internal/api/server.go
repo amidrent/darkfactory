@@ -280,13 +280,23 @@ func Project(s book.State, at, from int64, demoMode, mini bool) Snapshot {
 		v.TrackRuns = ownerTrackRuns(s.TrackRuns)
 	}
 	s.TrackRuns = nil
-	// Event marks can themselves be keyed by a private signal or source head.
-	if len(s.MigrationReceipts) != 0 || !demoMode && len(s.Signals) != 0 {
+	// Event marks can themselves be keyed by a private release step, signal or source head.
+	if len(s.ReleaseSteps) != 0 || len(s.MigrationReceipts) != 0 || !demoMode && len(s.Signals) != 0 {
 		s.History = slices.DeleteFunc(slices.Clone(s.History), func(m book.Mark) bool {
+			_, step := s.ReleaseSteps[m.ID]
 			_, signal := s.Signals[m.ID]
-			return m.Kind == "migration_receipt" || !demoMode && signal
+			return step || m.Kind == "migration_receipt" || !demoMode && signal
 		})
 	}
+	// Failed proofs repeat the private output digest for recovery binding.
+	if !mini && len(s.ReleaseSteps) != 0 {
+		s.Proofs = maps.Clone(s.Proofs)
+		for id, p := range s.Proofs {
+			p.FailureDigest = ""
+			s.Proofs[id] = p
+		}
+	}
+	s.ReleaseSteps = nil
 	s.MigrationReceipts = nil
 	s.Signals = markers
 	if mini {

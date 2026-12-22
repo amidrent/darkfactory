@@ -118,6 +118,14 @@ func reduceDecoded(s *State, seq int, m Mark, typ string, raw factMaps, patch St
 			return ErrDenied
 		}
 	}
+	// A stage and its observation must be separate committed events. Never
+	// let another Put hide the identity or timestamp of a journal record.
+	if len(patch.ReleaseSteps) != 0 || typ == "book.ReleaseStep" {
+		step, ok := patch.ReleaseSteps[m.ID]
+		if !ok || len(raw) != 1 || typ != "book.ReleaseStep" || step.At != m.At {
+			return ErrDenied
+		}
+	}
 	validReview := validateSpecReview
 	if mode == reduceWrite {
 		if overwritesFinalFact(*s, patch) {
@@ -132,7 +140,7 @@ func reduceDecoded(s *State, seq int, m Mark, typ string, raw factMaps, patch St
 			s.Changes = append(s.Changes, Transition{id, status, m.At})
 		}
 	}
-	if err := applyPatchWithReviewValidator(s, patch, validReview); err != nil {
+	if err := applyPatchWithReviewValidator(s, patch, m.At, validReview); err != nil {
 		return err
 	}
 
@@ -203,7 +211,7 @@ func mergeFacts[T any](dst *map[string]T, facts map[string]T, clone func(T) T) {
 // The notification index shares map validation and application, but maintains
 // its own cursor and does not need the scrubber or transition slices.
 func applyPatch(s *State, patch State) error {
-	return applyPatchWithReviewValidator(s, patch, validateSpecReview)
+	return applyPatchWithReviewValidator(s, patch, 0, validateSpecReview)
 }
 
 func (r Run) hasUsageDetails() bool {
@@ -240,7 +248,7 @@ func (r MigrationReceipt) valid(id string) bool {
 		r.SplitMembers >= 0 && (r.KeptRows > 0 || r.SplitMembers == 0) && r.AtMs > 0 && strings.TrimSpace(r.PolicyVersion) != ""
 }
 
-func applyPatchWithReviewValidator(s *State, patch State, validReview func(State, SpecReview) bool) error {
+func applyPatchWithReviewValidator(s *State, patch State, at int64, validReview func(State, SpecReview) bool) error {
 	// Enforce once-only even on replay and against the real predecessor, not
 	// just the callback's mutable copy. No subsequent generation can be added.
 	for id, r := range patch.MigrationReceipts {
@@ -257,6 +265,14 @@ func applyPatchWithReviewValidator(s *State, patch State, validReview func(State
 		}
 	}
 	if len(patch.TrackRuns) > 0 && !validTrackPatch(*s, patch.Projects, patch.TrackRuns) {
+		return ErrDenied
+	}
+	for id, step := range patch.ReleaseSteps {
+		if len(patch.ReleaseSteps) != 1 || id != step.ID || !validReleaseStep(*s, step) {
+			return ErrDenied
+		}
+	}
+	if len(patch.Proofs) != 0 && !validReleaseProofs(*s, patch.Proofs, at) {
 		return ErrDenied
 	}
 	for _, q := range patch.Queues {
@@ -276,6 +292,7 @@ func applyPatchWithReviewValidator(s *State, patch State, validReview func(State
 	mergeFacts(&s.Queues, patch.Queues, cloneQueue)
 	mergeFacts(&s.Leases, patch.Leases, cloneLease)
 	mergeFacts(&s.Proofs, patch.Proofs, nil)
+	mergeFacts(&s.ReleaseSteps, patch.ReleaseSteps, nil)
 	mergeFacts(&s.MigrationReceipts, patch.MigrationReceipts, nil)
 
 	// A signal can bind a decision in this patch. Reviews see both, plus

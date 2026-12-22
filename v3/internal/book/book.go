@@ -131,6 +131,7 @@ type Proof struct {
 	FastTrack, SharedCriticFamily                                                                                 bool   `json:",omitempty"`
 	ReviewedSHA, RebasedFrom, RebasedReplayBase, RebaseL1, DiffSHA256                                             string `json:",omitempty"`
 	SimplifiedFrom, SimplifyFinder, SimplifyApply, SimplifyL1, SimplifyCheck, SimplifyDiffSHA256                  string `json:",omitempty"`
+	RollbackCommit, FailureDigest                                                                                 string `json:",omitempty"`
 }
 
 // MigrationReceipt binds the compact generation to its verified predecessor.
@@ -181,6 +182,7 @@ type State struct {
 	History     []Mark                `json:",omitempty"`
 
 	MigrationReceipts map[string]MigrationReceipt `json:",omitempty"`
+	ReleaseSteps      map[string]ReleaseStep      `json:",omitempty"`
 }
 type Book struct {
 	db   *sql.DB
@@ -276,6 +278,7 @@ func cloneState(s State) State {
 	s.Queues = maps.Clone(s.Queues)
 	s.Leases = maps.Clone(s.Leases)
 	s.Proofs = maps.Clone(s.Proofs)
+	s.ReleaseSteps = maps.Clone(s.ReleaseSteps)
 	s.Signals = maps.Clone(s.Signals)
 	s.SpecReviews = maps.Clone(s.SpecReviews)
 	s.MigrationReceipts = maps.Clone(s.MigrationReceipts)
@@ -312,6 +315,8 @@ func (x *Tx) Put(value any) {
 		x.invalid = x.invalid || x.Words[v.ID].ID != ""
 	case Proof:
 		x.invalid = x.invalid || x.Proofs[v.ID].ID != ""
+	case ReleaseStep:
+		x.invalid = x.invalid || len(x.patch.ReleaseSteps) != 0 || v.At != x.At || !validReleaseStep(x.State, v)
 	case Check:
 		x.invalid = x.invalid || x.Checks[v.ID].ID != ""
 	case Run:
@@ -367,6 +372,9 @@ func (x *Tx) Put(value any) {
 			x.id = v.ID
 		case Proof:
 			put(&s.Proofs, v.ID, v)
+			x.id = v.ID
+		case ReleaseStep:
+			put(&s.ReleaseSteps, v.ID, v)
 			x.id = v.ID
 		case Signal:
 			put(&s.Signals, v.ID, v)
@@ -1822,7 +1830,7 @@ func (b *Book) openProjectionWithUsageCheck(create bool) error {
 			return errBookState
 		}
 	}
-	if !validTrackContinuationGraph(b.live.TrackRuns) || len(b.live.MigrationReceipts) > 1 {
+	if !validReleaseProjection(b.live) || !validTrackContinuationGraph(b.live.TrackRuns) || len(b.live.MigrationReceipts) > 1 {
 		return errBookState
 	}
 	for id, r := range b.live.MigrationReceipts {

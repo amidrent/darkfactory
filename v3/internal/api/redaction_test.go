@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"df3/internal/book"
+	"df3/internal/release"
 	"df3/internal/telemetry"
 	"encoding/json"
 	"fmt"
@@ -17,6 +18,65 @@ import (
 	"testing"
 	"time"
 )
+
+func seedPrivateReleaseJournal(t *testing.T, b *book.Book, project string) (book.ReleaseBinding, book.ReleaseEvidence) {
+	t.Helper()
+	base, sha := strings.Repeat("2", 40), strings.Repeat("3", 40)
+	target := strings.Repeat("4", 64)
+	evidence := book.ReleaseEvidence{Outcome: book.ReleaseFailed, FailureCode: "RELEASE_MERGE",
+		Observed: book.ReleaseHeads{Local: base, Remote: base, Deployed: base}, EvidenceSHA256: strings.Repeat("5", 64),
+		FailureDigest: strings.Repeat("7", 64), LogSHA256: strings.Repeat("8", 64)}
+	p := book.Proof{Task: "T01", AttemptID: "att-01", Branch: "main", Main: base, Base: base, SHA: sha, Hygiene: sha,
+		Worker: "W1", L1: "C1", L2: "L2", Files: 1, ManifestSHA256: strings.Repeat("6", 64)}
+	if err := b.Change(310, "seed", func(x *book.Tx) error {
+		proj := x.Projects[project]
+		proj.Push = true
+		x.Put(proj)
+		x.Put(book.Task{ID: p.Task, Project: project, Role: "release", Status: "releasing", SHA: sha})
+		for i, r := range []book.Run{
+			{ID: p.Worker, Role: "worker", Verdict: "DONE", Provider: "agy", Family: "google", Model: "gemini-4-neon"},
+			{ID: p.L1, Role: "check", Verdict: "DONE"},
+			{ID: p.L2, Role: "critic", Verdict: "APPROVE", Provider: "codex", Family: "openai", Model: "gpt-6.3-astra"},
+		} {
+			r.Task, r.AttemptID, r.SHA, r.ManifestSHA256 = p.Task, p.AttemptID, sha, p.ManifestSHA256
+			r.Status, r.Start, r.End = "ok", int64(301+i), int64(302+i)
+			x.Put(r)
+		}
+		x.Put(book.Check{ID: p.L1, Run: p.L1, Path: "l1", SHA: sha, Passed: 1})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var binding book.ReleaseBinding
+	var intent book.ReleaseStep
+	if err := b.Change(320, "release_step", func(x *book.Tx) (err error) {
+		binding, err = release.AcceptCandidate(x, p, target)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Change(330, "release_step", func(x *book.Tx) (err error) {
+		intent, err = release.BeginIntent(x, binding, book.ReleaseMerge)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Change(340, "release_step", func(x *book.Tx) error {
+		return release.RecordEvidence(x, intent, evidence)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Change(350, "release", func(x *book.Tx) error {
+		failed, err := x.ReleaseProof(binding)
+		if err != nil {
+			return err
+		}
+		return release.Record(x, failed)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return binding, evidence
+}
 
 func TestTrackRunOwnerAllowlistAndPrivateReceiptRedaction(t *testing.T) {
 	b, err := book.Open(filepath.Join(t.TempDir(), "private", "book.db"))
@@ -73,10 +133,11 @@ func TestTrackRunOwnerAllowlistAndPrivateReceiptRedaction(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	binding, evidence := seedPrivateReleaseJournal(t, b, project)
 	head, backup := strings.Repeat("d", 64), strings.Repeat("e", 64)
 	if err := b.Change(400, "migration_receipt", func(x *book.Tx) error {
 		x.Put(book.MigrationReceipt{ID: head, SourceHeadSHA256: head, BackupSHA256: backup,
-			SourceSeq: 4, KeptRows: 3, DroppedTelemetryRows: 1, PolicyVersion: "private-policy", AtMs: x.At})
+			SourceSeq: x.Seq + 1, KeptRows: x.Seq, DroppedTelemetryRows: 1, PolicyVersion: "private-policy", AtMs: x.At})
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -125,6 +186,9 @@ func TestTrackRunOwnerAllowlistAndPrivateReceiptRedaction(t *testing.T) {
 		// raw TrackRun fields, phase digests and artifact digests must be absent.
 		for _, forbidden := range []string{`"PhaseDigests"`, `"ArtifactSHA256"`, `"LogSHA256"`, digestIn, digestOut, artifact, logDigest,
 			`"TariffDigest"`, `"UsageSource"`, `"RateVersion"`, tariff, rate, "private-host", "private-tab", "private-space",
+			`"ReleaseSteps"`, `"release_step"`, `"TargetManifestSHA256"`, `"CandidateSHA256"`, `"EvidenceSHA256"`,
+			binding.StageKey(book.ReleaseAccepted), binding.StageKey(book.ReleaseMerge), binding.CandidateSHA256, binding.TargetManifestSHA256,
+			`"FailureDigest"`, evidence.FailureDigest, evidence.EvidenceSHA256, evidence.LogSHA256,
 			`"MigrationReceipts"`, `"migration_receipt"`, `"source_head_sha256"`, `"backup_sha256"`, head, backup, "private-policy"} {
 			if strings.Contains(body, forbidden) {
 				t.Fatalf("%s raw JSON leaked %q: %s", name, forbidden, body)
@@ -198,7 +262,7 @@ func TestTrackRunOwnerAllowlistAndPrivateReceiptRedaction(t *testing.T) {
 			t.Run(fmt.Sprintf("demo=%t/mini=%t", mode.demo, mode.mini), func(t *testing.T) {
 				t.Parallel()
 				v := Project(state, 400, 0, mode.demo, mode.mini)
-				if v.State.TrackRuns != nil || v.State.MigrationReceipts != nil {
+				if v.State.TrackRuns != nil || v.State.MigrationReceipts != nil || v.State.ReleaseSteps != nil {
 					t.Fatal("raw Book maps shadowed instead of cleared")
 				}
 				if mode.demo || mode.mini {
@@ -213,6 +277,11 @@ func TestTrackRunOwnerAllowlistAndPrivateReceiptRedaction(t *testing.T) {
 			})
 		}
 	})
+	if len(state.ReleaseSteps) != 3 || state.ReleaseSteps[binding.StageKey(book.ReleaseAccepted)].ReleaseBinding != binding ||
+		state.ReleaseSteps[binding.ResultKey(book.ReleaseMerge)].ReleaseEvidence != evidence || state.Proofs["P1"].FailureDigest != evidence.FailureDigest ||
+		state.History[len(state.History)-3].ID != binding.ResultKey(book.ReleaseMerge) {
+		t.Fatal("projection mutated the release journal or event marks")
+	}
 	if state.MigrationReceipts[head].BackupSHA256 != backup || state.History[len(state.History)-1].ID != head {
 		t.Fatal("source receipt or history altered")
 	}
