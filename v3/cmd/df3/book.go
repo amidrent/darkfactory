@@ -13,17 +13,19 @@ import (
 	"strings"
 )
 
-const bookVerifyUsage = `dfc book verify --book DB [--legacy] [--receipt PATH | --pin-receipt PATH] [--json]
+const bookVerifyUsage = `dfc book verify --book DB [--legacy] [--receipt PATH | --pin-receipt PATH] [--arbitration] [--json]
   Default: read-only, with no receipt or lock file created.
   --legacy       Verify a complete pre-projection Book (format 0) offline
   --receipt      Check an existing regular 0600 receipt outside the Book directory
   --pin-receipt  Verify and atomically advance a current Book receipt and its .lock
                  in a separate private 0700 directory (not with --legacy)
+  --arbitration  Include redacted third-family arbitration evidence on success
+                 (an empty matrix is not a Book verification failure)
   --json         Emit the redacted verification result or failure code`
 
 type bookVerifyFlags struct {
-	book, receipt, pinReceipt string
-	asJSON, legacy            bool
+	book, receipt, pinReceipt   string
+	asJSON, legacy, arbitration bool
 }
 
 func bookOption(arg string) (name, value string, hasValue bool) {
@@ -63,19 +65,22 @@ func parseBookVerifyArgs(args []string) (bookVerifyFlags, error) {
 			case "pin-receipt":
 				out.pinReceipt = value
 			}
-		case "json", "legacy":
+		case "json", "legacy", "arbitration":
 			v := true
 			if hasValue {
 				parsed, err := strconv.ParseBool(value)
 				if err != nil {
-					return out, fault.New("BOOK_FLAGS", "Use --json or --legacy without an invalid value")
+					return out, fault.New("BOOK_FLAGS", "Use a boolean value for --"+name)
 				}
 				v = parsed
 			}
-			if name == "json" {
+			switch name {
+			case "json":
 				out.asJSON = v
-			} else {
+			case "legacy":
 				out.legacy = v
+			case "arbitration":
+				out.arbitration = v
 			}
 		default:
 			return out, fault.New("BOOK_FLAGS", "Use dfc book verify --help")
@@ -226,10 +231,23 @@ func runBook(ctx context.Context, args []string, out io.Writer) error {
 		return bookVerifyFailure(out, flags.asJSON, code, retryable)
 	}
 	res.GreenProofs = res.Proofs
+	var matrix []release.ArbitrationProof
+	if flags.arbitration {
+		matrix = release.ArbitrationEvidence(res.State)
+	}
 	if flags.asJSON {
-		return json.NewEncoder(out).Encode(res)
+		return json.NewEncoder(out).Encode(struct {
+			book.VerifyResult
+			Arbitration []release.ArbitrationProof `json:"arbitration,omitzero"`
+		}{res, matrix})
 	}
 	_, err = fmt.Fprintf(out, "ok=true format=%d seq=%d head_sha256=%s state_sha256=%s proofs=%d green_proofs=%d\n",
 		res.Format, res.Seq, res.HeadSHA256, res.StateSHA256, res.Proofs, res.GreenProofs)
-	return err
+	if err != nil || !flags.arbitration {
+		return err
+	}
+	if _, err := fmt.Fprint(out, "arbitration="); err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(matrix)
 }

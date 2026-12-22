@@ -7,6 +7,7 @@ import (
 	"df3/internal/book"
 	"df3/internal/fault"
 	"df3/internal/notify"
+	"df3/internal/release"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -134,7 +135,7 @@ func TestBookVerifyCurrentJSONAndFlags(t *testing.T) {
 	}
 	for _, args := range [][]string{{"book", "--help"}, {"book", "verify", "--help"}, {"book", "verify", "-h"}} {
 		var help bytes.Buffer
-		if err := runWithOut(t.Context(), args, &help); err != nil || !strings.Contains(help.String(), "verify --book DB") || !strings.Contains(help.String(), "--pin-receipt") {
+		if err := runWithOut(t.Context(), args, &help); err != nil || !strings.Contains(help.String(), "verify --book DB") || !strings.Contains(help.String(), "--pin-receipt") || !strings.Contains(help.String(), "--arbitration") {
 			t.Fatalf("help: %q %v", help.String(), err)
 		}
 	}
@@ -157,6 +158,8 @@ func TestBookVerifyCurrentJSONAndFlags(t *testing.T) {
 		{[]string{"book", "verify", "--book", path, "--pin-receipt=", "--json"}, "BOOK_FLAGS"},
 		{[]string{"book", "verify", "--book", path, "--receipt=x", "--pin-receipt=y", "--json"}, "BOOK_FLAGS"},
 		{[]string{"book", "verify", "--book", path, "--json=false", "--json"}, "BOOK_FLAGS"},
+		{[]string{"book", "verify", "--book", path, "--arbitration=false", "--arbitration", "--json"}, "BOOK_FLAGS"},
+		{[]string{"book", "verify", "--book", path, "--arbitration=invalid", "--json"}, "BOOK_FLAGS"},
 		{[]string{"book", "verify", "--book", path, "--book", path, "--json"}, "BOOK_FLAGS"},
 		{[]string{"book", "verify", "--book", path, "--write", "--json"}, "BOOK_FLAGS"},
 		{[]string{"book", "verify", "--book", path, "extra", "--json"}, "BOOK_FLAGS"},
@@ -215,6 +218,9 @@ func TestBookVerifyReadOnlyByDefault(t *testing.T) {
 				}
 				if parsed, err, raw := bookVerifyJSON(t, t.Context(), args...); err != nil || string(parsed["seq"]) != wantSeq {
 					t.Fatalf("read-only verify expected seq=%s: %v %s", wantSeq, err, raw)
+				}
+				if parsed, err, raw := bookVerifyJSON(t, t.Context(), append(args, "--arbitration")...); err != nil || string(parsed["arbitration"]) != "[]" || string(parsed["ok"]) != "true" {
+					t.Fatalf("missing evidence must not fail verification: %v %s", err, raw)
 				}
 				after, err := os.ReadDir(dir)
 				if err != nil || !reflect.DeepEqual(before, after) {
@@ -450,6 +456,106 @@ func TestBookVerifyProofGreenAndFailure(t *testing.T) {
 	}
 	if _, err := os.Lstat(receipt); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("proof failure wrote receipt: %v", err)
+	}
+}
+
+func bookArbitrationFixture(t *testing.T, path, siblingVerdict string) {
+	t.Helper()
+	b, err := book.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	sha, manifest := strings.Repeat("b", 40), strings.Repeat("c", 64)
+	const attempt = "internal-only-attempt"
+	if err := b.Change(1, "spec", func(x *book.Tx) error {
+		x.Put(book.Project{ID: "demo"})
+		x.Put(book.SpecReview{ID: "SR1", Project: "demo", CaseID: "case", Round: 1, Status: "pass", At: x.At,
+			SpecPath: "internal-only-spec.md", ManifestSHA256: manifest})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Change(1000, "proof", func(x *book.Tx) error {
+		x.Put(book.Task{ID: "T01", Project: "demo", Profile: book.ProfileFeature, Role: "release", Status: "done", SHA: sha,
+			Title: "internal-only-title", Stage3Required: true, SpecReviewID: "SR1", RequireSpecReview: true})
+		p := book.Proof{ID: "P1", Task: "T01", SHA: sha, Hygiene: sha, Worker: "internal-only-worker", L1: "C1", Files: 1,
+			L2Spec: "internal-only-sibling", L2: "df-" + strings.Repeat("b", 26), Arbiter: "df-" + strings.Repeat("c", 26),
+			AttemptID: attempt, ManifestSHA256: manifest, At: x.At}
+		put := func(id, role, provider, family, model, verdict string, start int64) {
+			r := book.Run{ID: id, Role: role, Task: p.Task, SHA: sha, AttemptID: attempt, ManifestSHA256: manifest,
+				Status: "ok", Provider: provider, Family: family, Model: model, Verdict: verdict, Start: start, End: start + 10,
+				Error: "internal-only-finding", Tab: "internal-only-tab", Machine: "internal-only-machine"}
+			if role == "arbiter" {
+				r.ArbiterTargetRunID = p.L2
+			}
+			x.Put(r)
+		}
+		put(p.Worker, "worker", "agy", "google", "gemini-4-neon", "DONE", 10)
+		put(p.L1, "check", "local", "internal-only-family", "command", "DONE", 20)
+		x.Put(book.Check{ID: p.L1, Run: p.L1, Path: "internal-only-check", SHA: sha, Passed: 1})
+		put(p.L2Spec, "spec_critic", "pi", "deepseek", "deepseek-v4.1-flash", siblingVerdict, 30)
+		put(p.L2, "critic", "codex", "openai", "gpt-6.3-astra", "DEADLOCK", 30)
+		put(p.Arbiter, "arbiter", "agy", "anthropic", "claude-opus-5.5", "APPROVE", 40)
+		x.Put(p)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBookVerifyArbitration(t *testing.T) {
+	path := bookVerifyPath(t)
+	bookArbitrationFixture(t, path, "APPROVE")
+	args := []string{"book", "verify", "--book", path, "--json"}
+	base, err, plain := bookVerifyJSON(t, t.Context(), args...)
+	if err != nil || len(base) != 7 || base["arbitration"] != nil {
+		t.Fatalf("default output changed: %v %s", err, plain)
+	}
+	if _, err, raw := bookVerifyJSON(t, t.Context(), append(args, "--arbitration=false")...); err != nil || raw != plain {
+		t.Fatalf("disabled evidence changed output: %v %s", err, raw)
+	}
+	args = append(args, "--arbitration")
+	parsed, err, raw := bookVerifyJSON(t, t.Context(), args...)
+	if err != nil || len(parsed) != len(base)+1 || strings.Contains(raw, "internal-only") || strings.Contains(raw, "T01") || strings.Contains(raw, "gemini-4-neon") {
+		t.Fatalf("expected only redacted arbitration data: %v %s", err, raw)
+	}
+	for k, v := range base {
+		if !bytes.Equal(parsed[k], v) {
+			t.Fatalf("verification field %q changed", k)
+		}
+	}
+	var rows []release.ArbitrationProof
+	if err := json.Unmarshal(parsed["arbitration"], &rows); err != nil || len(rows) != 1 || rows[0].ProofID != "P1" || len(rows[0].Runs) != 5 {
+		t.Fatalf("missing proof matrix: %v %s", err, raw)
+	}
+	c, arb := rows[0].Runs[3], rows[0].Runs[4]
+	if c.Verdict != "DEADLOCK" || len(c.DisagreementSHA256) != 64 || c.RunID != "df-"+strings.Repeat("b", 26) ||
+		arb.TargetRunID != c.RunID || arb.Family != "anthropic" || arb.Verdict != "APPROVE" || arb.Start != c.End {
+		t.Fatalf("wrong arbitration evidence: %s", raw)
+	}
+	var human bytes.Buffer
+	if err := runWithOut(t.Context(), []string{"book", "verify", "--book", path, "--arbitration"}, &human); err != nil ||
+		!strings.HasSuffix(human.String(), "\narbitration="+string(parsed["arbitration"])+"\n") {
+		t.Fatalf("human matrix: %v %s", err, human.String())
+	}
+	receipt := bookReceiptPath(t)
+	for _, flag := range []string{"--pin-receipt", "--receipt"} {
+		if _, err, got := bookVerifyJSON(t, t.Context(), append(args, flag, receipt)...); err != nil || got != raw {
+			t.Fatalf("%s changed verified snapshot: %v %s", flag, err, got)
+		}
+	}
+}
+
+func TestBookVerifyArbitrationRequiresGreenSibling(t *testing.T) {
+	path, receipt := bookVerifyPath(t), bookReceiptPath(t)
+	bookArbitrationFixture(t, path, "REQUEST_CHANGES")
+	parsed, err, raw := bookVerifyJSON(t, t.Context(), "book", "verify", "--book", path, "--json", "--arbitration", "--pin-receipt", receipt)
+	if err == nil || string(parsed["code"]) != `"BOOK_PROOF"` || parsed["arbitration"] != nil {
+		t.Fatalf("expected only a proof failure: %v %s", err, raw)
+	}
+	if _, err := os.Lstat(receipt); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed arbitration pinned a receipt: %v", err)
 	}
 }
 

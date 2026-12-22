@@ -384,6 +384,18 @@ func makeDualEngine(root, base string, b *book.Book, h runtime.Adapter, publish 
 	}
 }
 
+func assertNoArbitration(t *testing.T, s book.State, h *dualHarness) {
+	t.Helper()
+	for _, j := range h.jobs {
+		if j.Role == "arbiter" {
+			t.Fatal("unexpected arbiter launch")
+		}
+	}
+	if len(release.ArbitrationEvidence(s)) != 0 {
+		t.Fatal("unexpected arbitration evidence")
+	}
+}
+
 func TestDualReviewTwoWayBarrierAndSequentialNegatives(t *testing.T) {
 	// 1. Sequential negative tests (both orders): prove two-way barrier MUST fail sequentially.
 	for _, order := range [][]string{{"spec_critic", "critic"}, {"critic", "spec_critic"}} {
@@ -429,6 +441,7 @@ func TestDualReviewTwoWayBarrierAndSequentialNegatives(t *testing.T) {
 	if !release.Green(s, p) || p.L2 == "" || p.L2Spec == "" || p.SharedCriticFamily || p.AttemptID == "" || p.ManifestSHA256 != manifest {
 		t.Fatalf("unexpected dual proof P1: %+v", p)
 	}
+	assertNoArbitration(t, s, h)
 	wRun := s.Runs[p.Worker]
 	c5B := s.Runs[p.L2]
 	c5A := s.Runs[p.L2Spec]
@@ -486,7 +499,8 @@ func TestDualReviewSiblingCancelAndIndependentArbitration(t *testing.T) {
 	if !h.specCanceled {
 		t.Fatalf("expected blocked 5A sibling to be cancelled and drained")
 	}
-	if s.Tasks["T01"].Status != "rework" || !strings.Contains(s.Tasks["T01"].Feedback, "P1 missing nil guard") {
+	assertNoArbitration(t, s, h)
+	if len(s.Proofs) != 0 || s.Tasks["T01"].Status != "rework" || !strings.Contains(s.Tasks["T01"].Feedback, "P1 missing nil guard") {
 		t.Fatalf("expected T01 in rework with 5B finding, got %+v", s.Tasks["T01"])
 	}
 	for _, r := range s.Runs {
@@ -526,9 +540,81 @@ func TestDualReviewSiblingCancelAndIndependentArbitration(t *testing.T) {
 	if s2.Runs[p.SpecArbiter].ArbiterTargetRunID != p.L2Spec {
 		t.Fatalf("5A spec arbiter target mismatch: got %q want %q", s2.Runs[p.SpecArbiter].ArbiterTargetRunID, p.L2Spec)
 	}
+	rows := release.ArbitrationEvidence(s2)
+	if len(rows) != 1 || rows[0].ProofID != p.ID || len(rows[0].Runs) != 6 ||
+		rows[0].Runs[3].RunID != p.SpecArbiter || rows[0].Runs[3].TargetRunID != p.L2Spec ||
+		rows[0].Runs[5].RunID != p.Arbiter || rows[0].Runs[5].TargetRunID != p.L2 {
+		t.Fatalf("dual deadlock lost a branch: %+v", rows)
+	}
 	recon, ok := reconstructGreenProof(s2, s2.Tasks["T01"], base2, base2, "main", e2.checks())
 	if !ok || recon.L2 != p.L2 || recon.L2Spec != p.L2Spec || recon.Arbiter != p.Arbiter || recon.SpecArbiter != p.SpecArbiter {
 		t.Fatalf("reconstructGreenProof failed for dual arbitrated proof: ok=%v recon=%+v want=%+v", ok, recon, p)
+	}
+}
+
+func TestDualReviewConditionalArbitration(t *testing.T) {
+	for _, scenario := range []string{"5A", "5B", "ordinary rework", "no third family"} {
+		t.Run(scenario, func(t *testing.T) {
+			root, base, b := setupProfileEnv(t, false)
+			manifest := seedPostCutoverDualTask(t, root, base, b, book.Task{
+				Profile: book.ProfileFeature, Role: "worker", Release: "unverified", RequireSpecReview: true, Title: "Conditional arbitration",
+			})
+			h := &dualHarness{barrier: newTwoWayBarrier(30 * time.Second)}
+			switch scenario {
+			case "ordinary rework":
+				h.specVerdict, h.specFinding = "REQUEST_CHANGES", "P0 missing required check"
+				h.criticVerdict = "APPROVE"
+			case "5A":
+				h.specVerdict = "DEADLOCK"
+			default:
+				h.criticVerdict = "DEADLOCK"
+			}
+			e := makeDualEngine(root, base, b, h, false)
+			if scenario == "no third family" {
+				e.Limits.Quota = map[string]int{"agy/gemini-4-neon": 90, "codex/gpt-6.3-astra": 85}
+			}
+			if err := e.Tick(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			s, err := b.View(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch scenario {
+			case "ordinary rework":
+				assertNoArbitration(t, s, h)
+				if len(s.Proofs) != 0 || s.Tasks["T01"].Status != "rework" || !strings.Contains(s.Tasks["T01"].Feedback, h.specFinding) {
+					t.Fatal("a P0 finding must request rework, not arbitration")
+				}
+				return
+			case "no third family":
+				assertNoArbitration(t, s, h)
+				deadlocked := false
+				for _, r := range s.Runs {
+					if r.Role == "critic" && r.Verdict == "DEADLOCK" {
+						deadlocked = true
+					}
+				}
+				if !deadlocked || len(s.Proofs) != 0 || s.Tasks["T01"].Status != "waiting_owner" || !strings.Contains(s.Questions["Q1"].Text, "QUOTA_EMPTY") {
+					t.Fatal("unavailable independent arbiter must leave the deadlock unresolved")
+				}
+				return
+			}
+			p := s.Proofs["P1"]
+			target, arb, sibling, extra := p.L2, p.Arbiter, p.L2Spec, p.SpecArbiter
+			if scenario == "5A" {
+				target, arb, sibling, extra = sibling, extra, target, arb
+			}
+			c, a := s.Runs[target], s.Runs[arb]
+			if !release.Green(s, p) || extra != "" || s.Runs[sibling].Verdict != "APPROVE" || c.Verdict != "DEADLOCK" ||
+				a.ArbiterTargetRunID != c.ID || a.Family == c.Family || a.Family == s.Runs[p.Worker].Family || a.Start < c.End ||
+				a.SHA != p.SHA || a.AttemptID != p.AttemptID || a.ManifestSHA256 != manifest || a.Verdict != "APPROVE" {
+				t.Fatal("missing independent targeted approval or sibling approval")
+			}
+			if rows := release.ArbitrationEvidence(s); len(rows) != 1 || len(rows[0].Runs) != 5 || rows[0].SharedCriticFamily {
+				t.Fatalf("single-branch arbitration: %+v", rows)
+			}
+		})
 	}
 }
 
