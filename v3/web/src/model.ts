@@ -31,6 +31,9 @@ export type Task = Row & {
   Branch?: string;
   Parent?: string;
   Preferred?: string;
+  SpecReviewID?: string;
+  SpecPath?: string;
+  FastTrack?: boolean;
   Simplify?: boolean;
   Simplification?: string;
   SimplifyReason?: string;
@@ -52,12 +55,47 @@ export type Run = {
   Start: number;
   End: number;
   Attempt: number;
+  AttemptID?: string;
+  ArbiterTargetRunID?: string;
+  ManifestSHA256?: string;
   Exit?: number;
   Rework: boolean;
   Limit: boolean;
   Verdict: string;
   Error: string;
   SHA: string;
+};
+// Detached api.OwnerTrackRun projection, never the raw Book fact or a code Run.
+export type OwnerTrackRun = {
+  ID: string;
+  Project: string;
+  Kind: "research" | "colab" | "benchmark" | "experiment";
+  Provider: string;
+  Family: string;
+  Model: string;
+  ParentID?: string;
+  Start: number;
+  End: number;
+  DurationMS: number;
+  Status: "running" | "ok" | "failed" | "cancelled" | "infra_failed" | "unknown";
+  Exit: number | null;
+  SummaryCode?:
+    | "completed"
+    | "nonzero"
+    | "signal"
+    | "abandoned"
+    | "launch_failed"
+    | "turn_unconfirmed"
+    | "lost";
+  TokensKnown: boolean;
+  CacheKnown: boolean;
+  CostKnown: boolean;
+  ChargeKnown: boolean;
+  TokensIn: number | null;
+  TokensOut: number | null;
+  CachedTokens: number | null;
+  CostMicro: number | null;
+  ChargeMicro: number | null;
 };
 export type Check = {
   ID: string;
@@ -83,6 +121,11 @@ export type Proof = {
   L1?: string;
   L2?: string;
   L2Spec?: string;
+  AttemptID?: string;
+  SharedCriticFamily?: boolean;
+  ReviewedSHA?: string;
+  RebaseL1?: string;
+  SimplifyL1?: string;
   SimplifiedFrom?: string;
   SimplifyFinder?: string;
   SimplifyApply?: string;
@@ -218,11 +261,20 @@ export type State = {
   Decisions?: Record<string, Decision>;
   Signals?: Record<string, Mark>;
   Runs?: Record<string, Run>;
+  TrackRuns?: Record<string, OwnerTrackRun>;
   Checks?: Record<string, Check>;
   Proofs?: Record<string, Proof>;
   Queues?: Record<string, { At: number; Expected: string; Chosen: string }>;
   Hosts: Record<string, Host | null>;
   Quota: Record<string, number> | null;
+  quota_latest?: {
+    seat: string;
+    at_ms: number;
+    remaining: number | null;
+    status: string;
+  }[] | null;
+  heartbeats?: Record<string, number> | null;
+  stale?: boolean;
   Probes?: Record<string, string>;
   auth_warnings?: AuthWarning[];
   mem_guards?: MemGuard[];
@@ -301,6 +353,11 @@ export function actionableSpecReviews(state: State) {
 
 export const labels: Record<string, string> = {
   running: "В работе",
+  unconfirmed: "Нет свежего сигнала",
+  conflict: "Конфликт статусов",
+  unknown: "Итог неизвестен",
+  infra_failed: "Сбой инфраструктуры",
+  pending: "В ожидании",
   done: "Готово",
   ok: "Готово",
   queued: "В очереди",
@@ -400,6 +457,8 @@ export const tone = (s: string) =>
     ? "green"
     : [
           "failed",
+          "infra_failed",
+          "conflict",
           "fail",
           "timeout",
           "rework",
@@ -410,6 +469,8 @@ export const tone = (s: string) =>
       ? "red"
       : [
             "running",
+            "unconfirmed",
+            "unknown",
             "checking",
             "reviewing",
             "waiting_owner",
@@ -479,6 +540,32 @@ export function pickDefaultRequest(
 ): Row | undefined {
   return sortRequests(requests, tasks, runs)[0];
 }
+
+// The six views of a ticket are distinct from the legacy four-run readout below.
+export type PipelineStage = {
+  key: "spec" | "deps" | "work" | "review" | "simplify" | "proof";
+  name: string;
+  summary: string;
+  facts: [string, string][];
+  runs?: Run[];
+};
+export type PipelineNode = {
+  id: string;
+  task?: Task;
+  missing?: "absent" | "outside";
+  prerequisites: string[];
+  dependents: string[];
+  blocked: string;
+  conflicts: string[];
+  runs: Run[];
+  proofs: Proof[];
+};
+export type PipelineDAG = {
+  nodes: Map<string, PipelineNode>;
+  levels: PipelineNode[][];
+  order: PipelineNode[];
+  initial?: string;
+};
 
 export type StageInfo = {
   key: "worker" | "l1" | "l2" | "proof";
