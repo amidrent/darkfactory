@@ -1,4 +1,4 @@
-# Native release hooks: operator contract (M1-42)
+# Native release hooks and retirement: operator contract (M1-42, M1-58)
 
 `v3/ops/cutover/release-hook` verifies one enrolled project and one approved attempt. It does **not** authorize publication, push Git refs, start CI jobs, restart itself, or write the Book. Keep publication off until the controller, independent site adapters and activation service have passed the staged cutover gate. A test fixture is not live evidence.
 
@@ -79,3 +79,51 @@ Provision a separate service-owned Unix stream socket: `activate.sock` for ordin
 4. On timeout, disconnect, process replacement or uncertain effect, **freeze**. Reconcile the journal, private signed receipts, actual local/remote heads and installed digests. Never retry a mutation based on missing stdout. Revoke unverified launch authority and restore only the previously verified manifest and matching tools under the fence. No force push, history rewrite, second publisher or speculative second rollback.
 
 At the authorized live gate, capture private timestamps, exact installed hashes, observed results and evidence digests for each of the eight real actions, including rejection of a mismatched expected digest in an isolated verification copy. Rotate the baseline and regenerate enrollment only after reconciliation. Until then: **[CODE ONLY — NOT ENABLED LIVE]**.
+
+## M1-58 · Retire the old publishers and comparison previews
+
+**[CODE ONLY — NOT ENABLED LIVE]**. No host retirement, native shipment or restart is claimed here. `v3/ops/cutover/retire-units.sh` is a staged operator gate, not a service installer. It measures and records; only an authorized operator in a separate terminal changes units or routes. This is one combined window: **both** handovers must pass before the first removal instruction. Never remove legacy promoters to make a failing check pass.
+
+### Required installed matrix (8/8)
+
+| Project | Branch | Live smoke | Proof to include |
+|---|---|---|---|
+| `darkfactory` | `main` | `factory-live` | Previously covered; same revision and running image as M1-54 |
+| `agent-catalog` | `main` | `catalog-read` | Previously covered; installed entry |
+| `bsu-cabinet-skill` | `main` | `cabinet-read` | Previously covered; deployed skill |
+| `lh-interview-coach` | `main` | `coach-read` | Previously covered; original private HTTPS listener |
+| `hilbert-agent` | `main` | `hilbert-read` | M1-64, factory connection |
+| `music-restoration` | `master` | `audio-read` | M1-62, reference processing |
+| `autoresearcher` | `main` | `research-read` | M1-61, deterministic dry run |
+| `armwrestling-world-model` | `main` | `model-read` | M1-65, private destination and local metadata only |
+
+No grandfathering. Each row needs its own final Book proof, `Merge = Push = CI = Deploy = Smoke = S`, no failure or rollback, and the latest journal result must be successful smoke for that task, attempt, S and target manifest with local, remote and deployed heads all S. `dfc status --json` must report **both** `accepted` (Green) **and** `published` (`release.Verified`) on the same head as `dfc book verify` and the checksum-verified Book projection. Historical local proofs and old journal successes behind a newer intent do not count. The two locked projects must remain unpublished.
+
+The gate rechecks each completed release using **only** its pinned read-only `smoke` executable and the fixed registry above, not a replay of deploy or a new release. Keep the matching `binding.json`, `site.json`, hooks and installed targets in place. The journal smoke, proof and control observations must be less than 24 hours old and not future-dated at each check. If stale, hold the window and obtain fresh authorized evidence; never edit timestamps or repeat a real owner action to manufacture a receipt.
+
+### Private preparation
+
+1. **Before native enablement**, freeze every legacy promotion trigger, drain and persistently mask its service (including service-only installations) on all four hosts per `publish-preflight.sh`. Retain the original fragments, links, drop-ins, prior state, last successful invocation, consumer/deployment recipe inventory and checksums in a tested private archive. Do not discard them during canary. After eight actual native shipments, hold new work and publication under the single-publisher fence. Keep the installed services available for read-only probes. Obtain D-116 approval for the exact change set, backup manifest, restart and recovery channel.
+2. Use the service account on the worker, from a clean reviewed checkout at the installed Darkfactory S, in a maintenance session that survives the controlled manager restart. Use Bash, Python 3.11+, Git, OpenSSH and the installed `~/.local/bin/dfc` with `~/.local/state/df3-live/book.db`. All four Linux hosts need their user manager, `systemd-analyze`, `crontab`, `ps`, `ss` and Tailscale. Set `umask 077`. `$D` is a fresh absolute `0700` directory outside Git with a simple path; private directories `0700`, regular input files `0600`, service-owned, no links. Keep host identities, commands, receipts and archives out of Git.
+3. The recorded [M1-06 decision](../v3/web/DESIGN.md) closing §6 is **`OWNER-035-UDN-20261221-L1-GRAPHITE-FOCUS`** (L1 DAG, Graphite, Focus, System mode). A recommendation or another ID is insufficient. Independently obtain the [M1-54 live forward package](private-control-plane.md) as `$D/control/`: exact `plan.json`, `observations.json`, `phone.evidence`, `challenge.json` and `outside.json`. Verify provenance and no subsequent rollback with its custodian. Require the six ordered steps through `phone`, matching plan, image, revision, physical evidence digest and nonce-bound off-tailnet denial. `rollback.json`, offline results or a browser-only check cannot qualify.
+4. On each host, `retire-units.sh --inspect` redirected to a private file inventories without changing service state. Review the actual aliases, reverse dependencies, timers, paths, sockets, transient units, drop-ins, processes, cron, routes and listener ownership. Reconcile any opaque wrappers manually. Stage `$D/backups/<sha256>` for every reported backup digest: exact fragment/drop-in bytes or the literal link target bytes without an added newline. Preserve the separate path-to-digest and authorization manifest. Pin the three peers' verified SSH host keys in `$D/known_hosts`; no auto-learning.
+5. Assemble `$D/plan.json` with **exactly** the following fields. All digests are lowercase SHA-256 of exact bytes; S is 40 lowercase hex characters. An independent release authority reviews the complete plan against trusted originals and supplies its raw digest `$PIN` out of band. A digest computed from unreviewed input grants no authority.
+
+| Key | Content |
+|---|---|
+| `decision` | Exact §6 ID above |
+| `control_sha256` | M1-54 `observations.json` digest |
+| `known_hosts` | Digest of this window's `known_hosts` |
+| `nodes` | Exactly `worker`, `hub`, `peer-1`, `peer-2`, each with distinct `machine` (digest of the machine ID file including LF); nonlocal entries also have `target` (`user@host` for pinned batch SSH). |
+| `projects` | Exactly the eight slugs above, each `{"proof":"<P-number>","sha":"<S>","manifest":"<site.json digest>"}`. Pin the actual deployed attempt, not the review manifest or a baseline. |
+
+### Live sequence and rollback freeze
+
+Run `v3/ops/cutover/retire-units.sh --live "$D" "$PIN"`. Wait for each prompt. Confirm only the named action after it is complete. Do not reset failures or operate on unrelated units.
+
+1. **Before:** verify all hosts and backups, eight live matrices and both preview prerequisites. `before.json` is durably written **before** permission to retire anything. For `df-hub-github-promote` and `df-armwrestling-promote`, active or merely disabled pushers are a conflict. For `df-web-proto-preview`, `df-web-v21-preview-7321`, the actual `df-web-v21-audit.service` and related units, disable/stop only approved timers, paths and sockets first (`systemctl --user disable --now` where applicable); drain outstanding activations. Keep masks and service fragments in place.
+2. **Drained:** only after `drained.json`, stop and disable the approved services, withdraw comparison routes, archive authorized fragments, aliases, enablement links, masks and drop-ins outside **all** unit search paths. Do not expose a lower-priority unit behind a mask. Run `systemctl --user daemon-reload`. Check callers and logs.
+3. **Retired → restarted:** require no matching units, triggers, leftover aliases, preview routes or listener on `:7321` and no failed consumers. After `retired.json`, perform the authorized controlled user-manager restarts under freeze. A reload alone is insufficient. Require changed manager identity on each host and repeat all checks, including installed smoke. Keep `restarted.json` and its digest with the previous three records. Each live record attaches the exact §6 ID, M1-54 observation and digest, Book head, eight matrices and host inventory evidence. The [M1-59 full-cycle and signed four-host acceptance check](fleet-health.md) remains separate.
+4. **Any conflict, timeout or partial change:** stop native publication first, hold the queue, retain all evidence and reconcile the Book, heads, installed bytes and consumers. No automatic retry or replay into a used window. Restore the last safe signed replacement manifest under the fence; restore only necessary noncompeting units in reverse order. Never restart, unmask for use or reinstall a legacy pusher. A necessary preview may return **only** with separate authorization, loopback-only on a checked free port, no private comparison route restored by default. Keep publication frozen until independently reconciled.
+
+For isolated L1 use `--self-test` (registry only) or `--offline "$D" "$PIN"` with the synthetic `offline.json`, `sites/` and separate `installed/` tree defined in `v3/ops/cutover/retire_units_test.go`. Replay consumes four ordered inventories and smoke replies, checks actual fixture bytes and never invokes a manager, SSH or release executable or produces live receipts. Run `cd v3 && go test -race -count=1 ./ops/cutover && go test -race -count=1 ./internal/release` sequentially.
