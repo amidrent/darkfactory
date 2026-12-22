@@ -119,14 +119,19 @@ func (w *pulseWriter) seed(b *book.Book, members []Member, at int64) error {
 }
 
 func (w *pulseWriter) tick(b *book.Book, members []Member, at int64) error {
+	state, err := b.View(0)
+	if err != nil {
+		return err
+	}
+	if w.store != nil && w.store.ForBook(state) == nil {
+		w.releaseStore()
+	}
 	if w.store == nil {
 		dir, err := b.PinnedDir()
 		if err != nil {
 			return err
 		}
-		// Unmigrated Books use the empty generation. Never adopt the
-		// generation claimed by an unrelated operational database.
-		w.store, err = telemetry.OpenStore(filepath.Join(dir, "telemetry.db"), "")
+		w.store, err = telemetry.OpenForBook(filepath.Join(dir, "telemetry.db"), state, true)
 		if err != nil {
 			w.degraded(err)
 		}

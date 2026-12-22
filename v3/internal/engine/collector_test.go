@@ -5,10 +5,12 @@ import (
 	"df3/internal/runtime"
 	"df3/internal/specreview"
 	"df3/internal/telemetry"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -39,12 +41,13 @@ func openCollectorTestBook(t *testing.T, dir string) *book.Book {
 // representations and the absence of recurring Book signals on every read.
 func checkQuotaStore(t *testing.T, b *book.Book, want map[runtime.Seat]int) int64 {
 	t.Helper()
-	for id, sig := range dispatchState(t, b).Signals {
+	state := dispatchState(t, b)
+	for id, sig := range state.Signals {
 		if strings.HasPrefix(id, "subscription:") || sig.Kind == "subscription" {
 			t.Fatalf("subscription leaked into Book: %s", id)
 		}
 	}
-	store, err := telemetry.OpenStoreReadOnly(pulsePath(t, b), "")
+	store, err := telemetry.OpenForBook(pulsePath(t, b), state, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1432,6 +1435,220 @@ func TestOpenCodeGoStructuredFieldsOverridePercentAndStatusFailsClosed(t *testin
 		got := (Collector{Seats: seats}).collect(t.Context(), "pi")
 		if len(got) != 0 {
 			t.Fatalf("empty HOME must fail closed instead of reading CWD-relative feed: %v", got)
+		}
+	})
+}
+
+// addValidMigrationReceipt appends a valid one-time 64-hex migration receipt
+// at the current Book head, matching the reducer's predecessor invariants.
+func addValidMigrationReceipt(t *testing.T, b *book.Book, generation string) {
+	t.Helper()
+	if len(generation) != 64 || strings.Trim(generation, "0123456789abcdef") != "" {
+		t.Fatalf("invalid test generation %q", generation)
+	}
+	before := dispatchState(t, b)
+	if len(before.MigrationReceipts) != 0 {
+		t.Fatal("Book already has a migration receipt")
+	}
+	sourceSeq := max(before.Seq, 1)
+	if err := b.Change(0, "migration_receipt", func(x *book.Tx) error {
+		x.Put(book.MigrationReceipt{
+			ID:                   generation,
+			SourceHeadSHA256:     generation,
+			SourceSeq:            sourceSeq,
+			KeptRows:             before.Seq,
+			DroppedTelemetryRows: sourceSeq - before.Seq,
+			SplitMembers:         0,
+			BackupSHA256:         strings.Repeat("b", 64),
+			PolicyVersion:        "test",
+			AtMs:                 x.At,
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCollectorRefreshMigratedGeneration(t *testing.T) {
+	t.Run("migrated", func(t *testing.T) {
+		root := t.TempDir()
+		b := openCollectorTestBook(t, root)
+		generation := strings.Repeat("f", 64)
+		addValidMigrationReceipt(t, b, generation)
+		file := filepath.Join(root, "probe")
+		if err := os.WriteFile(file, []byte("64"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		c := Collector{Book: b, Seats: []runtime.Seat{agentA}, Probes: map[string]Probe{"codex": {File: file}}}
+		if err := c.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		checkQuotaStore(t, b, map[runtime.Seat]int{agentA: 64})
+		if _, err := telemetry.OpenStoreReadOnly(pulsePath(t, b), ""); !errors.Is(err, telemetry.ErrGeneration) {
+			t.Fatalf("migrated telemetry store accepted empty generation: %v", err)
+		}
+		state := dispatchState(t, b)
+		if state.MigrationReceipts[generation].ID != generation {
+			t.Fatal("migration receipt missing from verified state")
+		}
+		q := telemetry.RoutingQuota(t.Context(), b, state, []runtime.Seat{agentA}, time.Now().UnixMilli(), 900_000, nil)
+		if q[key(agentA)] != 64 {
+			t.Fatalf("routing quota on migrated Book = %v, want %d", q, 64)
+		}
+	})
+
+	t.Run("unmigrated", func(t *testing.T) {
+		root := t.TempDir()
+		b := openCollectorTestBook(t, root)
+		file := filepath.Join(root, "probe")
+		if err := os.WriteFile(file, []byte("53"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		c := Collector{Book: b, Seats: []runtime.Seat{agentA}, Probes: map[string]Probe{"codex": {File: file}}}
+		if err := c.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		checkQuotaStore(t, b, map[runtime.Seat]int{agentA: 53})
+		if _, err := telemetry.OpenStoreReadOnly(pulsePath(t, b), strings.Repeat("1", 64)); !errors.Is(err, telemetry.ErrGeneration) {
+			t.Fatalf("unmigrated telemetry store accepted nonempty generation: %v", err)
+		}
+		state := dispatchState(t, b)
+		if len(state.MigrationReceipts) != 0 {
+			t.Fatal("unmigrated fixture gained a receipt")
+		}
+		q := telemetry.RoutingQuota(t.Context(), b, state, []runtime.Seat{agentA}, time.Now().UnixMilli(), 900_000, nil)
+		if q[key(agentA)] != 53 {
+			t.Fatalf("routing quota on unmigrated Book = %v, want %d", q, 53)
+		}
+	})
+
+	t.Run("rejects_unpinned_store", func(t *testing.T) {
+		root := t.TempDir()
+		b := openCollectorTestBook(t, root)
+		generation := strings.Repeat("f", 64)
+		addValidMigrationReceipt(t, b, generation)
+		path, err := telemetry.BookStorePath(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store, err := telemetry.OpenStore(path, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+		file := filepath.Join(root, "probe")
+		if err := os.WriteFile(file, []byte("64"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		c := Collector{Book: b, Telemetry: store, Seats: []runtime.Seat{agentA}, Probes: map[string]Probe{"codex": {File: file}}}
+		if err := c.Refresh(t.Context()); !errors.Is(err, telemetry.ErrGeneration) {
+			t.Fatalf("collector accepted unpinned migrated store: %v", err)
+		}
+		if rev, err := store.Revision(t.Context()); err != nil || rev != 0 {
+			t.Fatalf("unpinned store mutated: revision=%d err=%v", rev, err)
+		}
+	})
+}
+
+func TestQuotaRunnerRefreshMigratedGeneration(t *testing.T) {
+	t.Run("migrated", func(t *testing.T) {
+		root := t.TempDir()
+		b := openCollectorTestBook(t, root)
+		generation := strings.Repeat("a", 64)
+		addValidMigrationReceipt(t, b, generation)
+		file := filepath.Join(root, "probe")
+		if err := os.WriteFile(file, []byte("58"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		q := &quotaRunner{book: b, probes: map[string]Probe{"codex": {File: file}}, seats: []runtime.Seat{agentA}, degradedState: new(atomic.Bool)}
+		if err := q.refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer q.close()
+		if q.store == nil {
+			t.Fatal("quotaRunner did not open a store")
+		}
+		state := dispatchState(t, b)
+		if q.store.ForBook(state) == nil {
+			t.Fatal("quotaRunner store is not pinned to the migrated generation")
+		}
+		checkQuotaStore(t, b, map[runtime.Seat]int{agentA: 58})
+		if _, err := telemetry.OpenStoreReadOnly(pulsePath(t, b), ""); !errors.Is(err, telemetry.ErrGeneration) {
+			t.Fatalf("migrated quota store accepted empty generation: %v", err)
+		}
+		if got := telemetry.RoutingQuota(t.Context(), b, state, []runtime.Seat{agentA}, time.Now().UnixMilli(), 900_000, nil)[key(agentA)]; got != 58 {
+			t.Fatalf("quotaRunner read migrated quota %d, want %d", got, 58)
+		}
+	})
+
+	t.Run("unmigrated", func(t *testing.T) {
+		root := t.TempDir()
+		b := openCollectorTestBook(t, root)
+		file := filepath.Join(root, "probe")
+		if err := os.WriteFile(file, []byte("44"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		q := &quotaRunner{book: b, probes: map[string]Probe{"codex": {File: file}}, seats: []runtime.Seat{agentA}}
+		if err := q.refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer q.close()
+		state := dispatchState(t, b)
+		if q.store == nil || q.store.ForBook(state) == nil {
+			t.Fatal("unmigrated quotaRunner store is not pinned to the empty generation")
+		}
+		checkQuotaStore(t, b, map[runtime.Seat]int{agentA: 44})
+		if _, err := telemetry.OpenStoreReadOnly(pulsePath(t, b), strings.Repeat("2", 64)); !errors.Is(err, telemetry.ErrGeneration) {
+			t.Fatalf("unmigrated quota store accepted nonempty generation: %v", err)
+		}
+	})
+
+	t.Run("book_error_fatal", func(t *testing.T) {
+		root := t.TempDir()
+		b := openCollectorTestBook(t, root)
+		addValidMigrationReceipt(t, b, strings.Repeat("a", 64))
+		file := filepath.Join(root, "probe")
+		if err := os.WriteFile(file, []byte("58"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		q := &quotaRunner{book: b, probes: map[string]Probe{"codex": {File: file}}, seats: []runtime.Seat{agentA}, degradedState: new(atomic.Bool)}
+		if err := q.refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer q.close()
+		b.Close()
+		if err := q.refresh(t.Context()); err == nil {
+			t.Fatal("Book view error was swallowed as advisory degradation")
+		}
+		if q.degradedState.Load() {
+			t.Fatal("Book view error marked quota telemetry degraded")
+		}
+	})
+
+	t.Run("telemetry_error_advisory", func(t *testing.T) {
+		root := t.TempDir()
+		b := openCollectorTestBook(t, root)
+		addValidMigrationReceipt(t, b, strings.Repeat("a", 64))
+		path, err := telemetry.BookStorePath(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(root, "probe")
+		if err := os.WriteFile(file, []byte("58"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		q := &quotaRunner{book: b, probes: map[string]Probe{"codex": {File: file}}, seats: []runtime.Seat{agentA}, degradedState: new(atomic.Bool)}
+		if err := q.refresh(t.Context()); err != nil {
+			t.Fatalf("telemetry open failure was fatal: %v", err)
+		}
+		if !q.degradedState.Load() {
+			t.Fatal("telemetry open failure did not mark quota degraded")
+		}
+		if q.store != nil {
+			t.Fatal("failed telemetry open left a store handle")
 		}
 	})
 }

@@ -42,7 +42,15 @@ func (s *Store) CheckQuotaBook(b *book.Book) error {
 	if err != nil {
 		return err
 	}
-	if s == nil || s.path != path || s.generation != "" {
+	state, err := b.View(0)
+	if err != nil {
+		return err
+	}
+	generation, err := bookGeneration(state)
+	if err != nil {
+		return err
+	}
+	if s == nil || s.path != path || s.generation != generation {
 		return ErrGeneration
 	}
 	return checkStoreIdentity(path, s.fileID)
@@ -298,7 +306,11 @@ func RoutingQuota(ctx context.Context, b *book.Book, state book.State, seats []r
 	if err != nil {
 		return nil
 	}
-	observations, _ := VerifiedSubscriptions(ctx, path, "", seats, now, maxAgeMs)
+	generation, err := bookGeneration(state)
+	if err != nil {
+		return nil
+	}
+	observations, _ := VerifiedSubscriptions(ctx, path, generation, seats, now, maxAgeMs)
 	// The linker sets Testing only in go test binaries. Existing isolated
 	// adapter fixtures have no collector. Never seed a live or failed probe.
 	if testing.Testing() && fixture != nil {

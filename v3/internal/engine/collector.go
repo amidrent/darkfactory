@@ -467,9 +467,13 @@ func (c Collector) collect(ctx context.Context, provider string) map[string]int 
 func openQuotaStore(b *book.Book) (*telemetry.Store, error) {
 	path, err := telemetry.BookStorePath(b)
 	if err != nil {
-		return nil, err
+		return nil, &quotaRefreshBookError{err}
 	}
-	return telemetry.OpenStore(path, "")
+	state, err := b.View(0)
+	if err != nil {
+		return nil, &quotaRefreshBookError{err}
+	}
+	return telemetry.OpenForBook(path, state, true)
 }
 
 // quotaRefreshBookError marks a durable Book write failure so callers such as
@@ -483,6 +487,10 @@ func (c Collector) Refresh(ctx context.Context) error {
 	if c.Book == nil {
 		return fault.New("QUOTA_BOOK", "Open a Book before collecting quota")
 	}
+	state, err := c.Book.View(0)
+	if err != nil {
+		return &quotaRefreshBookError{err}
+	}
 	if c.Telemetry == nil {
 		store, err := openQuotaStore(c.Book)
 		if err != nil {
@@ -490,6 +498,12 @@ func (c Collector) Refresh(ctx context.Context) error {
 		}
 		defer store.Close()
 		c.Telemetry = store
+	}
+	if c.Telemetry.ForBook(state) == nil {
+		if _, pathErr := telemetry.BookStorePath(c.Book); pathErr != nil {
+			return &quotaRefreshBookError{pathErr}
+		}
+		return telemetry.ErrGeneration
 	}
 	if err := c.Telemetry.CheckQuotaBook(c.Book); err != nil {
 		if _, pathErr := telemetry.BookStorePath(c.Book); pathErr != nil {

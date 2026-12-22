@@ -235,12 +235,12 @@ func (q *quotaRunner) degraded(code error) {
 // portfolio loop keeps running.
 func (q *quotaRunner) refresh(ctx context.Context) error {
 	if q.store == nil {
-		path, err := telemetry.BookStorePath(q.book)
+		store, err := openQuotaStore(q.book)
 		if err != nil {
-			return err
-		}
-		store, err := telemetry.OpenStore(path, "")
-		if err != nil {
+			var bookErr *quotaRefreshBookError
+			if errors.As(err, &bookErr) {
+				return bookErr.err
+			}
 			if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 				return err
 			}
