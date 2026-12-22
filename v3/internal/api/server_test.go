@@ -147,10 +147,11 @@ func TestReplayEveryView(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if len(live.Tasks) != 14 || len(live.History) != 37 {
-		t.Fatal("seed")
+	proj := Project(live, live.Last, live.Last-86400000, true, false)
+	if len(live.Tasks) != 14 || len(live.History) != 57 || len(proj.History) != 38 {
+		t.Fatalf("seed tasks=%d history=%d", len(live.Tasks), len(proj.History))
 	}
-	for n, m := range live.History {
+	for n, m := range proj.History {
 		view := func() Snapshot {
 			s, e := b.View(m.At)
 			if e != nil {
@@ -159,7 +160,7 @@ func TestReplayEveryView(t *testing.T) {
 			return Project(s, m.At, m.At-86400000, true, false)
 		}
 		a := view()
-		if len(a.History) != n+1 || !reflect.DeepEqual(a.History, live.History[:n+1]) || !reflect.DeepEqual(a, view()) {
+		if len(a.History) != n+1 || !reflect.DeepEqual(a.History, proj.History[:n+1]) || !reflect.DeepEqual(a, view()) {
 			t.Fatalf("prefix %d", n)
 		}
 		for _, r := range a.Runs {

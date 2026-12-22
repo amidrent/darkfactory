@@ -83,7 +83,7 @@ try {
   ).body.getReader();
   assert.match(
     new TextDecoder().decode((await events.read()).value),
-    /data: 37/,
+    /data: 57/,
   );
   assert.equal(
     (
@@ -101,7 +101,7 @@ try {
   );
   assert.match(
     new TextDecoder().decode((await events.read()).value),
-    /data: 38/,
+    /data: 58/,
   );
   await events.cancel();
   const raw = new URLSearchParams({
@@ -148,7 +148,7 @@ try {
   const a = await rss(agent),
     s = await rss(server);
   console.log(
-    `replay=${state.History.length} SSE=37→38 mini=403/200 snapshot=ok signed=ok VmHWM server=${s}KiB agent=${a}KiB`,
+    `replay=${state.History.length} SSE=57→58 mini=403/200 snapshot=ok signed=ok VmHWM server=${s}KiB agent=${a}KiB`,
   );
   assert(a * 1024 < 10000000);
   assert(s * 1024 < 40000000);

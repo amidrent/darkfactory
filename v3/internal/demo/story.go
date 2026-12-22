@@ -59,6 +59,14 @@ func Seed(b *book.Book) error {
 	}
 	runs := []span{{1, 1, 8, 0, "worker", "ok"}, {2, 9, 21, 1, "check", "ok"}, {3, 9, 18, 0, "check", "fail"}, {3, 19, 28, 0, "worker", "ok"}, {3, 29, 34, 0, "check", "fail"}, {4, 9, 0, 2, "check", ""}, {7, 2, 12, 3, "worker", "ok"}, {8, 13, 21, 0, "worker", "ok"}, {8, 22, 26, 3, "check", "ok"}, {8, 27, 31, 1, "critic", "ok"}, {10, 1, 6, 1, "worker", "rate_limited"}, {10, 7, 12, 2, "worker", "ok"}, {11, 13, 18, 2, "worker", "ok"}, {11, 19, 24, 1, "check", "ok"}, {11, 25, 30, 3, "critic", "ok"}}
 	for minute := 1; minute <= 36; minute++ {
+		var rollbackBinding book.ReleaseBinding
+		if minute == 31 {
+			var err error
+			rollbackBinding, err = seedSimulatedRollback(b, start+int64(minute)*60000, "T08", "run7", "run8", "run9", base, sha)
+			if err != nil {
+				return err
+			}
+		}
 		kind := "progress"
 		if minute == 18 || minute == 34 {
 			kind = "rework"
@@ -74,7 +82,7 @@ func Seed(b *book.Book) error {
 				id := fmt.Sprintf("run%d", i)
 				t := x.Tasks[fmt.Sprintf("T%02d", v.n)]
 				if minute == v.a {
-					r := book.Run{ID: id, Task: t.ID, Machine: machines[v.m], Role: v.role, Start: x.At, Status: "running", Attempt: t.Rework + 1, Rework: t.Rework > 0, SHA: sha, Provider: "codex", Model: "gpt-6.3-astra", Family: "openai"}
+					r := book.Run{ID: id, Task: t.ID, Machine: machines[v.m], Role: v.role, Start: x.At, Status: "running", Attempt: t.Rework + 1, AttemptID: fmt.Sprintf("A%d", t.Rework+1), Rework: t.Rework > 0, SHA: sha, Provider: "codex", Model: "gpt-6.3-astra", Family: "openai"}
 					t.Status = "running"
 					if v.role == "critic" {
 						r.Provider = "agy"
@@ -90,6 +98,16 @@ func Seed(b *book.Book) error {
 					continue
 				}
 				r := x.Runs[id]
+				if minute == 31 && v.role == "critic" {
+					p, e := x.ReleaseProof(rollbackBinding)
+					if e != nil {
+						return e
+					}
+					if e := release.Record(x, p); e != nil {
+						return e
+					}
+					continue
+				}
 				r.End = x.At
 				r.Status = v.status
 				r.Verdict = "DONE"
@@ -124,14 +142,7 @@ func Seed(b *book.Book) error {
 				x.Put(r)
 				x.Put(t)
 				if v.role == "critic" {
-					p := book.Proof{Task: t.ID, SHA: sha, Hygiene: sha, Base: base, Main: base, Worker: fmt.Sprint("run", i-2), L1: fmt.Sprint("run", i-1), Files: 1, L2: id, Merge: sha, Push: sha, CI: sha}
-					if minute == 30 {
-						p.Deploy = sha
-						p.Smoke = sha
-					} else {
-						p.Failed = "deploy"
-						p.Rollback = base
-					}
+					p := book.Proof{Task: t.ID, AttemptID: r.AttemptID, SHA: sha, Hygiene: sha, Base: base, Main: base, Worker: fmt.Sprint("run", i-2), L1: fmt.Sprint("run", i-1), Files: 1, L2: id, Merge: sha, Push: sha, CI: sha, Deploy: sha, Smoke: sha}
 					if e := release.Record(x, p); e != nil {
 						return e
 					}
@@ -167,4 +178,63 @@ func Seed(b *book.Book) error {
 		}
 	}
 	return nil
+}
+
+func seedSimulatedRollback(b *book.Book, releaseAt int64, taskID, workerID, checkID, criticID, base, sha string) (book.ReleaseBinding, error) {
+	rev := strings.Repeat("d", 40)
+	dig := func(ch string) string { return strings.Repeat(ch, 64) }
+	at := releaseAt - 25
+	var critic book.Run
+	if err := b.Change(at, "release_step", func(x *book.Tx) error {
+		t := x.Tasks[taskID]
+		r := x.Runs[criticID]
+		r.End, r.Status, r.Verdict = x.At, "ok", "APPROVE"
+		t.Status = "releasing"
+		x.Put(r)
+		x.Put(t)
+		critic = r
+		return nil
+	}); err != nil {
+		return book.ReleaseBinding{}, err
+	}
+	var step book.ReleaseStep
+	at++
+	if err := b.Change(at, "release_step", func(x *book.Tx) error {
+		t := x.Tasks[taskID]
+		cand := book.Proof{Task: t.ID, AttemptID: critic.AttemptID, SHA: sha, Hygiene: sha, Base: base, Main: base, Branch: "main", Worker: workerID, L1: checkID, Files: 1, L2: critic.ID}
+		step = book.NewReleaseCandidate(t, cand, dig("1"), x.At)
+		return x.PutReleaseStep(step)
+	}); err != nil {
+		return book.ReleaseBinding{}, err
+	}
+	for _, s := range []struct {
+		stage string
+		ev    book.ReleaseEvidence
+	}{
+		{book.ReleaseMerge, book.ReleaseEvidence{Outcome: book.ReleaseOK, Observed: book.ReleaseHeads{Local: sha, Remote: base, Deployed: base}, EvidenceSHA256: dig("2")}},
+		{book.ReleasePush, book.ReleaseEvidence{Outcome: book.ReleaseOK, Observed: book.ReleaseHeads{Local: sha, Remote: sha, Deployed: base}, EvidenceSHA256: dig("3")}},
+		{book.ReleaseCI, book.ReleaseEvidence{Outcome: book.ReleaseOK, Observed: book.ReleaseHeads{Local: sha, Remote: sha, Deployed: base}, EvidenceSHA256: dig("4")}},
+		{book.ReleaseDeploy, book.ReleaseEvidence{Outcome: book.ReleaseFailed, Observed: book.ReleaseHeads{Local: sha, Remote: sha, Deployed: base}, EvidenceSHA256: dig("5"), FailureCode: "RELEASE_DEPLOY", FailureDigest: dig("6"), LogSHA256: dig("7")}},
+		{book.ReleaseCompensate, book.ReleaseEvidence{Outcome: book.ReleaseOK, Observed: book.ReleaseHeads{Local: sha, Remote: sha, Deployed: base}, EvidenceSHA256: dig("8"), RollbackCommit: rev, TreeEqual: true}},
+		{book.ReleaseRevertFF, book.ReleaseEvidence{Outcome: book.ReleaseOK, Observed: book.ReleaseHeads{Local: rev, Remote: sha, Deployed: base}, EvidenceSHA256: dig("9")}},
+		{book.ReleaseRevertPush, book.ReleaseEvidence{Outcome: book.ReleaseOK, Observed: book.ReleaseHeads{Local: rev, Remote: rev, Deployed: base}, EvidenceSHA256: dig("a")}},
+		{book.ReleaseRestore, book.ReleaseEvidence{Outcome: book.ReleaseOK, Observed: book.ReleaseHeads{Local: rev, Remote: rev, Deployed: base}, EvidenceSHA256: dig("b")}},
+		{book.ReleaseProbe, book.ReleaseEvidence{Outcome: book.ReleaseOK, Observed: book.ReleaseHeads{Local: rev, Remote: rev, Deployed: base}, EvidenceSHA256: dig("c")}},
+	} {
+		at++
+		if err := b.Change(at, "release_step", func(x *book.Tx) error {
+			step = step.Intent(s.stage, x.At)
+			return x.PutReleaseStep(step)
+		}); err != nil {
+			return book.ReleaseBinding{}, err
+		}
+		at++
+		if err := b.Change(at, "release_step", func(x *book.Tx) error {
+			step = step.Result(s.ev, x.At)
+			return x.PutReleaseStep(step)
+		}); err != nil {
+			return book.ReleaseBinding{}, err
+		}
+	}
+	return step.ReleaseBinding, nil
 }
