@@ -1,0 +1,21 @@
+# After authorization only: render both units without .in into the private
+# user unit directory, systemd-analyze --user verify both, then:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now df-track-reconcile.timer
+# Check the first service result, then run the track-audit.mjs activation plan.
+# Rollback: block new launches, disable --now the timer, wait for the oneshot,
+# preserve registry/intents/spool, resolve pending circuits and use the paired
+# track-install.py rollback. Never switch just one launcher or discard a queue.
+[Unit]
+Description=Retry durable Herdr reports independently of new launches
+
+[Timer]
+# First tick also covers a manager restart. dfc owns the persistent per-ID
+# retry deadlines (jittered exponential backoff up to 300s), not this clock.
+OnStartupSec=1s
+OnUnitInactiveSec=1s
+AccuracySec=100ms
+Unit=df-track-reconcile.service
+
+[Install]
+WantedBy=timers.target

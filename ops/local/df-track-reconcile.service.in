@@ -1,0 +1,26 @@
+# User unit, explicit installation only. Quiesce launches; verify the installed
+# pair with track-install.py self-test --dir @TRACK_DIR@ (not a source tree).
+# Render @TRACK_DIR@ as that absolute directory. From the same private track.json
+# as the adapter, render @SPOOL_DIR@ (including the default .track suffix) and
+# exactly one @TARGET_ARGS@, with each path separately systemd-quoted:
+#   --book "DB" --fleet "FLEET"  OR  --bridge "ORIGIN" --track-key-file "FILE"
+# Never render credential contents. Keep the units private; no shell or env flags.
+[Unit]
+Description=Reconcile Herdr turns, wrapper intents and pending reporter deliveries
+After=herdr-core.service
+StartLimitIntervalSec=30s
+StartLimitBurst=40
+
+[Service]
+Type=oneshot
+UMask=0077
+NoNewPrivileges=true
+Environment=PATH=%h/.local/bin:/usr/bin:/bin
+TimeoutStartSec=90s
+TimeoutStopSec=30s
+ExecStart="@TRACK_DIR@/track-hook.py" reconcile
+# A failed reconcile (including unavailable Core) must not starve the signed
+# outbox. ExecStopPost runs even then; neither failure is marked successful.
+ExecStopPost=%h/.local/bin/dfc track flush --write --json --spool-dir "@SPOOL_DIR@" @TARGET_ARGS@
+StandardOutput=journal
+StandardError=journal
