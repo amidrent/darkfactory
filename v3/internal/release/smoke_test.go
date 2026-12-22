@@ -183,16 +183,17 @@ func TestParseTarget(t *testing.T) {
 		return b
 	}
 	raw := encode(site)
-	got, err := ParseTarget(raw, sha, targetDigest, baseline)
-	if err != nil || !maps.Equal(got, target) {
-		t.Fatal("target not pinned", err)
+	rejectFor := func(project, name string, data []byte) {
+		t.Helper()
+		if got, err := ParseTarget(project, data, sha, targetDigest, baseline); !errors.Is(err, book.ErrDenied) || got != nil {
+			t.Errorf("%s/%s: expected target denial, got %v, %v", project, name, got, err)
+		}
 	}
 	reject := func(name string, data []byte) {
 		t.Helper()
-		if got, err := ParseTarget(data, sha, targetDigest, baseline); !errors.Is(err, book.ErrDenied) || got != nil {
-			t.Errorf("%s: expected target denial, got %v, %v", name, got, err)
-		}
+		rejectFor(publishingProject, name, data)
 	}
+	rejectFor("unlisted", "unknown project", raw)
 	reject("legacy target", encode(map[string]any{"sha": sha, "binding_sha256": targetDigest, "artifacts": target}))
 	reject("extra field", []byte(`{"extra":true,`+string(raw[1:])))
 	reject("case alias", []byte(strings.Replace(string(raw), `"task"`, `"Task"`, 1)))
@@ -222,6 +223,8 @@ func TestParseTarget(t *testing.T) {
 		{"unknown revision", "revision", revision + ".old"},
 		{"unknown primary", "primary", primary + ".old"},
 		{"unchanged", "artifacts", baseline},
+		{"stale revision with changed primary", "artifacts", map[string]string{revision: baseline[revision], primary: pin}},
+		{"revision without LF with changed primary", "artifacts", map[string]string{revision: digest([]byte(sha)), primary: pin}},
 		{"partial", "artifacts", map[string]string{revision: target[revision]}},
 		{"substituted", "artifacts", map[string]string{revision: target[revision], primary + ".old": pin}},
 		{"bad artifact", "artifacts", map[string]string{revision: target[revision], primary: strings.Repeat("0", 64)}},
@@ -230,13 +233,47 @@ func TestParseTarget(t *testing.T) {
 		{"missing checks", "tools", map[string]string{"observe": pin, "other": pin, "catalog-read": pin}},
 		{"extra tool", "tools", map[string]string{"observe": pin, "checks": pin, "catalog-read": pin, "extra": pin}},
 		{"bad action", "tools", map[string]string{"observe": pin, "checks": pin, "../probe": pin}},
+		{"another project's action", "tools", map[string]string{"observe": pin, "checks": pin, "audio-read": pin}},
 		{"bad tool pin", "tools", map[string]string{"observe": pin, "checks": pin, "catalog-read": "bad"}},
-		{"bad probe pin", "probe", map[string]string{"listener": "bad"}},
 		{"not a probe map", "probe", []string{pin}},
 	} {
 		m := maps.Clone(site)
 		m[tc.field] = tc.value
 		reject(tc.name, encode(m))
+	}
+	for _, tc := range []struct {
+		project, action string
+		probe           map[string]string
+	}{
+		{"darkfactory", "factory-live", map[string]string{}},
+		{"agent-catalog", "catalog-read", map[string]string{}},
+		{"bsu-cabinet-skill", "cabinet-read", map[string]string{}},
+		{"lh-interview-coach", "coach-read", map[string]string{"listener": pin}},
+		{"hilbert-agent", "hilbert-read", map[string]string{}},
+		{"music-restoration", "audio-read", map[string]string{"reference": pin, "baseline": pin, "candidate": pin}},
+		{"autoresearcher", "research-read", map[string]string{"baseline": pin, "candidate": pin}},
+		{"armwrestling-world-model", "model-read", map[string]string{}},
+	} {
+		m := maps.Clone(site)
+		m["tools"] = map[string]string{"observe": pin, "checks": pin, tc.action: pin}
+		m["probe"] = tc.probe
+		if got, err := ParseTarget(tc.project, encode(m), sha, targetDigest, baseline); err != nil || !maps.Equal(got, target) {
+			t.Fatalf("%s: target not pinned: %v, %v", tc.project, got, err)
+		}
+		extra := maps.Clone(tc.probe)
+		extra["extra"] = pin
+		m["probe"] = extra
+		rejectFor(tc.project, "extra probe key", encode(m))
+		for key := range tc.probe {
+			bad := maps.Clone(tc.probe)
+			m["probe"] = bad
+			bad[key] = strings.Repeat("0", 64)
+			rejectFor(tc.project, "invalid probe pin "+key, encode(m))
+			delete(bad, key)
+			rejectFor(tc.project, "missing probe key "+key, encode(m))
+			bad["other"] = pin
+			rejectFor(tc.project, "substituted probe key "+key, encode(m))
+		}
 	}
 }
 

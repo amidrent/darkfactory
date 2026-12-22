@@ -91,9 +91,37 @@ func (t Target) valid() bool {
 
 var siteID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 
+func exactPins(pins map[string]string, names ...string) bool {
+	if len(pins) != len(names) {
+		return false
+	}
+	for _, name := range names {
+		if !validDigest(pins[name]) {
+			return false
+		}
+	}
+	return true
+}
+
+// Mirror the native release-hook registry; new projects need an explicit schema.
+func validProbePins(project string, probe map[string]string) bool {
+	switch project {
+	case "darkfactory", "agent-catalog", "bsu-cabinet-skill", "hilbert-agent", "armwrestling-world-model":
+		return len(probe) == 0
+	case "lh-interview-coach":
+		return exactPins(probe, "listener")
+	case "music-restoration":
+		return exactPins(probe, "reference", "baseline", "candidate")
+	case "autoresearcher":
+		return exactPins(probe, "baseline", "candidate")
+	default:
+		return false
+	}
+}
+
 // ParseTarget accepts only the service-approved D-116 site.json for this
 // candidate. Never let a deploy response choose which files to hash.
-func ParseTarget(raw []byte, sha, bindingDigest string, baseline map[string]string) (map[string]string, error) {
+func ParseTarget(project string, raw []byte, sha, bindingDigest string, baseline map[string]string) (map[string]string, error) {
 	var binding, task, attempt, candidate, l1, revision, primary, activationKey string
 	var artifacts, tools, probe map[string]string
 	required := map[string]any{
@@ -113,23 +141,12 @@ func ParseTarget(raw []byte, sha, bindingDigest string, baseline map[string]stri
 	}
 	if !SHA.MatchString(sha) || candidate != sha || !validDigest(bindingDigest) || binding != bindingDigest ||
 		!siteID.MatchString(task) || !siteID.MatchString(attempt) || !validDigest(l1) || !validDigest(activationKey) ||
-		len(artifacts) != len(baseline) || revision == primary || artifacts[revision] == "" || artifacts[primary] == "" {
+		len(artifacts) != len(baseline) || revision == primary || artifacts[revision] != digest([]byte(sha+"\n")) || artifacts[primary] == "" {
 		return nil, book.ErrDenied
 	}
-	// The native hook additionally checks the action and probe names against
-	// the enrolled project's registry and verifies the pinned executables.
-	if len(tools) != 3 || tools["observe"] == "" || tools["checks"] == "" {
+	action := smokeAction(project)
+	if action == "" || !exactPins(tools, "observe", "checks", action) || !validProbePins(project, probe) {
 		return nil, book.ErrDenied
-	}
-	for name, pin := range tools {
-		if !siteID.MatchString(name) || !validDigest(pin) {
-			return nil, book.ErrDenied
-		}
-	}
-	for _, pin := range probe {
-		if !validDigest(pin) {
-			return nil, book.ErrDenied
-		}
 	}
 	changed := false
 	for path, old := range baseline {

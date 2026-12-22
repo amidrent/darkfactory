@@ -273,7 +273,7 @@ func (h hooks) target(sha string) (release.Target, map[string]string, error) {
 	if err != nil {
 		return release.Target{}, nil, errBinding
 	}
-	artifacts, err := release.ParseTarget(data, sha, t.ManifestSHA256, b.Artifacts)
+	artifacts, err := release.ParseTarget(b.Project, data, sha, t.ManifestSHA256, b.Artifacts)
 	if err != nil {
 		return release.Target{}, nil, errBinding
 	}
