@@ -3,6 +3,7 @@ import {
   list,
   taskStatusSince,
   type Candidate,
+  type Check,
   type OwnerTrackRun,
   type PipelineDAG,
   type PipelineNode,
@@ -15,6 +16,14 @@ import {
 
 const terminal = new Set(["done", "failed", "stopped", "cancelled"]);
 const working = new Set(["running", "checking", "reviewing", "arbitrating", "releasing"]);
+
+// Checks are keyed by check ID, while evidence binds to a run through Check.Run.
+export function checkForRun(state: State, runID: string): Check | undefined {
+  return (
+    state.Checks?.[runID] ??
+    Object.values(state.Checks ?? {}).find((check) => check.Run === runID)
+  );
+}
 
 // A project heartbeat is evidence of freshness, not a process exit. A daemon
 // heartbeat or a fresh quota observation says nothing about this project.
@@ -31,7 +40,7 @@ export function runStatus(state: State, run: Run, project = state.Tasks?.[run.Ta
       ? "running"
       : "unconfirmed";
   }
-  const check = run.Role === "check" && state.Checks?.[run.ID];
+  const check = run.Role === "check" ? checkForRun(state, run.ID) : undefined;
   if (
     run.End < run.Start ||
     run.End > state.At ||

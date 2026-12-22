@@ -344,6 +344,32 @@ describe("snapshot evidence", () => {
     expect(stages(state)[4].facts).toContainEqual(["Исходный SHA", "previous"]);
   });
 
+  test("L1 check evidence resolves by Check.Run when the map key differs from the run ID", () => {
+    const checkRun = run("r1", "check", { Exit: 0 });
+    const state = snapshot({
+      Tasks: { A: task("A", [], { Status: "done" }) },
+      Runs: { r1: checkRun },
+      Checks: {
+        C9: {
+          ID: "C9",
+          Run: "r1",
+          Path: "",
+          Duration: 1,
+          CPU: 0,
+          MiB: 0,
+          Passed: 0,
+          Failed: 3,
+          Skipped: 0,
+          Failure: "",
+          Exit: 1,
+        },
+      },
+    });
+    expect(runStatus(state, checkRun)).toBe("conflict");
+    expect(stages(state)[2].summary).toContain("L1: Конфликт статусов");
+    expect(render(state)).toContain("Проверки: прошло 0, ошибок 3, пропущено 0");
+  });
+
   test("quota warnings use strict <10 and missing quota is not zero", () => {
     const html = render(
       snapshot({

@@ -1,7 +1,7 @@
 import { useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { ArrowUpLeft, ChevronDown, GitFork, List, TriangleAlert } from "lucide-react";
 import { dur, label, type PipelineDAG, type PipelineNode, type State } from "../model";
-import { neighbor, pipelineStages, runStatus } from "../pipeline";
+import { checkForRun, neighbor, pipelineStages, runStatus } from "../pipeline";
 import { Stamp, Status } from "./Shared";
 import "../graph.css";
 
@@ -27,10 +27,12 @@ function Edges({
     function layout() {
       const edges: Edge[] = [];
       for (const node of graph.order) {
-        const source = buttons.current.get(node.id)!;
+        const source = buttons.current.get(node.id);
+        if (!source) continue;
         const y = source.offsetTop + source.offsetHeight;
         node.dependents.forEach((to, index) => {
-          const target = buttons.current.get(to)!;
+          const target = buttons.current.get(to);
+          if (!target) return;
           const parents = graph.nodes.get(to)!.prerequisites;
           const x =
             source.offsetLeft + (source.offsetWidth * (index + 1)) / (node.dependents.length + 1);
@@ -123,7 +125,7 @@ function Stages({ node, state }: { node: PipelineNode; state: State }) {
               ))}
             </dl>
             {stage.runs?.map((run) => {
-              const check = state.Checks?.[run.ID];
+              const check = checkForRun(state, run.ID);
               return (
                 <div className="dag-attempt" key={run.ID}>
                   <div className="spread">
