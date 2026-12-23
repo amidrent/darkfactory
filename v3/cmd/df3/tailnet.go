@@ -16,6 +16,8 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
+	"sync"
 	"time"
 
 	"df3/internal/api"
@@ -28,6 +30,7 @@ var errTailnetConfig = fault.New("SERVE_TAILNET_CONFIG", "Check the private list
 
 type tailnetFlags struct {
 	files, origins, owners []string
+	localAddrs, localUIDs  []string
 }
 
 func (o *tailnetFlags) register(f *flag.FlagSet) {
@@ -36,11 +39,14 @@ func (o *tailnetFlags) register(f *flag.FlagSet) {
 		return func(v string) error { *dst = append(*dst, v); return nil }
 	}
 	f.Func("tailnet-config", "private worker listener configuration", collect(&o.files))
-	f.Func("public-origin", "assert the pinned hub HTTPS origin", collect(&o.origins))
+	f.Func("local-tailscale-addr", "loopback backend for local Tailscale Serve", collect(&o.localAddrs))
+	f.Func("local-tailscale-uid", "local tailscaled UID (default 0)", collect(&o.localUIDs))
+	f.Func("public-origin", "assert the pinned HTTPS origin", collect(&o.origins))
 	f.Func("tailscale-owner", "assert the pinned owner login", collect(&o.owners))
 }
 
 func (o tailnetFlags) worker(addr string, privateLive bool) (*tailnetEndpoint, error) {
+	localServe := len(o.localAddrs)+len(o.localUIDs) != 0
 	// Unlike envCompatStrict, never trim an identity or repair a malformed
 	// origin. Check the aliases even if a flag already supplied a value.
 	for _, pair := range []struct {
@@ -48,7 +54,7 @@ func (o tailnetFlags) worker(addr string, privateLive bool) (*tailnetEndpoint, e
 		dst  *[]string
 	}{{"PUBLIC_ORIGIN", &o.origins}, {"TAILSCALE_OWNER", &o.owners}} {
 		a, b := os.Getenv("DF_"+pair.name), os.Getenv("DF3_"+pair.name)
-		if a != "" && b != "" && a != b {
+		if !localServe && a != "" && b != "" && a != b {
 			return nil, fault.New("ENV_CONFLICT", "Conflicting values set for DF_"+pair.name+" and DF3_"+pair.name)
 		}
 		for _, value := range []string{a, b} {
@@ -57,13 +63,31 @@ func (o tailnetFlags) worker(addr string, privateLive bool) (*tailnetEndpoint, e
 			}
 		}
 	}
+	ap, err := netip.ParseAddrPort(addr)
+	local := err == nil && ap.Addr() == netip.MustParseAddr("127.0.0.1") && ap.String() == addr
+	if localServe {
+		if !privateLive || !local || ap.Port() == 0 || len(o.files) != 0 || len(o.localAddrs) != 1 || o.localAddrs[0] == addr ||
+			len(o.origins) == 0 || len(o.owners) == 0 || len(o.localUIDs) > 1 {
+			return nil, errTailnetConfig
+		}
+		cfg := api.LocalTailnetConfig{ListenAddr: o.localAddrs[0], Origin: o.origins[0], OwnerLogin: o.owners[0]}
+		if !cfg.Matches(o.origins[1:], o.owners[1:]) {
+			return nil, errTailnetConfig
+		}
+		if len(o.localUIDs) == 1 {
+			uid, err := strconv.ParseUint(o.localUIDs[0], 10, 32)
+			if err != nil {
+				return nil, errTailnetConfig
+			}
+			cfg.ServeUID = uint32(uid)
+		}
+		return &tailnetEndpoint{localServe: &cfg}, nil
+	}
 	for _, origin := range o.origins {
 		if !api.ValidMiniOrigin(origin) {
 			return nil, fault.New("PUBLIC_ORIGIN", "Supply an HTTPS origin with an optional port and no path")
 		}
 	}
-	ap, err := netip.ParseAddrPort(addr)
-	local := err == nil && ap.Addr() == netip.MustParseAddr("127.0.0.1") && ap.String() == addr
 	if len(o.files)+len(o.origins)+len(o.owners) == 0 {
 		if !local {
 			return nil, fault.New("SERVE_LOOPBACK", "Use --addr 127.0.0.1:PORT")
@@ -101,10 +125,11 @@ type tailnetFile struct {
 }
 
 type tailnetEndpoint struct {
-	route    api.TailnetRoute
-	tls      *tls.Config
-	worker   api.TailnetConfig
-	serveUID uint32
+	route      api.TailnetRoute
+	tls        *tls.Config
+	worker     api.TailnetConfig
+	serveUID   uint32
+	localServe *api.LocalTailnetConfig
 }
 
 func tailnetBytes(path string) ([]byte, error) {
@@ -320,41 +345,73 @@ type workerListeners struct {
 	local, remote *http.Server
 	app           *api.Server
 	ep            *tailnetEndpoint
+	mu            sync.Mutex // Close may race with post-admission listener setup.
+	closed        bool
 }
 
 func (ep *tailnetEndpoint) listeners(local *http.Server, app *api.Server) *workerListeners {
-	remote := &http.Server{
+	pair := &workerListeners{local: local, app: app, ep: ep}
+	if ep.localServe != nil {
+		return pair
+	}
+	pair.remote = &http.Server{
 		Addr: ep.route.WorkerAddr.String(), TLSConfig: ep.tls, DisableGeneralOptionsHandler: true,
 		ReadHeaderTimeout: 4 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second,
 		MaxHeaderBytes: 16384, ErrorLog: log.New(io.Discard, "", 0),
 	}
-	remote.SetKeepAlivesEnabled(false)
-	return &workerListeners{local, remote, app, ep}
+	pair.remote.SetKeepAlivesEnabled(false)
+	return pair
 }
 
 func (s *workerListeners) Close() error {
-	_ = s.remote.Close()
+	s.mu.Lock()
+	s.closed = true
+	remote := s.remote
+	s.mu.Unlock()
+	if remote != nil {
+		_ = remote.Close()
+	}
 	return s.local.Close()
 }
 
 func (s *workerListeners) ListenAndServe() error {
-	if !onTailnet(s.ep.route.WorkerAddr.Addr()) {
+	if s.ep.localServe == nil && !onTailnet(s.ep.route.WorkerAddr.Addr()) {
 		return errTailnetConfig
 	}
 	return s.serveBoth(net.Listen)
 }
 
-func (s *workerListeners) serveBoth(listen func(string, string) (net.Listener, error)) error {
-	// Snapshot after serveVerified has admitted the Book and attached the
-	// matching telemetry store, but before either listener is bound.
-	h, err := api.NewTailnetHandler(*s.app, s.ep.worker)
+// Snapshot after serveVerified has admitted the Book and attached the
+// matching telemetry store, but before either listener is bound.
+func (s *workerListeners) prepareRemote() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return http.ErrServerClosed
+	}
+	var err error
+	if cfg := s.ep.localServe; cfg != nil {
+		s.remote, err = api.NewLocalTailnetServer(*s.app, *cfg)
+	} else {
+		s.remote.Handler, err = api.NewTailnetHandler(*s.app, s.ep.worker)
+	}
 	if err != nil {
 		return errTailnetConfig
 	}
-	s.remote.Handler = h
+	return nil
+}
+
+func (s *workerListeners) serveBoth(listen func(string, string) (net.Listener, error)) error {
+	if err := s.prepareRemote(); err != nil {
+		return err
+	}
 	// Acquire both exact sockets before serving either. A bind failure or
 	// unexpected exit on either side tears the whole pair down.
-	remote, err := listen("tcp", s.remote.Addr)
+	network := "tcp"
+	if s.ep.localServe != nil {
+		network = "tcp4"
+	}
+	remote, err := listen(network, s.remote.Addr)
 	if err != nil {
 		return err
 	}
@@ -364,8 +421,11 @@ func (s *workerListeners) serveBoth(listen func(string, string) (net.Listener, e
 		return err
 	}
 	defer local.Close()
+	if s.ep.localServe == nil {
+		remote = tls.NewListener(remote, s.remote.TLSConfig)
+	}
 	done := make(chan error, 2)
-	go func() { done <- s.remote.Serve(tls.NewListener(remote, s.remote.TLSConfig)) }()
+	go func() { done <- s.remote.Serve(remote) }()
 	go func() { done <- s.local.Serve(local) }()
 	err = <-done
 	_ = s.Close()

@@ -57,6 +57,10 @@ func validLogin(login string) bool {
 	return true
 }
 
+func liveOwnerServer(s Server) Server {
+	return Server{Live: s.Live, Assets: s.Assets, Telemetry: s.Telemetry, Write: s.Write, AuthProbe: s.AuthProbe}
+}
+
 // NewTailnetHandler snapshots only the live owner capabilities. Neither a
 // public Host on Server.ServeHTTP nor a bearer on this listener switches the
 // profile. The TLS listener must require and verify client certificates.
@@ -73,7 +77,7 @@ func NewTailnetHandler(s Server, cfg TailnetConfig) (http.Handler, error) {
 		return nil, errors.New("invalid tailnet configuration")
 	}
 	return &tailnetHandler{
-		server: Server{Live: s.Live, Assets: s.Assets, Telemetry: s.Telemetry, Write: s.Write, AuthProbe: s.AuthProbe},
+		server: liveOwnerServer(s),
 		origin: origin, login: cfg.OwnerLogin, peer: cfg.PeerIP, pins: slices.Clone(pins), assetLinks: string(cfg.AssetLinks),
 	}, nil
 }
@@ -161,7 +165,13 @@ func (t *tailnetHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
-	// This is a positive route list, independent of local/mini/demo dispatch.
+	t.serveOwner(w, r)
+}
+
+// Both authenticated tailnet profiles share this positive route list. The
+// relay's public asset association is intentionally outside it.
+func (t *tailnetHandler) serveOwner(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
 		if !tailnetQuery(r.URL) {

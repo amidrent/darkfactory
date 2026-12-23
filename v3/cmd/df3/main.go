@@ -186,6 +186,7 @@ func runWithOut(ctx context.Context, args []string, out io.Writer) error {
   dfc track flush --write --json --spool-dir DIR (--bridge URL --track-key-file FILE | --book DB --fleet PATH)
   dfc serve [--demo] [--book DB] [--head-receipt PATH] [--addr 127.0.0.1:7313] [--write] [--meter-keys-file FILE] [--mini-only] [--mini-origin HTTPS_ORIGIN]
   dfc serve --book DB --tailnet-config FILE [--public-origin HTTPS_ORIGIN] [--tailscale-owner LOGIN] [--write]
+  dfc serve --book DB --local-tailscale-addr 127.0.0.1:17313 [--local-tailscale-uid 0] --public-origin HTTPS_ORIGIN --tailscale-owner LOGIN [--write]
   dfc tailnet-relay --config FILE
   dfc meter [--url http://127.0.0.1:7313/api/sample] [--machine HOST] [--role ROLE] [--key-file FILE] [--interval 15s] [--once] [--spools-dir DIR] [--herdr]
   dfc bridge --book DB [--addr 127.0.0.1:18741] --token-file FILE [--write [--track-key-file FILE --fleet PATH] [--notify-webhook URL [--notify-webhook-token-file FILE]]]
@@ -285,8 +286,15 @@ From the assigned Herdr worktree
 	outcome := f.String("outcome", "", "acceptance")
 	profile := f.String("profile", "", "execution profile (quick|feature|hardened|research)")
 	if e := f.Parse(args[1:]); e != nil || f.NArg() != 0 {
-		if last := args[len(args)-1]; args[0] == "serve" && e != nil && f.NArg() == 0 && (last == "--tailnet-config" || last == "-tailnet-config") {
-			return errTailnetConfig
+		if args[0] == "serve" && e != nil && f.NArg() == 0 {
+			switch args[len(args)-1] {
+			case "--tailnet-config", "-tailnet-config", "--local-tailscale-addr", "-local-tailscale-addr", "--local-tailscale-uid", "-local-tailscale-uid":
+				return errTailnetConfig
+			case "--public-origin", "-public-origin", "--tailscale-owner", "-tailscale-owner":
+				if len(tailnet.localAddrs) != 0 {
+					return errTailnetConfig
+				}
+			}
 		}
 		return fault.New("CLI_FLAGS", "Unknown option or unexpected positional argument")
 	}

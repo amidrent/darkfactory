@@ -129,24 +129,38 @@ func (p servePeer) connContext(ctx context.Context, c net.Conn) context.Context 
 	return context.WithValue(ctx, serveVerifiedKey{}, true)
 }
 
-// NewRelayServer pins the system service, not a shared UID or a caller's
-// assertion. Recheck/restart the relay when tailscaled's cgroup is recreated.
-func NewRelayServer(p TailnetRoute, client *tls.Config, serveUID uint32) (*http.Server, error) {
+// Pin the system service, not a shared UID or a caller's assertion. Restart
+// either kind of Serve listener when tailscaled's cgroup is recreated.
+func tailscaledPeer(uid uint32) (servePeer, bool) {
 	const service = "/sys/fs/cgroup/system.slice/tailscaled.service"
 	var fs unix.Statfs_t
 	var st unix.Stat_t
-	if !p.Matches(nil, nil) || client == nil || client.InsecureSkipVerify || client.RootCAs == nil || client.VerifyConnection == nil ||
-		client.GetClientCertificate == nil || client.ServerName != p.WorkerAddr.Addr().String() ||
-		unix.Statfs(service, &fs) != nil || fs.Type != unix.CGROUP2_SUPER_MAGIC || unix.Lstat(service, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Ino == 0 {
-		return nil, errors.New("unavailable relay pins or service isolation")
+	if unix.Statfs(service, &fs) != nil || fs.Type != unix.CGROUP2_SUPER_MAGIC || unix.Lstat(service, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Ino == 0 {
+		return servePeer{}, false
 	}
-	peer := servePeer{serveUID, st.Ino}
+	return servePeer{uid, st.Ino}, true
+}
+
+func (p servePeer) server(addr string, handler http.Handler) *http.Server {
 	return &http.Server{
-		Addr: RelayAddr, ConnContext: peer.connContext, Handler: relayHandler(p, relayTransport(p, client)),
+		Addr: addr, ConnContext: p.connContext, Handler: handler,
 		ReadHeaderTimeout: 4 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second,
 		IdleTimeout: 45 * time.Second, MaxHeaderBytes: 16384, DisableGeneralOptionsHandler: true,
 		ErrorLog: log.New(io.Discard, "", 0),
-	}, nil
+	}
+}
+
+// NewRelayServer requires both the pinned mTLS route and the local Serve peer.
+func NewRelayServer(p TailnetRoute, client *tls.Config, serveUID uint32) (*http.Server, error) {
+	if !p.Matches(nil, nil) || client == nil || client.InsecureSkipVerify || client.RootCAs == nil || client.VerifyConnection == nil ||
+		client.GetClientCertificate == nil || client.ServerName != p.WorkerAddr.Addr().String() {
+		return nil, errors.New("unavailable relay pins or service isolation")
+	}
+	peer, ok := tailscaledPeer(serveUID)
+	if !ok {
+		return nil, errors.New("unavailable relay pins or service isolation")
+	}
+	return peer.server(RelayAddr, relayHandler(p, relayTransport(p, client))), nil
 }
 
 func relayTransport(p TailnetRoute, client *tls.Config) *http.Transport {

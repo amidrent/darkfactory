@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"flag"
 	"io"
 	"math/big"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -371,6 +373,201 @@ func TestTailnetAtomicBindAndRotation(t *testing.T) {
 		return nil, nil
 	}); err != errTailnetConfig {
 		t.Fatal(err)
+	}
+}
+
+const (
+	localServeOrigin = "https://worker.example.test:7313"
+	localServeOwner  = "local-owner-login"
+)
+
+func TestServeLocalTailnetFlags(t *testing.T) {
+	clearServeEnv(t)
+	t.Setenv("DF_BOOK_HEAD_RECEIPT", "")
+	// A valid configuration reaches Book admission, never the bind, on any host.
+	root := t.TempDir()
+	base := []string{"serve", "--book", filepath.Join(root, "absent.db"), "--head-receipt", filepath.Join(root, "receipt")}
+	const addr = "127.0.0.1:17313"
+	const alt = "https://WORKER.EXAMPLE.TEST:7313"
+	const other = "https://other.example.test"
+	identity := []string{"--public-origin", localServeOrigin, "--tailscale-owner", localServeOwner}
+	pinned := append(slices.Clone(base), "--local-tailscale-addr", addr)
+	valid := append(slices.Clone(pinned), identity...)
+	check := func(args []string, accepted bool) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		err := run(ctx, args)
+		if accepted {
+			if err == nil || !strings.HasPrefix(err.Error(), "BOOK_OPEN · ") {
+				t.Fatalf("valid flags did not reach Book admission: %v", err)
+			}
+		} else if err != errTailnetConfig {
+			t.Fatalf("expected listener configuration error for %v, got %v", args, err)
+		}
+	}
+	check(valid, true)
+	check(append(valid, "--public-origin", alt, "--tailscale-owner", localServeOwner, "--local-tailscale-uid", "4294967295"), true)
+	check(append(base, "--local-tailscale-addr"), false)
+	check(append(base, "--local-tailscale-uid", "0"), false)
+	check(append(pinned, "--public-origin", localServeOrigin), false)
+	check(append(pinned, "--tailscale-owner", localServeOwner), false)
+	check(append([]string{"serve", "--demo", "--local-tailscale-addr", addr}, identity...), false)
+	for _, bad := range []string{"", "localhost:17313", "127.0.0.1:7313", "0.0.0.0:17313", "[::1]:17313", "127.0.0.1:017313", "127.0.0.1:0"} {
+		check(append(append(slices.Clone(base), identity...), "--local-tailscale-addr", bad), false)
+	}
+	for _, extra := range [][]string{
+		{"--addr", addr}, {"--addr", "0.0.0.0:7313"}, {"--addr", "127.0.0.1:0"}, {"--addr", "127.0.0.1:07313"},
+		{"--mini-only"}, {"--mini-origin", other}, {"--tailnet-config", "missing"}, {"--local-tailscale-addr", addr},
+		{"--local-tailscale-uid"}, {"--local-tailscale-uid="}, {"--local-tailscale-uid", "-1"}, {"--local-tailscale-uid", "4294967296"},
+		{"--local-tailscale-uid", "abc"}, {"--local-tailscale-uid", "1", "--local-tailscale-uid", "1"},
+		{"--public-origin"}, {"--public-origin="}, {"--public-origin", other, "--public-origin", localServeOrigin}, {"--public-origin", localServeOrigin + "/"},
+		{"--tailscale-owner"}, {"--tailscale-owner="}, {"--tailscale-owner", "other", "--tailscale-owner", localServeOwner},
+	} {
+		check(append(valid, extra...), false)
+	}
+	for _, prefix := range []string{"DF_", "DF3_"} {
+		origin, owner := prefix+"PUBLIC_ORIGIN", prefix+"TAILSCALE_OWNER"
+		t.Setenv(origin, alt)
+		t.Setenv(owner, localServeOwner)
+		check(pinned, true)
+		check(valid, true)
+		t.Setenv(origin, other)
+		check(valid, false)
+		t.Setenv(origin, "https://127.0.0.1:7313")
+		check(pinned, false)
+		t.Setenv(origin, localServeOrigin)
+		t.Setenv(owner, "bad,login")
+		check(pinned, false)
+		check(valid, false)
+		t.Setenv(origin, "")
+		t.Setenv(owner, "")
+	}
+	t.Setenv("DF_PUBLIC_ORIGIN", alt)
+	t.Setenv("DF3_PUBLIC_ORIGIN", localServeOrigin)
+	t.Setenv("DF_TAILSCALE_OWNER", localServeOwner)
+	t.Setenv("DF3_TAILSCALE_OWNER", localServeOwner)
+	check(pinned, true)
+	t.Setenv("DF3_PUBLIC_ORIGIN", other)
+	check(pinned, false)
+	t.Setenv("DF3_PUBLIC_ORIGIN", alt)
+	t.Setenv("DF3_TAILSCALE_OWNER", "other")
+	check(pinned, false)
+}
+
+func TestLocalTailnetWorkerPair(t *testing.T) {
+	clearServeEnv(t)
+	local, remote := tailnetSocket(t), tailnetSocket(t)
+	app := &api.Server{Host: local.Addr().String()}
+	cfg := api.LocalTailnetConfig{ListenAddr: remote.Addr().String(), Origin: localServeOrigin, OwnerLogin: localServeOwner}
+	endpoint := func(extra ...string) *tailnetEndpoint {
+		t.Helper()
+		f := flag.NewFlagSet("serve", flag.ContinueOnError)
+		var opts tailnetFlags
+		opts.register(f)
+		args := []string{"--local-tailscale-addr", cfg.ListenAddr, "--public-origin", cfg.Origin, "--tailscale-owner", cfg.OwnerLogin}
+		if err := f.Parse(append(args, extra...)); err != nil {
+			t.Fatal(err)
+		}
+		ep, err := opts.worker(app.Host, true)
+		if err != nil || ep == nil || ep.localServe == nil || ep.tls != nil || *ep.localServe != cfg {
+			t.Fatal("wrong local Serve profile", err)
+		}
+		return ep
+	}
+	ep := endpoint() // UID defaults to 0.
+	cfg.ServeUID = 1234
+	endpoint("--local-tailscale-uid", "1234")
+	newPair := func() *workerListeners { return ep.listeners(&http.Server{Addr: app.Host, Handler: app}, app) }
+	noBind := func(_, _ string) (net.Listener, error) {
+		t.Fatal("listener bound before admission or after cancellation")
+		return nil, nil
+	}
+	if err := newPair().serveBoth(noBind); err != errTailnetConfig {
+		t.Fatal("started without a live Book", err)
+	}
+	closed := newPair()
+	_ = closed.Close()
+	if err := closed.serveBoth(noBind); err != http.ErrServerClosed {
+		t.Fatal("lost early shutdown", err)
+	}
+	pair := newPair()
+	db, err := book.Open(filepath.Join(t.TempDir(), "private", "book.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	app.Live = db // like telemetry, only available after listener pair creation
+	if _, err := os.Stat("/sys/fs/cgroup/system.slice/tailscaled.service"); os.IsNotExist(err) {
+		if err := pair.serveBoth(noBind); err != errTailnetConfig {
+			t.Fatal("accepted missing service pin", err)
+		}
+		return
+	}
+	// A busy first socket must report a bind failure, not require tailscale0.
+	if err := newPair().ListenAndServe(); err == nil || err == errTailnetConfig {
+		t.Fatal("expected local bind collision", err)
+	}
+	first := tailnetSocket(t)
+	err = newPair().serveBoth(func(network, addr string) (net.Listener, error) {
+		if addr == cfg.ListenAddr {
+			return first, nil
+		}
+		return net.Listen(network, addr) // primary socket is busy
+	})
+	if err == nil || !errors.Is(first.Close(), net.ErrClosed) {
+		t.Fatal("failed second bind did not release the first socket", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- pair.serveBoth(func(network, addr string) (net.Listener, error) {
+			switch {
+			case network == "tcp4" && addr == cfg.ListenAddr:
+				verify := pair.remote.ConnContext
+				pair.remote.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
+					if _, ok := c.(*net.TCPConn); !ok {
+						t.Error("unexpected TLS wrapper on local Serve socket")
+					}
+					return verify(ctx, c)
+				}
+				return remote, nil
+			case network == "tcp4" && addr == app.Host:
+				return local, nil
+			}
+			return nil, errors.New("unexpected local bind")
+		})
+	}()
+	defer pair.Close()
+	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	resp, err := client.Get("http://" + app.Host + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatal("primary loopback unavailable")
+	}
+	r, err := http.NewRequestWithContext(t.Context(), "GET", "http://"+cfg.ListenAddr+"/api/state", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Host = strings.TrimPrefix(cfg.Origin, "https://")
+	r.Header.Set("Tailscale-User-Login", cfg.OwnerLogin)
+	resp, err = client.Do(r)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("ordinary loopback client was not dropped before HTTP", err)
+	}
+	_ = pair.local.Close()
+	select {
+	case err := <-done:
+		if err != http.ErrServerClosed || !errors.Is(remote.Close(), net.ErrClosed) {
+			t.Fatal("secondary listener survived primary shutdown", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("listener pair did not stop")
 	}
 }
 
