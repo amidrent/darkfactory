@@ -1,0 +1,47 @@
+{
+  "plan_id": "m2-w1-mutate-v1",
+  "project": "darkfactory",
+  "profile": "hardened",
+  "outcome": "Bind all five named Go guard oracle tests with stable assertion markers and ship deterministic fail-closed dfc mutate-check achieving 5/5 verified AST mutant kills without mutating the repository checkout.",
+  "spec_path": "docs/specs/m2-w1-mutate-spec.md",
+  "tickets": [
+    {
+      "id_ref": "M2-03",
+      "title": "Bind the five Go guard oracles with stable assertion markers",
+      "dod": "Bind all five named Go guard oracle tests without duplicating symbols or weakening existing assertions: add MUTATION_ORACLE:projection_head_drift to TestRejectProjectionHeadDrift in v3/internal/book/current_test.go, MUTATION_ORACLE:stale_attempt_token to TestRejectStaleAttemptToken in v3/internal/engine/lease_test.go, MUTATION_ORACLE:no_recovery_grandchild to TestNoRecoveryGrandchild in v3/internal/release/release_test.go, add TestRejectSupersededPass with positive baseline and MUTATION_ORACLE:superseded_pass in v3/internal/engine/enqueue_test.go, and add TestRejectSameFamilyArbiter with positive baseline and MUTATION_ORACLE:same_family_arbiter in v3/internal/release/mutation_test.go. Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/book ./internal/engine ./internal/release passes.",
+      "deps": [],
+      "allowed_paths": [
+        "v3/internal/book/current_test.go",
+        "v3/internal/engine/lease_test.go",
+        "v3/internal/engine/enqueue_test.go",
+        "v3/internal/release/release_test.go",
+        "v3/internal/release/mutation_test.go"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "brownfield",
+      "review_mode": "dual",
+      "security_audit": false
+    },
+    {
+      "id_ref": "M2-04",
+      "title": "Implement deterministic AST dfc mutate-check CLI and runner",
+      "dod": "Implement v3/internal/mutation/sites.go (exact five Go AST guard locators and single-site mutators for projection.go verifyProjectionTail, engine.go attempt.change, engine.go CanExecuteCodeTask, release.go approval, release.go Record with unique-match enforcement and SHA-256 site fingerprints), v3/internal/mutation/runner.go (clean-repo enforcement, private 0700 temp overlay generation, baseline pass check, offline go test -count=1 -json -overlay execution, strict run+marker+fail classification rejecting build_error/panic/skip/no_tests/wrong_failure/timeout/survived), v3/cmd/df3/mutate.go wired into v3/cmd/df3/main.go (dfc mutate-check --repo DIR --json), and comprehensive tests in v3/internal/mutation/runner_test.go covering all negative classifications plus isolated 5/5 kill verification. Verify cd v3 && go vet ./... && go test -race -count=1 ./internal/mutation ./cmd/df3 passes.",
+      "deps": [
+        "M2-03"
+      ],
+      "allowed_paths": [
+        "v3/cmd/df3/main.go",
+        "v3/cmd/df3/mutate.go",
+        "v3/internal/mutation/runner.go",
+        "v3/internal/mutation/sites.go",
+        "v3/internal/mutation/runner_test.go"
+      ],
+      "priority": 1,
+      "stack": "go",
+      "field": "brownfield",
+      "review_mode": "dual",
+      "security_audit": false
+    }
+  ]
+}
